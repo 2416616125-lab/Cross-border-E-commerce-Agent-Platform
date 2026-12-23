@@ -1,0 +1,79 @@
+# OS & Editors
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# Python & Packaging
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.egg-info/
+*.egg
+*.whl
+
+# Testing, Linting & Type Checking
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Logs, Runtime & Local Databases
+*.log
+logs/
+tmp/
+temp/
+output/
+*.sqlite
+*.sqlite3
+*.db
+
+# Model Weights & SFT Artifacts
+models/
+checkpoints/
+lora_weights/
+sft_outputs/
+wandb/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.ggml
+*.onnx
+*.ckpt
+*.h5
+*.npz
+
+# Local Documentation & Workspace Notes
+docs/
+AGENTS.md
+*.local.md
