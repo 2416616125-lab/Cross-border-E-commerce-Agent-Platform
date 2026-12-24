@@ -27,8 +27,12 @@ from .ports import (
     ReconciliationFeeRatePort,
     SettlementRepository,
 )
+from .reconciliation import build_discrepancy_table, match_reconciliation_lines, rank_discrepancies
 
 __all__ = [
+    "build_discrepancy_table",
+    "match_reconciliation_lines",
+    "rank_discrepancies",
     "CaliberSummary",
     "CaliberType",
     "DeductionScopeItem",
