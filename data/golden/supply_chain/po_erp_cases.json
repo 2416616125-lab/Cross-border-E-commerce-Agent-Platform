@@ -1,0 +1,93 @@
+{
+  "valid_suppliers": [
+    "SUP-A",
+    "SUP-B"
+  ],
+  "year": 2026,
+  "prefix": "PO",
+  "cases": [
+    {
+      "id": "po_single_approval_and_idempotent_erp",
+      "sku_key": "TEE-RD-S",
+      "supplier_id": "SUP-B",
+      "qty": 600,
+      "unit_price": "20.00",
+      "currency": "CNY",
+      "idempotency_key": "erp-1",
+      "approvers": [
+        "approver_manager"
+      ],
+      "reject": false,
+      "expected": {
+        "total": "12000.00",
+        "po_status": "confirmed",
+        "approval_state": "executed",
+        "erp_status": "confirmed",
+        "po_number": "PO-2026-0001",
+        "next_po_number": "PO-2026-0002"
+      }
+    },
+    {
+      "id": "po_high_risk_multi_approval",
+      "sku_key": "TEE-RD-S",
+      "supplier_id": "SUP-B",
+      "qty": 25001,
+      "unit_price": "20.00",
+      "currency": "CNY",
+      "idempotency_key": "erp-2",
+      "approvers": [
+        "approver_manager",
+        "approver_finance",
+        "approver_director"
+      ],
+      "reject": false,
+      "expected": {
+        "total": "500020.00",
+        "po_status": "confirmed",
+        "approval_state": "executed",
+        "erp_status": "confirmed",
+        "po_number": "PO-2026-0001"
+      }
+    },
+    {
+      "id": "po_rejected_flow",
+      "sku_key": "TEE-RD-S",
+      "supplier_id": "SUP-B",
+      "qty": 600,
+      "unit_price": "20.00",
+      "currency": "CNY",
+      "idempotency_key": "erp-3",
+      "approvers": [
+        "approver_manager"
+      ],
+      "reject": true,
+      "expected": {
+        "total": "12000.00",
+        "po_status": "rejected",
+        "approval_state": "rejected",
+        "erp_status": null,
+        "po_number": null
+      }
+    },
+    {
+      "id": "po_erp_unknown_supplier_rejected",
+      "sku_key": "TEE-RD-S",
+      "supplier_id": "SUP-UNKNOWN",
+      "qty": 600,
+      "unit_price": "20.00",
+      "currency": "CNY",
+      "idempotency_key": "erp-4",
+      "approvers": [
+        "approver_manager"
+      ],
+      "reject": false,
+      "expected": {
+        "total": "12000.00",
+        "po_status": "failed",
+        "approval_state": "approved",
+        "erp_status": "rejected",
+        "po_number": null
+      }
+    }
+  ]
+}

@@ -1,0 +1,360 @@
+[
+  {
+    "id": "missing_sales_empty",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "missing_sales_empty",
+    "sales_windows": [],
+    "inventory": {
+      "on_hand": 80,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "missing_sales"
+    }
+  },
+  {
+    "id": "missing_sales_promo_only",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "missing_sales_promo_only",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": 80,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "missing_sales"
+    }
+  },
+  {
+    "id": "negative_inventory_direct",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "negative_inventory_direct",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": -1,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "negative_inventory"
+    }
+  },
+  {
+    "id": "negative_inventory_cross_scope_masked",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "negative_inventory_cross_scope_masked",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "local": {
+        "available": 15,
+        "quantity": 10,
+        "defective": 30,
+        "unavailable_other": 14
+      },
+      "fba": {
+        "available": 70,
+        "quantity": 120,
+        "defective": 50,
+        "unavailable_other": 20
+      }
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "negative_inventory"
+    }
+  },
+  {
+    "id": "invalid_carton_zero",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "invalid_carton_zero",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": 80,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 0,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "invalid_carton"
+    }
+  },
+  {
+    "id": "invalid_carton_negative",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "invalid_carton_negative",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": 80,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": -1,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "invalid_carton"
+    }
+  },
+  {
+    "id": "budget_conflict_no_reduction",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "budget_conflict_no_reduction",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": 80,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "4700.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "budget_conflict",
+      "suggested_qty": 240,
+      "cargo_value": "4800.00"
+    }
+  },
+  {
+    "id": "idempotency_conflict_changed_qty",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "idempotency_conflict_changed_qty",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": 40,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "existing_draft": {
+      "suggested_qty": 240,
+      "cargo_value": "4800.00",
+      "approval_route": "approval"
+    },
+    "expected": {
+      "status": "stop",
+      "stop_reason": "idempotency_conflict",
+      "suggested_qty": 280,
+      "cargo_value": "5600.00"
+    }
+  }
+]

@@ -1,4 +1,5 @@
 import os
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -27,15 +28,32 @@ def test_defaults():
     assert settings.scraper_max_retries == 3
     assert settings.scraper_timeout_seconds == 15
     assert settings.log_level == "INFO"
+    assert settings.erp_safety_days == 14
+    assert settings.erp_budget_cny == Decimal("10000")
+    assert settings.erp_demo_as_of is settings.erp_demo_sku is None
 
 
 def test_overrides(monkeypatch):
+    monkeypatch.setenv("ERP_SAFETY_DAYS", "0")
+    monkeypatch.setenv("ERP_BUDGET_CNY", "12345.67")
+    monkeypatch.setenv("ERP_DEMO_AS_OF", "2026-03-31")
+    monkeypatch.setenv("ERP_DEMO_SKU", "TEE-RD-S")
     monkeypatch.setenv("DEFAULT_TARGET_PROFIT_MARGIN", "0.250000000000000001")
     monkeypatch.setenv("CACHE_TTL_HOURS", "12")
     monkeypatch.setenv("LLM_PROVIDER", "openai")
     settings = get_settings()
     assert settings.default_target_profit_margin == Decimal("0.250000000000000001")
     assert settings.cache_ttl_hours == 12
+    assert settings.erp_safety_days == 0
+    assert settings.erp_budget_cny == Decimal("12345.67")
+    assert settings.erp_demo_as_of == date(2026, 3, 31)
+    assert settings.erp_demo_sku == "TEE-RD-S"
+    assert {
+        "erp_safety_days": 0,
+        "erp_budget_cny": "12345.67",
+        "erp_demo_as_of": "2026-03-31",
+        "erp_demo_sku": "TEE-RD-S",
+    }.items() <= settings.safe_summary().items()
     assert settings.llm_provider == "openai"
     assert Settings(_env_file=None, cache_ttl_hours=2).cache_ttl_hours == 2
 
@@ -52,6 +70,14 @@ def test_overrides(monkeypatch):
         ("scraper_timeout_seconds", 0),
         ("scraper_timeout_seconds", "inf"),
         ("erp_mode", "invalid"),
+        ("erp_safety_days", -1),
+        ("erp_safety_days", True),
+        ("erp_safety_days", 1.0),
+        ("erp_budget_cny", True),
+        ("erp_budget_cny", 1.25),
+        ("erp_budget_cny", 0),
+        ("erp_budget_cny", "-1"),
+        ("erp_demo_as_of", "2026-02-30"),
     ],
 )
 def test_invalid_settings(field, value):

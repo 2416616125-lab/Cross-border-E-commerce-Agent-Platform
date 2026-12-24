@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -31,6 +32,10 @@ class Settings(BaseSettings):
     erp_base_url: str | None = None
     erp_app_id: str | None = None
     erp_app_secret: SecretStr | None = None
+    erp_safety_days: int = Field(default=14, ge=0)
+    erp_budget_cny: Decimal = Field(default=Decimal("10000"), gt=0)
+    erp_demo_as_of: date | None = None
+    erp_demo_sku: str | None = None
     data_lab_base_url: str | None = None
     data_lab_api_key: SecretStr | None = None
 
@@ -42,6 +47,20 @@ class Settings(BaseSettings):
     scraper_max_retries: int = Field(default=3, ge=0)
     scraper_timeout_seconds: float = Field(default=15.0, gt=0)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    @field_validator("erp_budget_cny", mode="before")
+    @classmethod
+    def validate_budget(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, (Decimal, str, int)):
+            raise ValueError("Expected a decimal string, Decimal or integer budget")
+        return value
+
+    @field_validator("erp_safety_days", mode="before")
+    @classmethod
+    def validate_safety_days(cls, value: object) -> object:
+        if isinstance(value, (bool, float)):
+            raise ValueError("Expected integer safety days")
+        return value
 
     @field_validator("default_target_profit_margin", mode="before")
     @classmethod
@@ -57,6 +76,10 @@ class Settings(BaseSettings):
             include={
                 "llm_provider",
                 "erp_mode",
+                "erp_safety_days",
+                "erp_budget_cny",
+                "erp_demo_as_of",
+                "erp_demo_sku",
                 "default_marketplace",
                 "default_currency",
                 "default_target_profit_margin",
