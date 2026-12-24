@@ -57,6 +57,7 @@ output/
 *.db
 
 # Model Weights & SFT Artifacts
+model/
 models/
 checkpoints/
 lora_weights/

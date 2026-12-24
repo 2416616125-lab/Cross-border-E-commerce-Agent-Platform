@@ -17,13 +17,14 @@ class Settings(BaseSettings):
         frozen=True,
     )
 
-    llm_provider: Literal["stub", "openai", "anthropic", "local_sft"] = "stub"
+    llm_provider: Literal["stub", "deepseek", "openai", "anthropic", "local_sft"] = "stub"
     openai_api_key: SecretStr | None = None
     openai_base_url: str | None = None
     openai_model: str | None = None
     anthropic_api_key: SecretStr | None = None
     anthropic_model: str | None = None
     deepseek_api_key: SecretStr | None = None
+    deepseek_model: str = "deepseek-chat"
     deepseek_base_url: str | None = None
     cs_sft_base_model_path: Path | None = None
     cs_sft_lora_adapter_path: Path | None = None
@@ -75,6 +76,8 @@ class Settings(BaseSettings):
             mode="json",
             include={
                 "llm_provider",
+                "deepseek_model",
+                "openai_model",
                 "erp_mode",
                 "erp_safety_days",
                 "erp_budget_cny",

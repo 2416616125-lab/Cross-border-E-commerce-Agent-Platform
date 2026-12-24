@@ -33,8 +33,20 @@ from .fx import (
 )
 from .money import CurrencyMismatchError, InvalidMoneyError, Money, format_percentage, safe_ratio
 from .ports import ComplianceCatalogPort, FeeSchedulePort, LLMMessage, LLMPort, LLMResponse
+from .tools import (
+    ToolDescriptor,
+    ToolParameter,
+    ToolRegistry,
+    ToolSideEffect,
+    build_default_tool_registry,
+)
 
 __all__ = [
+    "ToolSideEffect",
+    "ToolParameter",
+    "ToolDescriptor",
+    "ToolRegistry",
+    "build_default_tool_registry",
     "ControlPlaneError",
     "DuplicateApprovalError",
     "PermissionDenied",
