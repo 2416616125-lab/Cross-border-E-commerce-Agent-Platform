@@ -27,6 +27,7 @@ from jun_commerce.domain.product_research.intent import (
 from jun_commerce.domain.product_research.models import (
     PIPELINE_STAGE_ORDER,
     CompetitorAnalysis,
+    EarlyStopDecision,
     Marketplace,
     ParsedIntent,
     PipelineRunResult,
@@ -56,6 +57,7 @@ from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
 
 _MISSING_SCHEDULE = "missing_fee_schedule"
 _UNLISTED_CATEGORY = "unlisted_referral_category"
+_INVALID_WINDOW = "empty or duplicate timeframe"
 
 
 def _invalid_category(params: Mapping[str, str]) -> bool:
@@ -66,29 +68,55 @@ def _profit_requested(params: Mapping[str, str], profit: ProfitInput | None) -> 
     return profit is not None or bool(params.keys() & COST_KEYS) or _invalid_category(params)
 
 
+_COST_CONFLICT = "Missing or conflicting explicit cost parameters"
+
+
 def _profit_input(
-    params: Mapping[str, str], marketplace: Marketplace, currency: str
+    params: Mapping[str, str], marketplace: Marketplace, currency: str, profit: ProfitInput | None
 ) -> ProfitInput:
+    code = params.get("currency", currency).strip().upper()
+    if profit is not None and "currency" in params and code != profit.selling_price.currency:
+        raise ValueError(_COST_CONFLICT)
+
     def money(key: str) -> Money:
         if not re.fullmatch(r"-?\d+(?:\.\d{1,2})?", params[key]):
             raise ValueError("invalid money")
-        return Money.from_str(params[key], params.get("currency", currency))
+        return Money.from_str(params[key], code)
 
-    if not re.fullmatch(r"[0-9]+", params["weight_grams"]):
+    if "weight_grams" in params and not re.fullmatch(r"[0-9]+", params["weight_grams"]):
         raise ValueError("invalid weight")
     if "duty_rate" in params and not re.fullmatch(
         r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", params["duty_rate"]
     ):
         raise ValueError("invalid duty rate")
-    return ProfitInput(
-        money("selling_price"),
-        money("cost_price"),
-        int(params["weight_grams"]),
-        SizeTier(params["size_tier"]),
-        marketplace,
-        params.get("category"),
-        money("shipping_fee") if "shipping_fee" in params else None,
-        Decimal(params["duty_rate"]) if "duty_rate" in params else None,
+    shipping = money("shipping_fee") if "shipping_fee" in params else None
+    duty = Decimal(params["duty_rate"]) if "duty_rate" in params else None
+    if profit is None:
+        return ProfitInput(
+            money("selling_price"),
+            money("cost_price"),
+            int(params["weight_grams"]),
+            SizeTier(params["size_tier"]),
+            marketplace,
+            params.get("category"),
+            shipping,
+            duty,
+        )
+
+    for key in ("selling_price", "cost_price"):
+        if key in params and money(key) != getattr(profit, key):
+            raise ValueError(_COST_CONFLICT)
+    if (
+        ("weight_grams" in params and int(params["weight_grams"]) != profit.weight_grams)
+        or ("size_tier" in params and SizeTier(params["size_tier"]) != profit.size_tier)
+        or (shipping is not None and profit.shipping_fee not in (None, shipping))
+        or (duty is not None and profit.duty_rate not in (None, duty))
+    ):
+        raise ValueError(_COST_CONFLICT)
+    return replace(
+        profit,
+        shipping_fee=profit.shipping_fee if shipping is None else shipping,
+        duty_rate=profit.duty_rate if duty is None else duty,
     )
 
 
@@ -195,7 +223,7 @@ class ProductResearchService:
         target = validate_target(
             self.target if target_profit_margin is None else target_profit_margin
         )
-        params = dict(additional_params or {})
+        params = {k: v for k, v in (additional_params or {}).items() if k != "asins"}
         profit_requested = _profit_requested(params, profit_input)
         results: dict[PipelineStage, ToolResult[object]] = {}
         asins: tuple[str, ...] = ()
@@ -207,6 +235,11 @@ class ProductResearchService:
             request = ParsedIntent(ResearchIntent(stage.value), keyword, marketplace, current)
             result = self._execute(stage, request, profit_input)
             results[stage] = result
+            if stage is PipelineStage.TREND and result.error == _INVALID_WINDOW:
+                stop = EarlyStopDecision(
+                    stage, "trend_indeterminate", "趋势时间窗口缺失或冲突", "核对趋势时间窗口后重试"
+                )
+                break
             if stage is PipelineStage.COMPETITOR and isinstance(result.data, CompetitorAnalysis):
                 asins = result.data.asins
             stop = evaluate_stage(
@@ -238,7 +271,12 @@ class ProductResearchService:
         except Exception as exc:
             fallback = True
             payload = build_report_fallback_payload(
-                keyword, marketplace, results, early_stop=stop, error=type(exc).__name__
+                keyword,
+                marketplace,
+                results,
+                early_stop=stop,
+                error=type(exc).__name__,
+                language=report_language,
             )
             report = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
         return replace(run, report_markdown=report, report_fallback_used=fallback)
@@ -266,9 +304,7 @@ class ProductResearchService:
                 data, count = overview, overview.total_product_count
             elif stage is PipelineStage.TREND:
                 if not timeframe or is_invalid_zero_timeframe(raw_period):
-                    error_reason = (
-                        "invalid zero timeframe" if timeframe else "empty or duplicate timeframe"
-                    )
+                    error_reason = "invalid zero timeframe" if timeframe else _INVALID_WINDOW
                     return low(
                         compute_trend_analysis(key, market, (), timeframe=timeframe), error_reason
                     )
@@ -286,20 +322,31 @@ class ProductResearchService:
                         error="趋势数据不足",
                     )
             elif stage is PipelineStage.COMPETITOR:
-                rows, source, stamp = self.competitor_data.fetch_competitors(key, market)
+                if "asins" in params:
+                    filter_asins = tuple(a.strip() for a in params["asins"].split(",") if a.strip())
+                    if not filter_asins:
+                        return low(
+                            compute_competitor_analysis(key, market, ()),
+                            "empty or conflicting asins",
+                        )
+                    rows, source, stamp = self.competitor_data.fetch_competitors(
+                        key, market, filter_asins
+                    )
+                else:
+                    rows, source, stamp = self.competitor_data.fetch_competitors(key, market)
                 competitors = compute_competitor_analysis(key, market, rows)
                 data, count = competitors, competitors.competitor_count
             elif stage is PipelineStage.PROFIT:
                 requested = _profit_requested(params, profit)
                 if not requested and not params.keys() & {"category", "fee_schedule_version"}:
                     return low(None, "未提供成本参数，待补充成本")
-                if _invalid_category(params):
-                    return low(None, "Missing or ambiguous referral fee category")
-                if profit and profit.marketplace != market:
-                    return low(None, "利润参数站点不一致")
                 version = params.get("fee_schedule_version")
                 try:
-                    fees = self.fees.get_fee_schedule(market, version)
+                    fees = (
+                        None
+                        if version is not None and not version.strip()
+                        else self.fees.get_fee_schedule(market, version)
+                    )
                 except Exception as exc:
                     if version is None:
                         raise
@@ -317,11 +364,17 @@ class ProductResearchService:
                         stage.value,
                         None,
                         stage.value,
-                        "缺少费率表" if version is None else f"缺少费率表版本 {version}",
+                        "缺少唯一适用费率表" if version is None else f"缺少费率表版本 {version}",
                         Confidence.LOW,
                         self.clock(),
                         error=_MISSING_SCHEDULE,
                     )
+                if _invalid_category(params):
+                    return low(None, "Missing or ambiguous referral fee category")
+                if profit and profit.marketplace != market:
+                    return low(None, "利润参数站点不一致")
+                if any(not params[k].strip() for k in params.keys() & COST_KEYS):
+                    return low(None, _COST_CONFLICT)
                 category = params.get("category")
                 if profit is not None:
                     if category is not None:
@@ -346,9 +399,11 @@ class ProductResearchService:
                     )
                 if not requested:
                     return low(None, "未提供成本参数，待补充成本")
-                breakdown = compute_profit_breakdown(
-                    profit or _profit_input(params, market, fees.currency), fees
-                )
+                try:
+                    inputs = _profit_input(params, market, fees.currency, profit)
+                except (TypeError, ValueError):
+                    return low(None, _COST_CONFLICT)
+                breakdown = compute_profit_breakdown(inputs, fees)
                 error = breakdown.note
                 return ToolResult(
                     stage.value,

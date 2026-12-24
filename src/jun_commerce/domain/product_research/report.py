@@ -107,12 +107,31 @@ def build_report_fallback_payload(
     *,
     early_stop: EarlyStopDecision | None = None,
     error: str | None = None,
+    language: str = "zh",
 ) -> dict[str, object]:
+    stages = _plain(stage_results)
+    stop = _plain(early_stop)
+    if language == "en":
+        if early_stop and isinstance(stop, dict):
+            stop["message"], stop["recommendation"] = _english_stop(early_stop, stage_results)
+        if isinstance(stages, dict):
+            for stage, result in stages.items():
+                if not isinstance(result, dict):
+                    continue
+                for key in ("evidence", "error"):
+                    value = result.get(key)
+                    if isinstance(value, str):
+                        result[key] = _english_evidence(value)
+                data = result.get("data")
+                if stage in {"market_overview", "trend", "profit"} and isinstance(data, dict):
+                    note = data.get("note")
+                    if isinstance(note, str):
+                        data["note"] = _english_evidence(note)
     return {
         "keyword": keyword,
         "marketplace": marketplace.value,
-        "stage_results": _plain(stage_results),
-        "early_stop": _plain(early_stop),
+        "stage_results": stages,
+        "early_stop": stop,
         "error": error,
     }
 
@@ -225,6 +244,11 @@ def _describe(data: object, en: bool) -> str:
 
 
 _EN_EVIDENCE = {
+    "扩展工具返回不受支持的数据类型": "Extension tool returned unsupported data",
+    "缺少唯一适用费率表": "No unique fee schedule available",
+    "无有效商品样本": "No valid product samples",
+    "前半段均值为零，增长率不可计算": "Growth unavailable because the first-half mean is zero",
+    "工具失败": "Tool failed",
     "趋势数据不足": "Insufficient trend data",
     "空样本": "No samples",
     "未提供成本参数，待补充成本": "Cost inputs were not supplied",
@@ -236,20 +260,24 @@ _EN_EVIDENCE = {
 
 
 def _english_evidence(text: str) -> str:
-    return (
-        _EN_EVIDENCE.get(text, text)
-        .replace("P1 未注册评论工具，ASIN:", "P1 review tool unavailable, ASIN:")
-        .replace("缺少费率表版本 ", "Missing fee schedule version ")
-        .replace("采集或参数处理失败", "data collection or input processing failed")
-    )
+    for prefix, translation in (
+        ("P1 未注册评论工具，ASIN:", "P1 review tool unavailable, ASIN:"),
+        ("缺少费率表版本 ", "Missing fee schedule version "),
+    ):
+        if text.startswith(prefix):
+            return translation + text.removeprefix(prefix)
+    stage, marker, detail = text.partition(" 采集或参数处理失败 ")
+    if marker and stage in {item.value for item in PipelineStage}:
+        return f"{stage} data collection or input processing failed {detail}"
+    return _EN_EVIDENCE.get(text, text)
 
 
-def _english_stop(stop: EarlyStopDecision, results: Results) -> str:
+def _english_stop(stop: EarlyStopDecision, results: Results) -> tuple[str, str]:
     result = results.get(stop.stage)
     data = result.data if result else None
     if stop.reason_code == "trend_down":
         metrics = _describe(data, True) if isinstance(data, TrendAnalysis) else "Downward trend"
-        return f"{metrics}. Do not proceed with this product."
+        return f"{metrics}.", "Do not proceed with this product."
     target = stop.target_profit_margin
     threshold = f"Target margin {target}." if target is not None else ""
     if stop.reason_code == "profit_below_target":
@@ -259,7 +287,7 @@ def _english_stop(stop: EarlyStopDecision, results: Results) -> str:
                 f"Profit margin {data.profit_margin} "
                 f"({data.net_profit.cents}/{data.selling_price.cents}) is below target."
             )
-        return f"{actual} {threshold} Adjust the price or drop the product."
+        return f"{actual} {threshold}".strip(), "Adjust the price or drop the product."
     if stop.reason_code == "profit_indeterminate":
         price = (
             f" Selling price {_plain(data.selling_price)}."
@@ -267,10 +295,10 @@ def _english_stop(stop: EarlyStopDecision, results: Results) -> str:
             else ""
         )
         return (
-            f"Profit margin cannot be determined.{price} {threshold} "
-            "Verify the price, costs and fee schedule before recalculating."
+            f"Profit margin cannot be determined.{price} {threshold}".strip(),
+            "Verify the price, costs and fee schedule before recalculating.",
         )
-    return "Review the evidence before proceeding."
+    return "Research stopped.", "Review the evidence before proceeding."
 
 
 def render_research_report(
@@ -308,7 +336,7 @@ def render_research_report(
     if early_stop:
         prefix = "Stopped at" if en else "提前终止于"
         explanation = (
-            _english_stop(early_stop, stage_results)
+            " ".join(_english_stop(early_stop, stage_results))
             if en
             else f"{early_stop.message} · {early_stop.recommendation}"
         )

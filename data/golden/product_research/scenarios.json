@@ -1,0 +1,321 @@
+{
+  "updated_at": "2026-03-01T00:00:00+00:00",
+  "scenarios": [
+    {
+      "keyword": "ergonomic wireless mouse",
+      "marketplace": "US",
+      "timeframe": "16m",
+      "trend": {
+        "2024-11": "20",
+        "2024-12": "20",
+        "2025-01": "20",
+        "2025-02": "20",
+        "2025-03": "30",
+        "2025-04": "30",
+        "2025-05": "30",
+        "2025-06": "30",
+        "2025-07": "40",
+        "2025-08": "40",
+        "2025-09": "40",
+        "2025-10": "40",
+        "2025-11": "44",
+        "2025-12": "48",
+        "2026-01": "52",
+        "2026-02": "56"
+      },
+      "listings": [
+        {
+          "asin": "B0GOLD0000",
+          "title": "Arc ergonomic wireless mouse 1",
+          "brand": "Arc",
+          "price": "20",
+          "rating": "4",
+          "review_count": 10,
+          "bsr": 90,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": true,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0001",
+          "title": "Arc ergonomic wireless mouse 2",
+          "brand": "Arc",
+          "price": "25",
+          "rating": "4.2",
+          "review_count": 20,
+          "bsr": 290,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0002",
+          "title": "Beam ergonomic wireless mouse 3",
+          "brand": "Beam",
+          "price": "30",
+          "rating": "4.4",
+          "review_count": 30,
+          "bsr": 490,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0003",
+          "title": "Core ergonomic wireless mouse 4",
+          "brand": "Core",
+          "price": "35",
+          "rating": "4.6",
+          "review_count": 40,
+          "bsr": 690,
+          "is_new_product": true,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0004",
+          "title": "Dawn ergonomic wireless mouse 5",
+          "brand": "Dawn",
+          "price": "50",
+          "rating": "4.8",
+          "review_count": 100,
+          "bsr": 890,
+          "is_new_product": true,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        }
+      ],
+      "competitor_asins": [
+        "B0GOLD0000",
+        "B0GOLD0001"
+      ],
+      "profit_case": "US"
+    },
+    {
+      "keyword": "fidget spinner",
+      "marketplace": "US",
+      "timeframe": "4m",
+      "trend": {
+        "2025-11": "80",
+        "2025-12": "80",
+        "2026-01": "40",
+        "2026-02": "40"
+      },
+      "listings": [
+        {
+          "asin": "B0GOLD0010",
+          "title": "Arc fidget spinner 1",
+          "brand": "Arc",
+          "price": "20",
+          "rating": "4",
+          "review_count": 10,
+          "bsr": 90,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": true,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0011",
+          "title": "Arc fidget spinner 2",
+          "brand": "Arc",
+          "price": "25",
+          "rating": "4.2",
+          "review_count": 20,
+          "bsr": 290,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        }
+      ],
+      "competitor_asins": [
+        "B0GOLD0010",
+        "B0GOLD0011"
+      ],
+      "profit_case": null
+    },
+    {
+      "keyword": "silicone phone case",
+      "marketplace": "US",
+      "timeframe": "4m",
+      "trend": {
+        "2025-11": "50",
+        "2025-12": "50",
+        "2026-01": "50",
+        "2026-02": "50"
+      },
+      "listings": [
+        {
+          "asin": "B0GOLD0020",
+          "title": "Arc silicone phone case 1",
+          "brand": "Arc",
+          "price": "20",
+          "rating": "4",
+          "review_count": 10,
+          "bsr": 90,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": true,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0021",
+          "title": "Arc silicone phone case 2",
+          "brand": "Arc",
+          "price": "25",
+          "rating": "4.2",
+          "review_count": 20,
+          "bsr": 290,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        }
+      ],
+      "competitor_asins": [
+        "B0GOLD0020",
+        "B0GOLD0021"
+      ],
+      "profit_case": "case"
+    },
+    {
+      "keyword": "smart desk lamp",
+      "marketplace": "US",
+      "timeframe": "4m",
+      "trend": {
+        "2025-11": "40",
+        "2025-12": "40",
+        "2026-01": "60",
+        "2026-02": "60"
+      },
+      "listings": [
+        {
+          "asin": "B0GOLD0030",
+          "title": "Arc smart desk lamp 1",
+          "brand": "Arc",
+          "price": "20",
+          "rating": "4",
+          "review_count": 10,
+          "bsr": 90,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": true,
+          "has_a_plus": true
+        },
+        {
+          "asin": "B0GOLD0031",
+          "title": "Arc smart desk lamp 2",
+          "brand": "Arc",
+          "price": "25",
+          "rating": "4.2",
+          "review_count": 20,
+          "bsr": 290,
+          "is_new_product": false,
+          "bullet_count": 5,
+          "image_count": 6,
+          "has_video": false,
+          "has_a_plus": true
+        }
+      ],
+      "competitor_asins": [
+        "B0GOLD0030",
+        "B0GOLD0031"
+      ],
+      "profit_case": "lamp"
+    }
+  ],
+  "profit_cases": {
+    "US": {
+      "marketplace": "US",
+      "fee_schedule_version": "amz-us-2026-v1",
+      "selling_price": "30",
+      "cost_price": "8",
+      "shipping_fee": "2",
+      "duty_rate": "0.05",
+      "category": "electronics",
+      "weight_grams": 301,
+      "size_tier": "small_standard"
+    },
+    "UK": {
+      "marketplace": "UK",
+      "fee_schedule_version": "amz-uk-2026-v1",
+      "selling_price": "2",
+      "cost_price": "1",
+      "shipping_fee": "0.50",
+      "duty_rate": "0.05",
+      "category": "electronics",
+      "weight_grams": 150,
+      "size_tier": "small_standard"
+    },
+    "DE": {
+      "marketplace": "DE",
+      "fee_schedule_version": "amz-de-2026-v1",
+      "selling_price": "40",
+      "cost_price": "10",
+      "shipping_fee": "3",
+      "duty_rate": "0.05",
+      "category": "home_kitchen",
+      "weight_grams": 500,
+      "size_tier": "large_standard"
+    },
+    "JP": {
+      "marketplace": "JP",
+      "fee_schedule_version": "amz-jp-2026-v1",
+      "selling_price": "5000",
+      "cost_price": "1200",
+      "shipping_fee": "400",
+      "duty_rate": "0.05",
+      "category": "office_supplies",
+      "weight_grams": 1001,
+      "size_tier": "oversize"
+    },
+    "CA": {
+      "marketplace": "CA",
+      "fee_schedule_version": "amz-ca-2026-v1",
+      "selling_price": "60",
+      "cost_price": "15",
+      "shipping_fee": "4",
+      "duty_rate": "0.05",
+      "category": "electronics",
+      "weight_grams": 200,
+      "size_tier": "small_standard"
+    },
+    "case": {
+      "marketplace": "US",
+      "fee_schedule_version": "amz-us-2026-v1",
+      "selling_price": "30",
+      "cost_price": "18",
+      "shipping_fee": "2",
+      "duty_rate": "0.05",
+      "category": "electronics",
+      "weight_grams": 301,
+      "size_tier": "small_standard"
+    },
+    "lamp": {
+      "marketplace": "US",
+      "fee_schedule_version": "amz-us-2026-v1",
+      "selling_price": "30",
+      "cost_price": "8",
+      "duty_rate": "0.05",
+      "category": "home_kitchen",
+      "weight_grams": 301,
+      "size_tier": "small_standard"
+    }
+  }
+}

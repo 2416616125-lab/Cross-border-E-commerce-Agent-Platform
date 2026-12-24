@@ -221,7 +221,7 @@ def contains_unsupported(value: object) -> bool:
         return contains_unsupported(value.members)
     if isinstance(value, (tuple, frozenset)):
         return any(contains_unsupported(item) for item in value)
-    return value is SnapshotLimit.UNSUPPORTED
+    return isinstance(value, SnapshotLimit)
 
 
 @dataclass(frozen=True)

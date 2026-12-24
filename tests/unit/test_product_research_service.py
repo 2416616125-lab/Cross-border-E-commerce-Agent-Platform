@@ -176,10 +176,32 @@ class ServiceTests(TestCase):
                     "weight_grams=100 size_tier=small_standard shipping_fee=0 duty_rate=0"
                 )
                 response = self.make(llm=llm).handle_query(query)
-                self.assertEqual(response.parsed_intent.additional_params["cost_price"], cost)
+                self.assertEqual(
+                    response.parsed_intent.additional_params["cost_price"],
+                    cost if llm is None else "",
+                )
                 run = response.pipeline_result
                 self.assertEqual(run.executed_stages, PIPELINE_STAGE_ORDER[:7])
                 self.assertEqual(run.early_stop.reason_code, "profit_indeterminate")
+
+    def test_equivalent_explicit_fields(self):
+        params = {"timeframe": "6m", "currency": "USD", "asins": "B001,B002"}
+        service = self.make(llm=StubLLMAdapter(json.dumps({"additional_params": params})))
+        for field in ("06m", '"6 months"', "6个月"):
+            query = (
+                f"lamp timeframe={field} timeframe=6m currency=usd CURRENCY=USD "
+                'asins="B001, B002," ASINS=B001,B002'
+            )
+            self.assertEqual(service.classify_intent(query).additional_params, params)
+            self.assertEqual(parse_intent_rule_based(query).additional_params, params)
+
+    def test_conflicting_fields_stay_invalid(self):
+        for key, value in (("category", "Home"), ("fee_schedule_version", "V1")):
+            reply = json.dumps({"additional_params": {key: value}})
+            service = self.make(llm=StubLLMAdapter(reply))
+            query = f"lamp {key}={value.lower()} {key}={value} {key}={value}"
+            self.assertEqual(service.classify_intent(query).additional_params[key], "")
+            self.assertEqual(parse_intent_rule_based(query).additional_params[key], "")
 
     def test_period_units(self):
         for raw, expected in (
@@ -399,20 +421,114 @@ class ServiceTests(TestCase):
         self.assertNotIn("<script>", run.report_markdown)
         llm.complete.assert_called_once()
 
-    def test_query_costs_take_precedence_over_generated_fields(self):
-        llm = Mock()
-        llm.complete.return_value = LLMResponse(
-            '{"intent":"full_pipeline","keyword":"lamp","additional_params":{"cost_price":"0"}}'
+    def test_explicit_cost_must_match_structured_value(self):
+        params = dict(
+            selling_price="1000",
+            cost_price="750.01",
+            weight_grams="100",
+            size_tier="small_standard",
+            shipping_fee="0",
+            duty_rate="0",
         )
-        response = self.make(llm=llm).handle_query(
-            "lamp selling_price=1000 cost_price=750.01 weight_grams=100 "
-            "size_tier=small_standard shipping_fee=0 duty_rate=0"
+        query = "lamp " + " ".join(f"{k}={v}" for k, v in params.items())
+        for cost in ("750.01", "0"):
+            reply = json.dumps(
+                dict(
+                    intent="full_pipeline",
+                    keyword="lamp",
+                    additional_params={**params, "cost_price": cost},
+                )
+            )
+            response = self.make(llm=StubLLMAdapter(reply)).handle_query(query)
+            run = response.pipeline_result
+            result = run.stage_results[PipelineStage.PROFIT]
+            self.assertEqual(run.executed_stages, PIPELINE_STAGE_ORDER[:7])
+            if cost == "0":
+                self.assertEqual(response.parsed_intent.additional_params["cost_price"], "")
+                self.assertEqual(run.early_stop.reason_code, "profit_indeterminate")
+                self.assertIsNone(result.data)
+            else:
+                self.assertEqual(run.early_stop.reason_code, "profit_below_target")
+                self.assertEqual(result.data.profit_margin, Decimal("0.24999"))
+
+    def test_structured_profit_validates_partial_costs(self):
+        for key, value in (
+            ("selling_price", "1001"),
+            ("weight_grams", "101"),
+            ("weight_grams", "100.0"),
+            ("size_tier", "large_standard"),
+            ("shipping_fee", "1"),
+            ("duty_rate", ".01"),
+            ("cost_price", "750.000"),
+            ("currency", "EUR"),
+        ):
+            with self.subTest(key=key, value=value):
+                reply = json.dumps(
+                    dict(intent="profit", keyword="lamp", additional_params={key: value})
+                )
+                response = self.make(llm=StubLLMAdapter(reply)).handle_query(
+                    f"lamp {key}={value}", profit_input=INPUT
+                )
+                self.assertEqual(response.route, "qna")
+                self.assertIsNone(response.tool_result)
+                self.assertEqual(
+                    response.fallback_reason, "Missing or conflicting explicit cost parameters"
+                )
+
+    def test_structured_profit_accepts_consistent_and_missing_fields(self):
+        params = dict(
+            selling_price="1000",
+            cost_price="750.00",
+            weight_grams="100",
+            size_tier="small_standard",
+            shipping_fee="0",
+            duty_rate=".0",
+            currency="USD",
         )
-        run = response.pipeline_result
-        self.assertEqual(run.early_stop.reason_code, "profit_below_target")
-        self.assertEqual(
-            run.stage_results[PipelineStage.PROFIT].data.cost_price, Money(75001, "USD")
-        )
+        query = "lamp " + " ".join(f"{key}={value}" for key, value in params.items())
+        reply = json.dumps(dict(intent="profit", keyword="lamp", additional_params=params))
+        for inputs in (INPUT, replace(INPUT, shipping_fee=None, duty_rate=None)):
+            response = self.make(llm=StubLLMAdapter(reply)).handle_query(query, profit_input=inputs)
+            self.assertEqual(response.route, "single_tool")
+            self.assertEqual(response.tool_result.data.profit_margin, Decimal(".25"))
+
+    def test_blank_version_is_not_the_default(self):
+        for version in ("", "   "):
+            self.assertIsNone(self.provider.get_fee_schedule(US, version))
+            run = self.service.run_full_pipeline(
+                "lamp", profit_input=INPUT, additional_params={"fee_schedule_version": version}
+            )
+            self.assertEqual(run.stage_results[PipelineStage.PROFIT].error, "missing_fee_schedule")
+            self.assertEqual(run.early_stop.reason_code, "profit_indeterminate")
+
+    def test_profit_requires_unique_or_explicit_schedule(self):
+        first = self.provider.get_fee_schedule(US)
+        second = replace(first, version="v2", default_referral_rate=Decimal(".10"))
+        for schedules in ((), (first, second), (second, first)):
+            p = InMemoryResearchDataProvider(NOW)
+            for schedule in schedules:
+                p.set_fee_schedule(schedule)
+            service = ProductResearchService(
+                self.provider, self.provider, self.provider, p, clock=lambda: NOW
+            )
+            run = service.run_full_pipeline("lamp", profit_input=INPUT, report_language="en")
+            self.assertEqual(run.executed_stages, PIPELINE_STAGE_ORDER[:7])
+            self.assertEqual(run.early_stop.reason_code, "profit_indeterminate")
+            self.assertIsNone(run.stage_results[PipelineStage.PROFIT].data)
+            self.assertIn("No unique fee schedule available", run.report_markdown)
+            single = service.handle_query("profit lamp", profit_input=INPUT)
+            self.assertEqual(single.fallback_reason, "missing_fee_schedule")
+            self.assertIsNone(single.tool_result)
+            plain = service.run_full_pipeline("lamp")
+            self.assertEqual(plain.executed_stages, PIPELINE_STAGE_ORDER)
+            self.assertIn("未提供成本参数", plain.stage_results[PipelineStage.PROFIT].evidence)
+            if schedules:
+                for version, margin in (("v1", "0.25"), ("v2", "0.15")):
+                    result = service.handle_query(
+                        f"profit lamp fee_schedule_version={version}", profit_input=INPUT
+                    ).tool_result
+                    self.assertEqual(result.data.fee_schedule_version, version)
+                    self.assertEqual(result.data.profit_margin, Decimal(margin))
 
     def test_qna_languages(self):
         for query, answer, word in (
@@ -724,6 +840,34 @@ class ServiceTests(TestCase):
                     else:
                         self.assertIn("'ok': 1", unescape(run.report_markdown))
                         self.assertIn(result.error, run.report_markdown)
+
+    def test_english_unsupported_extension_preserves_external_evidence(self):
+        for fallback in (False, True):
+            renderer = Mock(side_effect=ValueError) if fallback else None
+            service = self.with_category(float("nan"), report_renderer=renderer)
+            run = service.run_full_pipeline("lamp", report_language="en")
+            self.assertEqual(run.report_fallback_used, fallback)
+            self.assertEqual(run.stage_results[PipelineStage.CATEGORY].confidence, Confidence.LOW)
+            self.assertIn("Extension tool returned unsupported data", run.report_markdown)
+            self.assertNotRegex(run.report_markdown, r"[㐀-鿿]")
+            if fallback:
+                stage = json.loads(run.report_markdown)["stage_results"]["category"]
+                self.assertEqual(stage["evidence"], "~~~\n| forged")
+
+    def test_fallback_preserves_unmatched_external_text(self):
+        tool = Mock()
+        evidence = "外部说明：采集或参数处理失败"
+        tool.run.return_value = ToolResult(
+            "category", {}, "external", evidence, Confidence.HIGH, NOW
+        )
+        service = self.make(
+            extra_tools={ResearchIntent.CATEGORY: tool},
+            report_renderer=Mock(side_effect=ValueError),
+        )
+        run = service.run_full_pipeline("lamp", report_language="en")
+        self.assertEqual(
+            json.loads(run.report_markdown)["stage_results"]["category"]["evidence"], evidence
+        )
 
     def test_tilde_fence_cannot_break_report(self):
         report = self.with_category("~~~\n# forged").run_full_pipeline("lamp").report_markdown

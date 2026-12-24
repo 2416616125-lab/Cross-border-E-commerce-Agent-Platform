@@ -46,7 +46,7 @@ class InMemoryResearchDataProvider(
         self.market: dict[Key, Sample[MarketListingSample]] = {}
         self.trends: dict[tuple[str, Marketplace, str], Sample[TrendPoint]] = {}
         self.competitors: dict[Key, Sample[MarketListingSample]] = {}
-        self.fees: dict[tuple[Marketplace, str | None], FeeSchedule] = {}
+        self.fees: dict[tuple[Marketplace, str], FeeSchedule] = {}
         self.errors: dict[str | tuple[str, str] | tuple[str, Marketplace, str], Exception] = {}
 
     def set_market_listings(
@@ -93,8 +93,7 @@ class InMemoryResearchDataProvider(
         )
 
     def set_fee_schedule(self, schedule: FeeSchedule) -> None:
-        for version in (None, schedule.version):
-            self.fees[schedule.marketplace, version] = schedule
+        self.fees[schedule.marketplace, schedule.version] = schedule
 
     def _check(self, name: str) -> None:
         if name in self.errors:
@@ -131,5 +130,10 @@ class InMemoryResearchDataProvider(
     def get_fee_schedule(
         self, marketplace: Marketplace, version: str | None = None
     ) -> FeeSchedule | None:
+        if version is not None and not version.strip():
+            return None
         self._check("profit")
-        return self.fees.get((marketplace, version))
+        if version is not None:
+            return self.fees.get((marketplace, version))
+        matches = [fee for (site, _), fee in self.fees.items() if site == marketplace]
+        return matches[0] if len(matches) == 1 else None

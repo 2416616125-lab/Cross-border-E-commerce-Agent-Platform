@@ -520,6 +520,12 @@ class ProfitTests(TestCase):
         with self.assertRaises(ValueError):
             replace(result, profit_margin=Decimal(".275"))
 
+    def test_calculator_uses_default_rate_outside_listed_categories(self) -> None:
+        # 未列示类目由服务层阻断，直接计算沿用费率表的默认费率。
+        for category, cents in (("special", 200), ("unlisted", 300), (None, 300)):
+            result = compute_profit_breakdown(replace(self.order, category=category), schedule())
+            self.assertEqual(result.referral_fee, usd(cents))
+
     def test_explicit_free_shipping(self) -> None:
         result = compute_profit_breakdown(self.order, schedule())
         self.assertEqual(result.shipping_fee, usd(0))
