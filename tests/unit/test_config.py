@@ -1,0 +1,70 @@
+import os
+from decimal import Decimal
+
+import pytest
+from pydantic import SecretStr, ValidationError
+
+from jun_commerce.config import Settings, get_settings
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key.lower() in Settings.model_fields:
+            monkeypatch.delenv(key)
+
+
+def test_defaults():
+    settings = get_settings()
+    assert settings.llm_provider == settings.erp_mode == "stub"
+    assert settings.default_marketplace == "US"
+    assert settings.default_currency == "USD"
+    assert isinstance(settings.default_target_profit_margin, Decimal)
+    assert settings.default_target_profit_margin == Decimal("0.25")
+    assert settings.cache_ttl_hours == 6
+    assert settings.scraper_delay_seconds == 1.5
+    assert settings.scraper_max_retries == 3
+    assert settings.scraper_timeout_seconds == 15
+    assert settings.log_level == "INFO"
+
+
+def test_overrides(monkeypatch):
+    monkeypatch.setenv("DEFAULT_TARGET_PROFIT_MARGIN", "0.250000000000000001")
+    monkeypatch.setenv("CACHE_TTL_HOURS", "12")
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    settings = get_settings()
+    assert settings.default_target_profit_margin == Decimal("0.250000000000000001")
+    assert settings.cache_ttl_hours == 12
+    assert settings.llm_provider == "openai"
+    assert Settings(_env_file=None, cache_ttl_hours=2).cache_ttl_hours == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("default_target_profit_margin", "-0.01"),
+        ("default_target_profit_margin", "1.01"),
+        ("default_target_profit_margin", 0.1),
+        ("cache_ttl_hours", 0),
+        ("scraper_delay_seconds", -1),
+        ("scraper_max_retries", -1),
+        ("scraper_timeout_seconds", 0),
+        ("scraper_timeout_seconds", "inf"),
+        ("erp_mode", "invalid"),
+    ],
+)
+def test_invalid_settings(field, value):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{field: value})
+
+
+def test_safe_summary():
+    fields = [key for key in Settings.model_fields if key.endswith(("_api_key", "_app_secret"))]
+    values = dict.fromkeys(fields, "private-marker")
+    settings = Settings(_env_file=None, openai_base_url="private-marker", **values)
+    assert len(fields) == 5
+    assert all(isinstance(getattr(settings, field), SecretStr) for field in fields)
+    summary = settings.safe_summary()
+    assert summary["default_currency"] == "USD"
+    assert "private-marker" not in str(summary)

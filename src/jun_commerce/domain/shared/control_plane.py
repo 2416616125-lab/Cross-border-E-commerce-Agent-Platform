@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+from enum import Enum
+
+from .fx import ExchangeRate, USDToCNYConverter
+from .money import CurrencyMismatchError, Money
+
+
+class ControlPlaneError(Exception): ...
+
+
+class PermissionDenied(ControlPlaneError): ...  # noqa: N818
+
+
+class InvalidStateTransitionError(ControlPlaneError): ...
+
+
+class DuplicateApprovalError(InvalidStateTransitionError): ...
+
+
+class UnauthorizedApproverError(ControlPlaneError): ...
+
+
+class PolicyNotFoundError(ControlPlaneError): ...
+
+
+class ActionType(str, Enum):  # noqa: UP042
+    READ = "read"
+    DRAFT = "draft"
+    PURCHASE_ORDER = "purchase_order"
+    AD_ADJUSTMENT = "ad_adjustment"
+    PAYMENT = "payment"
+    LISTING_UPDATE = "listing_update"
+    BULK_REFUND = "bulk_refund"
+
+
+class RiskLevel(str, Enum):  # noqa: UP042
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class AutonomyLevel(str, Enum):  # noqa: UP042
+    ASSISTED = "assisted"
+    SEMI_AUTO = "semi_auto"
+    AUTONOMOUS = "autonomous"
+
+
+class PolicyOutcome(str, Enum):  # noqa: UP042
+    AUTO = "auto"
+    APPROVAL = "approval"
+    MULTI_APPROVAL = "multi_approval"
+    DENY = "deny"
+
+
+class ApprovalState(str, Enum):  # noqa: UP042
+    DRAFT = "draft"
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXECUTED = "executed"
+
+
+class Role(str, Enum):  # noqa: UP042
+    PLANNER = "planner"
+    BUYER = "buyer"
+    VIEWER = "viewer"
+    APPROVER_MANAGER = "approver_manager"
+    APPROVER_FINANCE = "approver_finance"
+    APPROVER_DIRECTOR = "approver_director"
+    FINANCE = "finance"
+    ADS_OPERATOR = "ads_operator"
+    CS_AGENT = "cs_agent"
+    SAFETY_OFFICER = "safety_officer"
+    ADMIN = "admin"
+
+
+@dataclass(frozen=True)
+class PolicyVersion:
+    version: str
+    low_threshold: Decimal = Decimal("10000")
+    high_threshold: Decimal = Decimal("500000")
+    autonomy_level: AutonomyLevel = AutonomyLevel.SEMI_AUTO
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    currency: str = "CNY"
+
+    def __post_init__(self) -> None:
+        if not self.version.strip() or not isinstance(self.autonomy_level, AutonomyLevel):
+            raise ValueError("invalid policy")
+        object.__setattr__(self, "currency", Money(0, self.currency).currency)
+        for threshold in (self.low_threshold, self.high_threshold):
+            if not isinstance(threshold, Decimal):
+                raise TypeError("expected Decimal thresholds")
+            if not threshold.is_finite():
+                raise ValueError("non-finite threshold")
+        if not 0 < self.low_threshold < self.high_threshold:
+            raise ValueError("expected 0 < low < high")
+
+    def assess_risk(self, amount: Money, fx: ExchangeRate | None = None) -> RiskLevel:
+        if amount.cents < 0:
+            raise ValueError("negative action amount")
+        if amount.currency == self.currency:
+            value = amount.amount_decimal
+        else:
+            if not isinstance(fx, ExchangeRate):
+                raise CurrencyMismatchError("historical exchange rate required")
+            converted, value = USDToCNYConverter().convert(amount, fx)
+            if converted.currency != self.currency:
+                raise CurrencyMismatchError("unsupported policy currency")
+        if value < self.low_threshold:
+            return RiskLevel.LOW
+        if value <= self.high_threshold:
+            return RiskLevel.MEDIUM
+        return RiskLevel.HIGH
+
+
+class PolicyRegistry:
+    def __init__(self) -> None:
+        self._versions: dict[str, PolicyVersion] = {}
+        self._active: PolicyVersion | None = None
+
+    def register(self, policy: PolicyVersion) -> None:
+        if policy.version in self._versions:
+            raise ValueError("duplicate policy version")
+        self._versions[policy.version] = policy
+        if self._active is None:
+            self._active = policy
+
+    def get(self, version: str) -> PolicyVersion:
+        try:
+            return self._versions[version]
+        except KeyError as exc:
+            raise PolicyNotFoundError(version) from exc
+
+    def activate(self, version: str) -> None:
+        self._active = self.get(version)
+
+    def rollback(self, version: str) -> None:
+        self.activate(version)
+
+    @property
+    def active(self) -> PolicyVersion:
+        if self._active is None:
+            raise PolicyNotFoundError("no active policy")
+        return self._active
+
+    def evaluate_risk_for_version(
+        self, amount: Money, version: str, *, fx: ExchangeRate | None = None
+    ) -> RiskLevel:
+        return self.get(version).assess_risk(amount, fx=fx)
+
+
+@dataclass(frozen=True)
+class ActionIntent:
+    intent_id: str
+    action_type: ActionType
+    object_ref: str
+    amount: Money
+    reversibility: bool
+    idempotency_key: str
+    actor_role: Role
+
+    def __post_init__(self) -> None:
+        if self.amount.cents < 0:
+            raise ValueError("negative action amount")
+        if not isinstance(self.action_type, ActionType) or not isinstance(self.reversibility, bool):
+            raise TypeError("invalid action type or reversibility")
+        if not isinstance(self.actor_role, Role) or not self.idempotency_key.strip():
+            raise ValueError("role and idempotency key required")
+
+
+@dataclass(frozen=True, eq=False)
+class ApprovalRequest:
+    approval_id: str
+    intent_id: str
+    required_approvers: tuple[str, ...]
+    state: ApprovalState = field(default=ApprovalState.DRAFT, init=False)
+    approved_by: tuple[str, ...] = field(default=(), init=False)
+    rejected_by: str | None = field(default=None, init=False)
+    reason: str | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.required_approvers, str):
+            raise ValueError("expected a sequence of approvers")
+        chain = tuple(dict.fromkeys(self.required_approvers))
+        object.__setattr__(self, "required_approvers", chain)
+        if not chain or any(not isinstance(a, str) or not a.strip() for a in chain):
+            raise ValueError("approvers required")
+
+    def _require(self, *states: ApprovalState) -> None:
+        if self.state not in states:
+            raise InvalidStateTransitionError(self.state)
+
+    def _authorize(self, approver: str) -> None:
+        if approver not in self.required_approvers:
+            raise UnauthorizedApproverError(approver)
+
+    def submit(self) -> None:
+        self._require(ApprovalState.DRAFT)
+        object.__setattr__(self, "state", ApprovalState.PENDING)
+
+    def approve(self, approver: str) -> None:
+        self._require(ApprovalState.PENDING)
+        self._authorize(approver)
+        if approver in self.approved_by:
+            raise DuplicateApprovalError(approver)
+        object.__setattr__(self, "approved_by", self.approved_by + (approver,))
+        if set(self.approved_by) == set(self.required_approvers):
+            object.__setattr__(self, "state", ApprovalState.APPROVED)
+
+    def reject(self, approver: str, reason: str = "") -> None:
+        self._require(ApprovalState.DRAFT, ApprovalState.PENDING, ApprovalState.APPROVED)
+        self._authorize(approver)
+        object.__setattr__(self, "rejected_by", approver)
+        object.__setattr__(self, "reason", reason)
+        object.__setattr__(self, "state", ApprovalState.REJECTED)
+
+    def mark_executed(self) -> None:
+        self._require(ApprovalState.APPROVED)
+        object.__setattr__(self, "state", ApprovalState.EXECUTED)
+
+
+@dataclass(frozen=True)
+class ApprovalSnapshot:
+    approval_id: str
+    intent_id: str
+    required_approvers: tuple[str, ...]
+    state: ApprovalState
+    approved_by: tuple[str, ...]
+    rejected_by: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class ActionLedgerRecord:
+    record_id: str
+    action_type: ActionType
+    object_ref: str
+    risk_level: RiskLevel
+    outcome: PolicyOutcome
+    approval_id: str | None
+    idempotency_key: str
+    policy_version: str
+    created_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if not self.policy_version.strip():
+            raise ValueError("missing policy version")
+
+
+def _aware(timestamp: datetime) -> datetime:
+    # Legacy timestamps without an offset are interpreted as UTC.
+    return timestamp.replace(tzinfo=UTC) if timestamp.utcoffset() is None else timestamp
+
+
+class ActionLedger:
+    def __init__(self) -> None:
+        self._records: list[ActionLedgerRecord] = []
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def append(self, record: ActionLedgerRecord) -> None:
+        self._records.append(record)
+
+    def query(
+        self,
+        action_type: ActionType | None = None,
+        risk_level: RiskLevel | None = None,
+        outcome: PolicyOutcome | None = None,
+        object_ref: str | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+    ) -> list[ActionLedgerRecord]:
+        if start_at is not None:
+            start_at = _aware(start_at)
+        if end_at is not None:
+            end_at = _aware(end_at)
+        return [
+            r
+            for r in self._records
+            if (action_type is None or r.action_type == action_type)
+            and (risk_level is None or r.risk_level == risk_level)
+            and (outcome is None or r.outcome == outcome)
+            and (object_ref is None or r.object_ref == object_ref)
+            and (start_at is None or r.created_at is not None and _aware(r.created_at) >= start_at)
+            and (end_at is None or r.created_at is not None and _aware(r.created_at) <= end_at)
+        ]
+
+    def summarize(
+        self, records: Iterable[ActionLedgerRecord] | None = None
+    ) -> dict[str, dict[str, int]]:
+        outcomes: Counter[str] = Counter()
+        risks: Counter[str] = Counter()
+        for record in self._records if records is None else records:
+            outcomes[record.outcome.value] += 1
+            risks[record.risk_level.value] += 1
+        return {"outcome": dict(outcomes), "risk_level": dict(risks)}
+
+
+class RBACGuard:
+    _allowed = {
+        Role.PLANNER: {"read", "run", "resume"},
+        Role.BUYER: {"read", "run"},
+        Role.VIEWER: {"read"},
+        Role.APPROVER_MANAGER: {"read", "approve", "reject"},
+        Role.APPROVER_FINANCE: {"read", "approve", "reject"},
+        Role.APPROVER_DIRECTOR: {"read", "approve", "reject"},
+        Role.FINANCE: {"read"},
+        Role.ADS_OPERATOR: {"read", "run"},
+        Role.CS_AGENT: {"read", "run"},
+        Role.SAFETY_OFFICER: {"read"},
+        Role.ADMIN: {"read", "run", "resume"},
+    }
+
+    @classmethod
+    def require(cls, role: Role, operation: str) -> None:
+        if not isinstance(role, Role) or operation not in cls._allowed.get(role, set()):
+            raise PermissionDenied(operation)
+
+
+@dataclass(frozen=True)
+class PolicyReplayResult:
+    policy_version: str
+    risk_level: RiskLevel
+    outcome: PolicyOutcome
+    required_approvers: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ControlPlaneDecision:
+    risk_level: RiskLevel
+    outcome: PolicyOutcome
+    policy_version: str
+    approval_id: str | None
+    required_approvers: tuple[str, ...]
+
+
+def _decide(intent: ActionIntent, risk: RiskLevel, mode: AutonomyLevel) -> PolicyOutcome:
+    if intent.action_type == ActionType.READ:
+        return PolicyOutcome.AUTO
+    if intent.action_type == ActionType.PAYMENT or mode == AutonomyLevel.ASSISTED:
+        return PolicyOutcome.DENY
+    if risk == RiskLevel.HIGH:
+        return PolicyOutcome.MULTI_APPROVAL
+    if (
+        mode == AutonomyLevel.AUTONOMOUS
+        and risk == RiskLevel.LOW
+        and intent.reversibility
+        and intent.action_type == ActionType.DRAFT
+    ):
+        return PolicyOutcome.AUTO
+    return PolicyOutcome.APPROVAL
+
+
+_APPROVERS = {
+    Role.APPROVER_MANAGER: "采购经理",
+    Role.APPROVER_FINANCE: "财务",
+    Role.APPROVER_DIRECTOR: "负责人",
+}
+
+
+def _assess(intent: ActionIntent, policy: PolicyVersion, risk: RiskLevel) -> PolicyReplayResult:
+    RBACGuard.require(intent.actor_role, "read" if intent.action_type == ActionType.READ else "run")
+    outcome = _decide(intent, risk, policy.autonomy_level)
+    chain: tuple[str, ...] = ()
+    if outcome == PolicyOutcome.APPROVAL:
+        chain = ("采购经理",)
+    elif outcome == PolicyOutcome.MULTI_APPROVAL:
+        chain = ("采购经理", "财务", "负责人")
+    return PolicyReplayResult(policy.version, risk, outcome, chain)
+
+
+class ControlPlane:
+    __slots__ = ("_approvals", "_clock", "ledger", "_policies")
+
+    def __init__(
+        self,
+        registry: PolicyRegistry,
+        ledger: ActionLedger | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._policies = registry
+        self.ledger = ledger if ledger is not None else ActionLedger()
+        self._approvals: dict[str, ApprovalRequest] = {}
+        self._clock = clock if clock is not None else lambda: datetime.now(UTC)
+
+    def get_approval(self, approval_id: str) -> ApprovalSnapshot:
+        request = self._approvals[approval_id]
+        return ApprovalSnapshot(
+            request.approval_id,
+            request.intent_id,
+            request.required_approvers,
+            request.state,
+            request.approved_by,
+            request.rejected_by,
+            request.reason,
+        )
+
+    def approve_request(self, approval_id: str, actor_role: Role) -> None:
+        RBACGuard.require(actor_role, "approve")
+        self._approvals[approval_id].approve(_APPROVERS[actor_role])
+
+    def reject_request(self, approval_id: str, actor_role: Role, reason: str = "") -> None:
+        RBACGuard.require(actor_role, "reject")
+        self._approvals[approval_id].reject(_APPROVERS[actor_role], reason)
+
+    def execute_approved(self, approval_id: str, actor_role: Role) -> None:
+        RBACGuard.require(actor_role, "resume")
+        self._approvals[approval_id].mark_executed()
+
+    def replay(
+        self, intent: ActionIntent, policy_version: str, *, fx: ExchangeRate | None = None
+    ) -> PolicyReplayResult:
+        policy = self._policies.get(policy_version)
+        return _assess(intent, policy, policy.assess_risk(intent.amount, fx=fx))
+
+    def evaluate(
+        self,
+        intent: ActionIntent,
+        *,
+        fx: ExchangeRate | None = None,
+        now: datetime | None = None,
+    ) -> ControlPlaneDecision:
+        policy = self._policies.active
+        risk = policy.assess_risk(intent.amount, fx)
+        timestamp = _aware(self._clock() if now is None else now)
+        seq = len(self.ledger) + 1
+
+        def record(outcome: PolicyOutcome, approval_id: str | None = None) -> None:
+            self.ledger.append(
+                ActionLedgerRecord(
+                    f"record-{seq}",
+                    intent.action_type,
+                    intent.object_ref,
+                    risk,
+                    outcome,
+                    approval_id,
+                    intent.idempotency_key,
+                    policy.version,
+                    timestamp,
+                )
+            )
+
+        try:
+            result = _assess(intent, policy, risk)
+        except PermissionDenied:
+            record(PolicyOutcome.DENY)
+            raise
+        outcome = result.outcome
+        chain = result.required_approvers
+        approval_id = None
+        if chain:
+            approval_id = f"approval-{seq}"
+            request = ApprovalRequest(approval_id, intent.intent_id, chain)
+            request.submit()
+            self._approvals[approval_id] = request
+        record(outcome, approval_id)
+        return ControlPlaneDecision(risk, outcome, policy.version, approval_id, chain)
