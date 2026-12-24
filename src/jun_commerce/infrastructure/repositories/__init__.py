@@ -1,3 +1,4 @@
+from .ads_operations_memory import InMemoryAdTrafficRepository
 from .profit_reconciliation_golden import (
     DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR,
     GoldenDifference,
@@ -32,6 +33,7 @@ from .supply_chain_memory import (
 )
 
 __all__ = [
+    "InMemoryAdTrafficRepository",
     "DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR",
     "GoldenDifference",
     "GoldenProfitBridgeCase",
