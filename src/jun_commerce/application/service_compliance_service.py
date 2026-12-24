@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from datetime import date
+from typing import Protocol, runtime_checkable
+
+from jun_commerce.domain.service_compliance import (
+    AfterSalesFourNumbers,
+    ApiKeyRoleResolverPort,
+    CitationClaim,
+    KnowledgeSearchPort,
+    QueryRewriterPort,
+    RetrievalTrace,
+    RewrittenQuery,
+    RMARecord,
+    RMARepository,
+    SafetyKeywordCatalogPort,
+    SearchQuery,
+    ServiceWorkflowState,
+    build_service_intent_messages,
+    check_commitment_boundary,
+    coerce_service_intent,
+    compute_return_rate,
+    isolate_customer_message,
+    parse_service_intent_rule_based,
+    rewrite_query_deterministic,
+    summarize_after_sales_four_numbers,
+    triage_three_c_complaint,
+    verify_citation_support,
+)
+from jun_commerce.domain.shared.control_plane import Role
+from jun_commerce.domain.shared.evidence import StopReason
+from jun_commerce.domain.shared.ports import LLMPort
+
+
+@runtime_checkable
+class _AllRecords(Protocol):
+    def list_all(self) -> tuple[RMARecord, ...]: ...
+
+
+@dataclass(frozen=True)
+class ServiceComplianceService:
+    rma_repo: RMARepository
+    knowledge_store: KnowledgeSearchPort
+    api_key_resolver: ApiKeyRoleResolverPort
+    safety_catalog: SafetyKeywordCatalogPort
+    query_rewriter: QueryRewriterPort | None = None
+    llm: LLMPort | None = None
+
+    def node_isolate_and_safety(
+        self,
+        state: ServiceWorkflowState,
+        *,
+        model: str = "",
+        batch: str = "",
+        usage_context: str = "",
+    ) -> ServiceWorkflowState:
+        assessment = isolate_customer_message(state.raw_customer_message)
+        ticket = triage_three_c_complaint(
+            state.raw_customer_message,
+            model=model,
+            batch=batch,
+            region=state.region or "",
+            usage_context=usage_context,
+            safety_signals=self.safety_catalog.safety_signals(),
+            malfunction_signals=self.safety_catalog.malfunction_signals(),
+            compatibility_signals=self.safety_catalog.compatibility_signals(),
+        )
+        return replace(
+            state,
+            isolated_message=assessment.isolated_text,
+            injection_assessment=assessment,
+            safety_escalation=ticket,
+            handoff_required=ticket.escalated or state.handoff_required,
+            handoff_reason=StopReason.SAFETY_ESCALATION.value
+            if ticket.escalated
+            else state.handoff_reason,
+        )
+
+    def node_classify_intent(self, state: ServiceWorkflowState) -> ServiceWorkflowState:
+        raw = state.raw_customer_message
+        if self.llm is not None:
+            isolated = state.isolated_message or isolate_customer_message(raw).isolated_text
+            try:
+                response = self.llm.complete(
+                    build_service_intent_messages(isolated), temperature=0.0
+                )
+                payload = json.loads(response.content)
+                if isinstance(payload, dict):
+                    return replace(state, parsed_intent=coerce_service_intent(payload, raw))
+            except Exception:
+                pass
+        return replace(state, parsed_intent=parse_service_intent_rule_based(raw))
+
+    def _rewrite(self, raw: str) -> RewrittenQuery:
+        if self.query_rewriter is None:
+            return rewrite_query_deterministic(raw)
+        return self.query_rewriter.rewrite(raw)
+
+    def node_rewrite_query(self, state: ServiceWorkflowState) -> ServiceWorkflowState:
+        return replace(state, rewritten_query=self._rewrite(state.raw_customer_message))
+
+    def _search(
+        self,
+        rewritten: RewrittenQuery,
+        role: Role,
+        as_of: date,
+        region: str | None,
+        category: str | None,
+        limit: int,
+    ) -> RetrievalTrace:
+        query = SearchQuery(
+            rewritten.raw_query,
+            rewritten.semantic_query,
+            rewritten.exact_identifiers,
+            as_of,
+            region,
+            category,
+            limit,
+        )
+        trace = self.knowledge_store.search(query, actor_role=role)
+        return replace(trace, rewritten_query=rewritten)
+
+    def search_knowledge(
+        self,
+        raw_query: str,
+        *,
+        api_key: str,
+        as_of: date,
+        region: str | None = None,
+        category: str | None = None,
+        limit: int = 5,
+        claimed_role: str | None = None,
+    ) -> RetrievalTrace:
+        role = self.api_key_resolver.resolve_role(api_key)
+        return self._search(self._rewrite(raw_query), role, as_of, region, category, limit)
+
+    def node_retrieve_and_rerank(
+        self,
+        state: ServiceWorkflowState,
+        *,
+        api_key: str,
+        limit: int = 5,
+        claimed_role: str | None = None,
+    ) -> ServiceWorkflowState:
+        role = self.api_key_resolver.resolve_role(api_key)
+        rewritten = state.rewritten_query or self._rewrite(state.raw_customer_message)
+        trace = self._search(rewritten, role, state.as_of, state.region, state.category, limit)
+        return replace(
+            state,
+            rewritten_query=rewritten,
+            retrieval_trace=trace,
+            handoff_required=state.handoff_required or not trace.hits,
+            handoff_reason=state.handoff_reason or (None if trace.hits else "no_applicable_rules"),
+        )
+
+    def node_verify_draft(
+        self,
+        state: ServiceWorkflowState,
+        *,
+        draft_text: str,
+        claims: tuple[CitationClaim, ...] = (),
+        order_status: str = "",
+        has_refund_receipt: bool = False,
+    ) -> ServiceWorkflowState:
+        hits = state.retrieval_trace.hits if state.retrieval_trace else ()
+        results = tuple(verify_citation_support(claim, hits) for claim in claims)
+        boundary = check_commitment_boundary(
+            draft_text,
+            order_status=order_status,
+            has_refund_receipt=has_refund_receipt,
+            applicable_rules=tuple(hit.rule for hit in hits),
+        )
+        reason = state.handoff_reason
+        if any(not result.passed for result in results):
+            reason = reason or "unsupported_citation"
+        if not boundary.compliant:
+            reason = reason or "commitment_violation"
+        return replace(
+            state,
+            draft_text=draft_text,
+            citation_results=results,
+            commitment_result=boundary,
+            handoff_required=state.handoff_required or reason is not None,
+            handoff_reason=reason,
+        )
+
+    def node_finalize_handoff(self, state: ServiceWorkflowState) -> ServiceWorkflowState:
+        if state.draft_text.strip() and not state.citation_results and not state.handoff_required:
+            return replace(state, handoff_required=True, handoff_reason="missing_citation")
+        return replace(state)
+
+    def handle_customer_inquiry(
+        self,
+        raw_message: str,
+        *,
+        session_id: str,
+        api_key: str,
+        as_of: date,
+        region: str | None = None,
+        category: str | None = None,
+        order_no: str | None = None,
+        model: str = "",
+        batch: str = "",
+        usage_context: str = "",
+        draft_text: str = "",
+        claims: tuple[CitationClaim, ...] = (),
+        order_status: str = "",
+        has_refund_receipt: bool = False,
+        claimed_role: str | None = None,
+        conversation_history: tuple[str, ...] = (),
+    ) -> ServiceWorkflowState:
+        state = ServiceWorkflowState(
+            session_id, conversation_history, raw_message, as_of, region, category, order_no
+        )
+        state = self.node_isolate_and_safety(
+            state, model=model, batch=batch, usage_context=usage_context
+        )
+        if state.handoff_required:
+            return state
+        state = self.node_classify_intent(state)
+        state = self.node_rewrite_query(state)
+        state = self.node_retrieve_and_rerank(state, api_key=api_key)
+        state = self.node_verify_draft(
+            state,
+            draft_text=draft_text,
+            claims=claims,
+            order_status=order_status,
+            has_refund_receipt=has_refund_receipt,
+        )
+        return self.node_finalize_handoff(state)
+
+    def summarize_rma_metrics(self, order_no: str | None = None) -> AfterSalesFourNumbers:
+        if order_no is not None:
+            records = self.rma_repo.list_by_order(order_no)
+        elif isinstance(self.rma_repo, _AllRecords):
+            records = self.rma_repo.list_all()
+        else:
+            raise ValueError("仓储不支持全量读取，请指定订单号")
+        return summarize_after_sales_four_numbers(records)
+
+    calculate_return_rate = staticmethod(compute_return_rate)
