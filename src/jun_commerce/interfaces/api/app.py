@@ -1,6 +1,12 @@
 import asyncio
 import json
-from collections.abc import AsyncIterator
+import logging
+import re
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import fields, is_dataclass
+from datetime import date
+from decimal import Decimal
+from enum import Enum
 from typing import Annotated
 
 from fastapi import FastAPI, Header, Request
@@ -8,8 +14,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from jun_commerce.domain.product_research.models import PipelineRunResult, PipelineStage
-from jun_commerce.domain.shared.control_plane import PermissionDenied, PolicyOutcome, Role
+from jun_commerce.domain.shared.control_plane import PermissionDenied, PolicyOutcome
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
+from jun_commerce.logging import redact_sensitive_data
 
 from . import schemas as s
 from .deps import (
@@ -21,6 +28,32 @@ from .deps import (
 )
 
 KeyHeader = Annotated[str | None, Header(alias="X-API-Key")]
+
+
+def _json_value(value: object) -> object:
+    if isinstance(value, Enum):
+        return _json_value(value.value)
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(_json_value(k)): _json_value(v) for k, v in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _json_value(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(map(_json_value, value), key=lambda item: json.dumps(item, sort_keys=True))
+    return value
+
+
+def _redact_isolated(message: str) -> str:
+    start, end = "<untrusted_customer_text>", "</untrusted_customer_text>"
+    content = message.removeprefix(start).removesuffix(end)
+    cleaned = redact_sensitive_data(None, "info", {"text": content})["text"]
+    masked = re.sub(r"[\w.%+-]+@[\w.-]+|\+?\d(?:[ .()\-]*\d){6,}", "[REDACTED]", cleaned)
+    return f"{start}{masked}{end}"
 
 
 def _event(name: str, **data: object) -> str:
@@ -126,10 +159,14 @@ def create_app(
     def chat(body: s.ProductResearchChatRequest) -> s.ProductResearchChatResponse:
         response = c.product_research_service.handle_query(body.query)
         run = response.pipeline_result
+        tool = _json_value(response.tool_result)
+        if tool is not None and not isinstance(tool, dict):
+            raise TypeError("Expected a structured tool result")
         return s.ProductResearchChatResponse(
             intent=response.parsed_intent.intent.value,
             mode=response.route,
             answer=response.answer,
+            tool_result=tool,
             early_stop_reason=run.early_stop.reason_code if run and run.early_stop else None,
             pipeline_stages=[stage.value for stage in run.executed_stages] if run else [],
             report_markdown=run.report_markdown if run else "",
@@ -144,7 +181,12 @@ def create_app(
         )
 
     @api.post("/api/v1/supply-chain/replenish")
-    def replenish(body: s.SupplyChainReplenishRequest) -> s.SupplyChainReplenishResponse:
+    def replenish(
+        body: s.SupplyChainReplenishRequest, key: KeyHeader = None
+    ) -> s.SupplyChainReplenishResponse:
+        if not key:
+            raise PermissionDenied("Missing credential")
+        actor_role = c.api_key_resolver.resolve_role(key)
         case = (
             c.supply_cases.get(body.case_id)
             if body.case_id
@@ -159,8 +201,9 @@ def create_app(
             sku_key=case.sku,
             as_of=body.as_of or case.as_of,
             idempotency_key=body.idempotency_key or case.key,
-            actor_role=Role.PLANNER,
+            actor_role=actor_role,
         )
+        logging.getLogger(__name__).info("Replenishment actor_role=%s", actor_role.value)
         d = run.decision
         calc = d.calculation
         policy = run.control_plane_decision
@@ -233,7 +276,7 @@ def create_app(
         )
         trace = state.retrieval_trace
         return s.ServiceInquiryResponse(
-            isolated_message=state.isolated_message,
+            isolated_message=_redact_isolated(state.isolated_message),
             injection_detected=bool(
                 state.injection_assessment and state.injection_assessment.injection_detected
             ),

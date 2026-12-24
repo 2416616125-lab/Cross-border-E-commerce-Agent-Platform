@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -22,6 +23,10 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container
 
+SUPPLY = "/api/v1/supply-chain/replenish"
+PLANNER = {"X-API-Key": "planner-key"}
+CHAT = "/api/v1/product-research/chat"
+TREND = "ergonomic wireless mouse trend timeframe=16m"
 SEARCH = "/data-lab/knowledge/search"
 INQUIRY = "/api/v1/service/inquiry"
 STREAM = "/api/v1/product-research/pipeline/stream"
@@ -84,7 +89,8 @@ def test_chat_and_stream(client: TestClient) -> None:
 
 
 def test_supply_and_ledger(client: TestClient) -> None:
-    path = "/api/v1/supply-chain/replenish"
+    path = SUPPLY
+    client.headers.update(PLANNER)
     result = client.post(
         path, json={"sku": "store-A_T恤_白_M", "idempotency_key": "api-test"}
     ).json()
@@ -96,6 +102,73 @@ def test_supply_and_ledger(client: TestClient) -> None:
     )
     stopped = client.post(path, json={"case_id": "missing_sales_empty"}).json()
     assert stopped["stop_reason"] == "missing_sales"
+
+
+def test_replenishment_identity_and_conflict(caplog: pytest.LogCaptureFixture) -> None:
+    app = create_app()
+    container = app.state.container
+    drafts = container.supply_chain_service.draft_repo
+    key = "review-01"
+    body = {"case_id": "srs_main_230_to_240", "idempotency_key": key, "claimed_role": "planner"}
+    with TestClient(app) as client:
+        for auth in ({}, {"X-API-Key": "invalid"}, {"X-API-Key": "viewer-key"}):
+            assert client.post(SUPPLY, json=body, headers=auth).status_code == 403
+            assert drafts.get_by_idempotency_key(key) is None
+        records = client.get("/api/v1/audit/ledger").json()
+        assert [r["decision"] for r in records] == ["deny"]
+
+        body["claimed_role"] = "admin"
+        service = container.supply_chain_service
+        with (
+            caplog.at_level(logging.INFO, logger="jun_commerce.interfaces.api.app"),
+            patch.object(
+                type(service), "run_replenishment", wraps=service.run_replenishment
+            ) as run,
+        ):
+            first = client.post(SUPPLY, json=body, headers=PLANNER)
+        assert first.status_code == 200 and first.json()["suggested_qty"] == 240
+        assert run.call_args.kwargs["actor_role"] is Role.PLANNER
+        assert "actor_role=planner" in caplog.text
+        original = drafts.get_by_idempotency_key(key)
+        assert original.suggested_qty == 240
+
+        body["case_id"] = "idempotency_conflict_changed_qty"
+        second = client.post(SUPPLY, json=body, headers=PLANNER).json()
+        assert second["status"] == "stop" and second["stop_reason"] == "idempotency_conflict"
+        assert second["suggested_qty"] == 280
+        assert drafts.get_by_idempotency_key(key) == original
+        seeded = client.post(SUPPLY, json={"case_id": body["case_id"]}, headers=PLANNER)
+        assert seeded.json()["stop_reason"] == "idempotency_conflict"
+
+
+def test_single_tool_projection(client: TestClient) -> None:
+    chat = client.post(CHAT, json={"query": TREND}).json()
+    assert chat["mode"] == "single_tool"
+    tool = chat["tool_result"]
+    assert tool["source"] and tool["confidence"] in {"low", "medium", "high"}
+    assert tool["evidence"] and tool["updated_at"] and tool["error"] is None
+    assert tool["cached"] is False
+    data = tool["data"]
+    assert data["direction"] == "up" and data["timeframe"] == "16m"
+    assert len(data["trend_data"]) == 16
+    assert data["trend_data"][0] == {"label": "2024-11", "value": "20"}
+
+
+def test_private_inquiry_and_stateless_stub(headers: dict[str, str]) -> None:
+    app = create_app()
+    contacts = ("sample+case@example.test", "13800138000", "12345678901234567890")
+    message = "退货咨询 " + "，".join(contacts)
+    with TestClient(app) as client:
+        for _ in range(3):
+            assert client.post(CHAT, json={"query": TREND}).status_code == 200
+            response = client.post(INQUIRY, json={"message": message}, headers=headers)
+            assert response.status_code == 200
+            assert all(contact not in response.text for contact in contacts)
+            isolated = response.json()["isolated_message"]
+            assert isolated.startswith("<untrusted_customer_text>退货咨询")
+            assert isolated.endswith("</untrusted_customer_text>")
+            assert "[REDACTED]" in isolated
+        assert len(app.state.container.llm.calls) == 0
 
 
 def test_profit_and_ads(client: TestClient) -> None:

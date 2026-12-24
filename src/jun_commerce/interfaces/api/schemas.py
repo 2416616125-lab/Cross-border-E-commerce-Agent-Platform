@@ -34,6 +34,7 @@ class ProductResearchChatResponse(BaseModel):
     intent: str
     mode: str
     answer: str
+    tool_result: dict[str, object] | None = None
     early_stop_reason: str | None
     pipeline_stages: list[str]
     report_markdown: str
@@ -47,6 +48,7 @@ class ProductResearchPipelineRequest(RequestModel):
 
 
 class SupplyChainReplenishRequest(RequestModel):
+    claimed_role: object = Field(default=None, exclude=True)
     sku: Text | None = None
     as_of: date | None = None
     idempotency_key: Text | None = None

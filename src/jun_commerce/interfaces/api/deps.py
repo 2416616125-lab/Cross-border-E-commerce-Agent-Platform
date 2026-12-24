@@ -18,14 +18,17 @@ from jun_commerce.domain.product_research.models import (
     ProfitInput,
     ToolResult,
 )
-from jun_commerce.domain.shared.control_plane import ControlPlane
+from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
+from jun_commerce.domain.shared.control_plane import ControlPlane, Role
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
+from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     build_service_compliance_from_golden,
     load_golden_service_cases,
 )
 from jun_commerce.infrastructure.llm.openai_compatible import build_llm_adapter
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.ads_operations_golden import (
     build_ads_service_from_golden,
     load_ad_traffic_cases,
@@ -101,6 +104,7 @@ class AdsScenario:
 @dataclass
 class AppContainer:
     settings: Settings
+    api_key_resolver: ApiKeyRoleResolverPort
     llm: LLMPort
     tool_registry: ToolRegistry
     control_plane: ControlPlane
@@ -131,7 +135,11 @@ def build_default_container(
         # Only trusted defaults here. Skip environment and dotenv sources for offline use.
         settings = Settings.model_construct(llm_provider="stub")
     if llm is None:
-        llm = build_llm_adapter(settings)
+        llm = (
+            StubLLMAdapter(record_calls=False)
+            if settings.llm_provider == "stub"
+            else build_llm_adapter(settings)
+        )
     provider = load_golden_research_provider()
     main_scenarios = load_main_scenarios()
     main = main_scenarios[0]
@@ -141,11 +149,14 @@ def build_default_container(
     scenarios: list[GoldenMainScenario | GoldenStopCase] = list(main_scenarios)
     scenarios.extend(load_stop_cases())
     for case in scenarios:
+        if isinstance(case, GoldenStopCase) and case.existing_draft is not None:
+            supply.draft_repo.save(case.existing_draft)
         service = (
             supply
             if case is main
             else replace(
                 build_service_from_golden(case),
+                draft_repo=supply.draft_repo,
                 control_plane=plane,
                 policy_registry=plane.policy_registry,
             )
@@ -163,6 +174,14 @@ def build_default_container(
     knowledge = load_golden_service_cases()
     return AppContainer(
         settings=settings,
+        api_key_resolver=InMemoryApiKeyRoleResolver(
+            {
+                **knowledge.api_keys,
+                "planner-key": Role.PLANNER,
+                "buyer-key": Role.BUYER,
+                "viewer-key": Role.VIEWER,
+            }
+        ),
         llm=llm,
         tool_registry=build_default_tool_registry(),
         control_plane=plane,

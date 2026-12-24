@@ -1,0 +1,234 @@
+"""Unified command line for the golden scenarios."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated
+
+import httpx
+import typer
+import uvicorn
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.table import Table
+
+from jun_commerce.config import get_settings
+from jun_commerce.domain.product_research.models import ProfitBreakdown
+from jun_commerce.domain.shared.tools import build_default_tool_registry
+from jun_commerce.interfaces.api.deps import build_default_container
+from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, golden_service_key
+
+app = typer.Typer(
+    name="jun-commerce", help="跨境电商 Agent 平台统一 CLI", pretty_exceptions_show_locals=False
+)
+console = Console(markup=False, highlight=False)
+Option = Annotated[str | None, typer.Option()]
+
+
+def _cell(value: object) -> str:
+    return "N/A" if value is None else str(value)
+
+
+@app.command()
+def tools(module: Option = None) -> None:
+    registry = build_default_tool_registry()
+    items = registry.list_by_module(module) if module is not None else registry.list_all()
+    table = Table("名称", "模块", "副作用", "摘要", "适用场景", title=f"工具清单 · {len(items)}")
+    for item in items:
+        table.add_row(
+            item.name, item.module, item.side_effect.value, item.summary, item.when_to_use
+        )
+    console.print(table)
+
+
+@app.command()
+def health() -> None:
+    container = build_default_container()
+    items = container.tool_registry.list_all()
+    console.print(container.settings.safe_summary())
+    console.print("模块", "、".join(dict.fromkeys(t.module for t in items)))
+    console.print("工具数", len(items))
+
+
+def handle_repl_command(command: str, cache_hits: int = 0, calls: int = 0) -> str | None:
+    """Return a display message or an action token, leaving all I/O to the loop."""
+    if not command.startswith("/"):
+        return None
+    return {
+        "/help": "/help 帮助  /tools 工具  /clear 清屏  /cache 缓存  /exit 退出",
+        "/tools": "tools",
+        "/clear": "clear",
+        "/cache": f"本次会话工具缓存命中 {cache_hits}/{calls}",
+        "/exit": "exit",
+    }.get(command, "未知命令，请输入 /help")
+
+
+@app.command()
+def research(
+    query: Annotated[str | None, typer.Argument()] = None,
+    repl: bool = False,
+    use_env_llm: bool = False,
+) -> None:
+    try:
+        container = (
+            build_default_container(get_settings()) if use_env_llm else build_default_container()
+        )
+    except ValueError:
+        console.print("调研配置无效，请检查模型配置。")
+        raise typer.Exit(1) from None
+    hits = calls = 0
+
+    def ask(line: str) -> None:
+        nonlocal hits, calls
+        result = container.product_research_service.handle_query(line)
+        console.print("意图", result.parsed_intent.intent.value, "模式", result.route)
+        run = result.pipeline_result
+        if run:
+            if run.early_stop:
+                console.print("早停原因", run.early_stop.reason_code, run.early_stop.message)
+            console.print(Markdown(run.report_markdown))
+            results = list(run.stage_results.values())
+        elif result.tool_result:
+            results = [result.tool_result]
+            console.print(
+                "来源", result.tool_result.source, "置信度", result.tool_result.confidence.value
+            )
+            console.print(result.tool_result.data)
+        else:
+            results = []
+            console.print(Markdown(result.answer))
+        for item in results:
+            calls += 1
+            hits += int(item.cached)
+            if isinstance(item.data, ProfitBreakdown):
+                margin = item.data.profit_margin_pct
+                console.print("利润率", f"{margin}%" if margin is not None else "N/A")
+
+    if query is not None and not repl:
+        ask(query)
+        return
+    while True:
+        try:
+            line = input("选品 /help > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not line:
+            continue
+        action = handle_repl_command(line, hits, calls)
+        if action == "exit":
+            return
+        if action == "clear":
+            console.clear()
+        elif action == "tools":
+            tools("product_research")
+        elif action is not None:
+            console.print(action)
+        else:
+            ask(line)
+
+
+@contextmanager
+def _offline() -> Iterator[WorkbenchApiClient]:
+    try:
+        with WorkbenchApiClient() as client:
+            yield client
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 403:
+            console.print("无权限，请检查访问凭据。")
+        else:
+            console.print("请求失败，请检查金样参数。")
+        raise typer.Exit(1) from None
+    except ValueError:
+        console.print("输入参数无效。")
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def supply_chain(sku: Option = None, api_key: str = "planner-key") -> None:
+    with _offline() as client:
+        plan = client.supply_chain_replenish(sku, api_key=api_key)
+    console.print(
+        "SKU",
+        plan["sku"],
+        "净缺口",
+        _cell(plan["net_gap"]),
+        "建议补货量",
+        _cell(plan["suggested_qty"]),
+    )
+    console.print(
+        "停止原因",
+        plan["stop_reason"] or "无",
+        "需要审批",
+        "是" if plan["requires_approval"] else "否",
+    )
+
+
+@app.command()
+def profit(order_no: Option = None) -> None:
+    with _offline() as client:
+        bridge = client.profit_bridge(order_no)
+    console.print(
+        bridge["order_no"],
+        bridge["currency"],
+        "净实收",
+        bridge["net_sales"],
+        "贡献利润",
+        _cell(bridge["contribution_profit"]),
+        "贡献率",
+        _cell(bridge["contribution_rate_display"]),
+    )
+    if bridge["stop_reason"] or bridge["note"]:
+        console.print(bridge["stop_reason"] or "", bridge["note"] or "")
+    table = Table("项目", "状态", "金额", "币种", "来源", "备注", title="扣费范围表")
+    for row in bridge["deduction_scope"]["items"]:
+        fields = ("item_name", "status", "amount", "currency", "source", "note")
+        table.add_row(*(_cell(row[k]) for k in fields))
+    console.print(table)
+
+
+@app.command()
+def ads() -> None:
+    with _offline() as client:
+        funnel = client.ads_funnel()
+    table = Table("币种", "窗口(天)", "花费", "归因销售", "CTR", "CPC", "CVR", "ACOS", "ROAS")
+    for row in funnel["groups"]:
+        fields = (
+            "currency",
+            "attribution_window_days",
+            "spend",
+            "attributed_sales",
+            "ctr",
+            "cpc",
+            "cvr",
+            "acos_display",
+            "roas",
+        )
+        table.add_row(*(_cell(row[k]) for k in fields))
+    console.print(table)
+    if funnel["blocked_records"]:
+        console.print("阻断记录", funnel["blocked_records"])
+
+
+@app.command()
+def service(query: str, api_key: Option = None) -> None:
+    with _offline() as client:
+        result = client.service_inquiry(query, golden_service_key() if api_key is None else api_key)
+    console.print(
+        "消息已隔离", bool(result["isolated_message"]), "检测到注入", result["injection_detected"]
+    )
+    console.print("3C 安全升级", result["safety_escalated"], "命中规则数", result["hits_count"])
+    console.print(
+        "规则冲突",
+        result["rule_conflicts"] or "无",
+        "人工转交",
+        result["handoff_required"],
+        result["handoff_reason"] or "",
+    )
+
+
+@app.command()
+def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
+    uvicorn.run("jun_commerce.interfaces.api.app:app", host=host, port=port)
+
+
+if __name__ == "__main__":
+    app()
