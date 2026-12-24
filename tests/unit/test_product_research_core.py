@@ -124,6 +124,16 @@ class MarketTests(TestCase):
                 with self.assertRaises(DuplicateListingConflictError):
                     compute_competitor_analysis("x", US, rows)
 
+    def test_duplicate_asin_whitespace(self) -> None:
+        a = replace(EMPTY, asin=" B001 ", price=usd(100))
+        b = replace(a, asin="B001")
+        for rows in ((a, b), (b, a)):
+            self.assertEqual(compute_market_overview("x", US, rows).total_product_count, 1)
+            self.assertEqual(compute_competitor_analysis("x", US, rows).asins, ("B001",))
+        for conflict in (replace(b, title="other"), replace(b, price=Money(100, "GBP"))):
+            with self.assertRaises(DuplicateListingConflictError):
+                compute_market_overview("x", US, (a, conflict))
+
     def test_duplicate_asin_missing_price_conflict(self) -> None:
         priced = replace(EMPTY, price=usd(0))
         for compute in (compute_market_overview, compute_competitor_analysis):

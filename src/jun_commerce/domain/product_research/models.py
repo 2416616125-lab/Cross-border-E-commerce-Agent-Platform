@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import ItemsView, Iterator, Mapping, ValuesView
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
+from math import isfinite
 from typing import Generic, TypeVar
 
 from jun_commerce.domain.shared.evidence import Confidence
@@ -82,18 +83,46 @@ def check_money(value: Money, currency: str | None = None) -> None:
         raise CurrencyMismatchError(f"{value.currency} != {currency}")
 
 
-@dataclass(frozen=True, eq=False)
-class _Params(Mapping[str, str]):
-    entries: tuple[tuple[str, str], ...] = ()
+K = TypeVar("K")
 
-    def __getitem__(self, key: str) -> str:
+
+class _SnapshotItems(ItemsView[K, T]):
+    def __init__(self, snapshot: _Snapshot[K, T]) -> None:
+        super().__init__(snapshot)
+        self._entries = snapshot.entries
+
+    def __iter__(self) -> Iterator[tuple[K, T]]:
+        return iter(self._entries)
+
+
+class _SnapshotValues(ValuesView[T], Generic[K, T]):
+    def __init__(self, snapshot: _Snapshot[K, T]) -> None:
+        super().__init__(snapshot)
+        self._entries = snapshot.entries
+
+    def __iter__(self) -> Iterator[T]:
+        return (value for _, value in self._entries)
+
+
+@dataclass(frozen=True, eq=False)
+class _Snapshot(Mapping[K, T]):
+    entries: tuple[tuple[K, T], ...] = ()
+
+    def __getitem__(self, key: K) -> T:
         for name, value in self.entries:
             if name == key:
                 return value
         raise KeyError(key)
 
-    def __iter__(self) -> Iterator[str]:
+    def __iter__(self) -> Iterator[K]:
         return (name for name, _ in self.entries)
+
+    # 冻结可能让原本不同的键相等，遍历时不能再按键查值。
+    def items(self) -> ItemsView[K, T]:
+        return _SnapshotItems(self)
+
+    def values(self) -> ValuesView[T]:
+        return _SnapshotValues(self)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -104,13 +133,95 @@ class ParsedIntent:
     intent: ResearchIntent
     keyword: str
     marketplace: Marketplace = Marketplace.US
-    additional_params: Mapping[str, str] = field(default_factory=_Params)
+    additional_params: Mapping[str, str] = field(default_factory=_Snapshot)
 
     def __post_init__(self) -> None:
         entries = tuple(self.additional_params.items())
         if any(not isinstance(s, str) for pair in entries for s in pair):
             raise TypeError("string parameters required")
-        object.__setattr__(self, "additional_params", _Params(entries))
+        object.__setattr__(self, "additional_params", _Snapshot(entries))
+
+
+class SnapshotLimit(Enum):
+    UNSUPPORTED = "[unsupported]"
+    CIRCULAR = "<circular>"
+    TRUNCATED = "<truncated>"
+
+
+@dataclass(frozen=True)
+class _SetSnapshot:
+    """保留冻结后不可哈希或彼此相等的集合成员。"""
+
+    members: tuple[object, ...]
+
+
+def _renderable_integer(value: int) -> bool:
+    try:
+        str(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _immutable_enum_value(value: object, depth: int = 0) -> bool:
+    if type(value) is int:
+        return _renderable_integer(value)
+    if type(value) is Decimal:
+        return value.is_finite()
+    if type(value) in (str, bool, bytes, type(None)):
+        return True
+    if depth >= 16 or not isinstance(value, (tuple, frozenset)):
+        return False
+    return all(_immutable_enum_value(item, depth + 1) for item in value)
+
+
+def _freeze(value: object, active: set[int]) -> object:
+    if id(value) in active:
+        return SnapshotLimit.CIRCULAR
+    if len(active) >= 16:
+        return SnapshotLimit.TRUNCATED
+    if isinstance(value, Enum):
+        if _immutable_enum_value(value.value):
+            return value
+        return _freeze(value.value, active | {id(value)})
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else SnapshotLimit.UNSUPPORTED
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if _renderable_integer(value) else SnapshotLimit.UNSUPPORTED
+    if isinstance(value, (str, bool, datetime, Money)) or value is None:
+        return value
+    if isinstance(value, float):
+        return Decimal(str(value)) if isfinite(value) else SnapshotLimit.UNSUPPORTED
+    path = active | {id(value)}
+    if isinstance(value, Mapping):
+        return _Snapshot(tuple((_freeze(k, path), _freeze(v, path)) for k, v in value.items()))
+    if isinstance(value, (set, frozenset)):
+        members = tuple(_freeze(item, path) for item in value)
+        try:
+            frozen = frozenset(members)
+        except TypeError:
+            return _SetSnapshot(members)
+        return frozen if len(frozen) == len(members) else _SetSnapshot(members)
+    if isinstance(value, (tuple, list)):
+        return tuple(_freeze(item, path) for item in value)
+    if is_dataclass(value) and not isinstance(value, type):
+        if type(value).__module__ == __name__:
+            return value
+        return _Snapshot(
+            tuple((f.name, _freeze(getattr(value, f.name), path)) for f in fields(value))
+        )
+    return SnapshotLimit.UNSUPPORTED
+
+
+def contains_unsupported(value: object) -> bool:
+    """检查已冻结且有深度限制的扩展工具数据。"""
+    if isinstance(value, Mapping):
+        return any(contains_unsupported(k) or contains_unsupported(v) for k, v in value.items())
+    if isinstance(value, _SetSnapshot):
+        return contains_unsupported(value.members)
+    if isinstance(value, (tuple, frozenset)):
+        return any(contains_unsupported(item) for item in value)
+    return value is SnapshotLimit.UNSUPPORTED
 
 
 @dataclass(frozen=True)
@@ -127,6 +238,7 @@ class ToolResult(Generic[T]):
     def __post_init__(self) -> None:
         if self.updated_at.utcoffset() != timedelta(0):
             raise ValueError("UTC timestamp required")
+        object.__setattr__(self, "data", _freeze(self.data, set()))
 
 
 @dataclass(frozen=True)
@@ -222,6 +334,7 @@ class MarketOverview:
     note: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "top_brands", tuple(self.top_brands))
         for ratio in (self.brand_concentration, self.new_product_ratio):
             if ratio is not None:
                 _decimal(ratio, 1)
@@ -259,6 +372,8 @@ class TrendEvidence:
     formula: str
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "earlier_period", tuple(self.earlier_period))
+        object.__setattr__(self, "recent_period", tuple(self.recent_period))
         _decimal(self.earlier_avg)
         _decimal(self.recent_avg)
 
@@ -279,6 +394,8 @@ class TrendAnalysis:
     note: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "peak_months", tuple(self.peak_months))
+        object.__setattr__(self, "trend_data", tuple(self.trend_data))
         for rate in (self.growth_rate, self.yoy_growth):
             if rate is not None:
                 _finite(rate)
@@ -320,6 +437,8 @@ class CompetitorAnalysis:
     asins: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "competitors", tuple(self.competitors))
+        object.__setattr__(self, "asins", tuple(self.asins))
         if self.avg_rating is not None:
             _decimal(self.avg_rating, 5)
         if self.price_min is not None:
@@ -452,3 +571,61 @@ class ProfitBreakdown:
         for margin in (self.profit_margin, self.profit_margin_pct):
             if margin is not None:
                 _finite(margin)
+
+
+class PipelineStage(str, Enum):  # noqa: UP042
+    MARKET_OVERVIEW = "market_overview"
+    TREND = "trend"
+    CATEGORY = "category"
+    COMPETITOR = "competitor"
+    REVIEW = "review"
+    KEYWORD = "keyword"
+    PROFIT = "profit"
+    SUPPLIER = "supplier"
+    SCORE = "score"
+
+
+PIPELINE_STAGE_ORDER: tuple[PipelineStage, ...] = tuple(PipelineStage)
+
+
+def validate_target(value: Decimal) -> Decimal:
+    _decimal(value, 1)
+    return value
+
+
+@dataclass(frozen=True)
+class EarlyStopDecision:
+    stage: PipelineStage
+    reason_code: str
+    message: str
+    recommendation: str
+    target_profit_margin: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class PipelineRunResult:
+    keyword: str
+    marketplace: Marketplace
+    target_profit_margin: Decimal
+    executed_stages: tuple[PipelineStage, ...]
+    stage_results: Mapping[PipelineStage, ToolResult[object]]
+    early_stop: EarlyStopDecision | None = None
+    report_markdown: str = ""
+    report_fallback_used: bool = False
+    report_language: str = "zh"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "executed_stages", tuple(self.executed_stages))
+        validate_target(self.target_profit_margin)
+        object.__setattr__(self, "stage_results", _Snapshot(tuple(self.stage_results.items())))
+
+
+@dataclass(frozen=True)
+class ResearchResponse:
+    parsed_intent: ParsedIntent
+    route: str
+    pipeline_result: PipelineRunResult | None = None
+    tool_result: ToolResult[object] | None = None
+    answer: str = ""
+    fallback_from: ResearchIntent | None = None
+    fallback_reason: str | None = None

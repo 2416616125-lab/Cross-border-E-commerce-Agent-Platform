@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from math import gcd
 from statistics import mean, median
@@ -14,12 +15,14 @@ from .models import (
     CompetitorAnalysis,
     CompetitorItem,
     DuplicateListingConflictError,
+    EarlyStopDecision,
     FeeSchedule,
     MarketListingSample,
     MarketOverview,
     Marketplace,
     NumericStats,
     PeakMonth,
+    PipelineStage,
     PriceStats,
     ProfitBreakdown,
     ProfitInput,
@@ -38,6 +41,7 @@ def _unique(listings: Sequence[MarketListingSample]) -> tuple[MarketListingSampl
         asin = item.asin.strip()
         if not asin:
             continue
+        item = replace(item, asin=asin)
         if asin in seen:
             previous = seen[asin]
             # Money 跨币种比较会抛异常，先将同一商品的币种变化归为样本冲突。
@@ -346,3 +350,42 @@ def compute_profit_breakdown(
         fee_schedule.version,
         note,
     )
+
+
+def evaluate_stage(
+    stage: PipelineStage, data: object, target: Decimal, *, profit_requested: bool, failed: bool
+) -> EarlyStopDecision | None:
+    if (
+        stage is PipelineStage.TREND
+        and not failed
+        and isinstance(data, TrendAnalysis)
+        and data.direction is TrendDirection.DOWN
+    ):
+        return EarlyStopDecision(stage, "trend_down", "趋势下行", "建议放弃")
+    if stage is PipelineStage.PROFIT and profit_requested:
+        if failed or not isinstance(data, ProfitBreakdown) or data.profit_margin is None:
+            return EarlyStopDecision(
+                stage,
+                "profit_indeterminate",
+                "利润率无法确定",
+                "补齐成本、售价与费率后重算",
+                target_profit_margin=target,
+            )
+        if data.net_profit is None or data.selling_price.cents <= 0:
+            return EarlyStopDecision(
+                stage,
+                "profit_indeterminate",
+                "利润率无法确定",
+                "核对净利润与售价",
+                target_profit_margin=target,
+            )
+        numerator, denominator = target.as_integer_ratio()
+        if data.net_profit.cents * denominator < numerator * data.selling_price.cents:
+            return EarlyStopDecision(
+                stage,
+                "profit_below_target",
+                f"利润率 {data.net_profit.cents}/{data.selling_price.cents} 低于目标 {target}",
+                "建议调整定价或放弃",
+                target_profit_margin=target,
+            )
+    return None
