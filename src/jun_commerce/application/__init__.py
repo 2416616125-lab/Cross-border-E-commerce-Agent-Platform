@@ -1,8 +1,11 @@
 from .product_research_service import ProductResearchService
+from .profit_reconciliation_service import ProfitReconciliationService, ReconciliationReport
 from .supply_chain_service import PurchaseOrderResult, ReplenishmentRunOutcome, SupplyChainService
 
 __all__ = [
     "ProductResearchService",
+    "ProfitReconciliationService",
+    "ReconciliationReport",
     "PurchaseOrderResult",
     "ReplenishmentRunOutcome",
     "SupplyChainService",

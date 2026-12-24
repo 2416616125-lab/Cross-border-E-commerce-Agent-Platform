@@ -1,0 +1,364 @@
+{
+  "validity": {
+    "v1": {
+      "start": "2026-01-01",
+      "end": null
+    },
+    "old": {
+      "start": "2025-01-01",
+      "end": "2025-12-31"
+    }
+  },
+  "cases": {
+    "acc_031_multi_settlement_row_expansion": {
+      "period": "2026-01",
+      "store_id": "S1",
+      "as_of": "2026-01-31",
+      "resolution_deadlines": {},
+      "expected_lines": [
+        {
+          "record_id": "e1",
+          "order_no": "split",
+          "transaction_type": "sale",
+          "currency": "USD",
+          "amount": "100.00",
+          "sign_semantics": "receivable",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e2",
+          "order_no": "split",
+          "transaction_type": "refund",
+          "currency": "USD",
+          "amount": "6.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e3",
+          "order_no": "split",
+          "transaction_type": "refund",
+          "currency": "USD",
+          "amount": "4.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e4",
+          "order_no": "gap",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "20.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e5",
+          "order_no": "single",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "3.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        }
+      ],
+      "actual_lines": [
+        {
+          "record_id": "a1",
+          "order_no": "split",
+          "transaction_type": "sale",
+          "currency": "USD",
+          "amount": "60.00",
+          "sign_semantics": "receivable",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a2",
+          "order_no": "split",
+          "transaction_type": "sale",
+          "currency": "USD",
+          "amount": "40.00",
+          "sign_semantics": "receivable",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a3",
+          "order_no": "split",
+          "transaction_type": "refund",
+          "currency": "USD",
+          "amount": "3.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a4",
+          "order_no": "split",
+          "transaction_type": "refund",
+          "currency": "USD",
+          "amount": "7.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a5",
+          "order_no": "gap",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "25.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        }
+      ],
+      "ranked_differences": [
+        {
+          "order_no": "gap",
+          "difference": "5.00",
+          "evidence": "complete"
+        },
+        {
+          "order_no": "single",
+          "difference": "-3.00",
+          "evidence": "partial"
+        }
+      ]
+    },
+    "acc_041_missing_fee_rate_pending": {
+      "period": "2026-01",
+      "store_id": "S2",
+      "as_of": "2026-01-31",
+      "resolution_deadlines": {},
+      "expected_lines": [
+        {
+          "record_id": "e1",
+          "order_no": "absent",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "2.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": null
+        },
+        {
+          "record_id": "e2",
+          "order_no": "expired",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "3.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "old"
+        }
+      ],
+      "actual_lines": [
+        {
+          "record_id": "a1",
+          "order_no": "absent",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "4.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": null
+        },
+        {
+          "record_id": "a2",
+          "order_no": "expired",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "6.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "old"
+        }
+      ],
+      "ranked_differences": [
+        {
+          "order_no": "expired",
+          "difference": "3.00",
+          "evidence": "missing"
+        },
+        {
+          "order_no": "absent",
+          "difference": "2.00",
+          "evidence": "missing"
+        }
+      ]
+    },
+    "fr_050_impact_and_actionability_ranking": {
+      "period": "2026-01",
+      "store_id": "S3",
+      "as_of": "2026-01-31",
+      "resolution_deadlines": {
+        "urgent": "2026-02-02",
+        "later": "2026-02-10",
+        "alone": "2026-02-01"
+      },
+      "expected_lines": [
+        {
+          "record_id": "e1",
+          "order_no": "large",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "1.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": null
+        },
+        {
+          "record_id": "e2",
+          "order_no": "later",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "1.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e3",
+          "order_no": "urgent",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "1.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e4",
+          "order_no": "alone",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "1.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e5",
+          "order_no": "blind",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "1.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": null
+        }
+      ],
+      "actual_lines": [
+        {
+          "record_id": "a1",
+          "order_no": "large",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "10001.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": null
+        },
+        {
+          "record_id": "a2",
+          "order_no": "later",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "2.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a3",
+          "order_no": "urgent",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "2.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a4",
+          "order_no": "blind",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "2.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": null
+        }
+      ],
+      "ranked_differences": [
+        {
+          "order_no": "large",
+          "difference": "10000.00",
+          "evidence": "missing"
+        },
+        {
+          "order_no": "urgent",
+          "difference": "1.00",
+          "evidence": "complete"
+        },
+        {
+          "order_no": "later",
+          "difference": "1.00",
+          "evidence": "complete"
+        },
+        {
+          "order_no": "alone",
+          "difference": "-1.00",
+          "evidence": "partial"
+        },
+        {
+          "order_no": "blind",
+          "difference": "1.00",
+          "evidence": "missing"
+        }
+      ]
+    },
+    "sign_semantics_conflict": {
+      "period": "2026-01",
+      "store_id": "S4",
+      "as_of": "2026-01-31",
+      "resolution_deadlines": {},
+      "expected_lines": [
+        {
+          "record_id": "e1",
+          "order_no": "conflict",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "10.00",
+          "sign_semantics": "deduction",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "e2",
+          "order_no": "unknown",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "5.00",
+          "sign_semantics": "unknown",
+          "fee_rate_version": "v1"
+        }
+      ],
+      "actual_lines": [
+        {
+          "record_id": "a1",
+          "order_no": "conflict",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "12.00",
+          "sign_semantics": "receivable",
+          "fee_rate_version": "v1"
+        },
+        {
+          "record_id": "a2",
+          "order_no": "unknown",
+          "transaction_type": "fee",
+          "currency": "USD",
+          "amount": "6.00",
+          "sign_semantics": "unknown",
+          "fee_rate_version": "v1"
+        }
+      ],
+      "ranked_differences": [
+        {
+          "order_no": "conflict",
+          "difference": null,
+          "evidence": "missing"
+        },
+        {
+          "order_no": "unknown",
+          "difference": null,
+          "evidence": "missing"
+        }
+      ]
+    }
+  }
+}
