@@ -1,0 +1,162 @@
+[
+  {
+    "version": "amz-us-2026-v1",
+    "marketplace": "US",
+    "currency": "USD",
+    "default_referral_rate": "0.15",
+    "category_referral_rates": {
+      "electronics": "0.10",
+      "home_kitchen": "0.15",
+      "office_supplies": "0.12"
+    },
+    "min_referral_fee": "0.30",
+    "tier_fees": {
+      "small_standard": {
+        "base_fee": "3",
+        "per_unit_weight_fee": "0.25",
+        "included_weight_grams": 200,
+        "monthly_storage_fee": "0.20"
+      },
+      "large_standard": {
+        "base_fee": "6",
+        "per_unit_weight_fee": "0.25",
+        "included_weight_grams": 500,
+        "monthly_storage_fee": "0.20"
+      },
+      "oversize": {
+        "base_fee": "12",
+        "per_unit_weight_fee": "0.25",
+        "included_weight_grams": 1000,
+        "monthly_storage_fee": "0.20"
+      }
+    }
+  },
+  {
+    "version": "amz-uk-2026-v1",
+    "marketplace": "UK",
+    "currency": "GBP",
+    "default_referral_rate": "0.15",
+    "category_referral_rates": {
+      "electronics": "0.10",
+      "home_kitchen": "0.15",
+      "office_supplies": "0.12"
+    },
+    "min_referral_fee": "0.25",
+    "tier_fees": {
+      "small_standard": {
+        "base_fee": "2",
+        "per_unit_weight_fee": "0.20",
+        "included_weight_grams": 200,
+        "monthly_storage_fee": "0.10"
+      },
+      "large_standard": {
+        "base_fee": "4",
+        "per_unit_weight_fee": "0.20",
+        "included_weight_grams": 500,
+        "monthly_storage_fee": "0.10"
+      },
+      "oversize": {
+        "base_fee": "8",
+        "per_unit_weight_fee": "0.20",
+        "included_weight_grams": 1000,
+        "monthly_storage_fee": "0.10"
+      }
+    }
+  },
+  {
+    "version": "amz-de-2026-v1",
+    "marketplace": "DE",
+    "currency": "EUR",
+    "default_referral_rate": "0.15",
+    "category_referral_rates": {
+      "electronics": "0.10",
+      "home_kitchen": "0.15",
+      "office_supplies": "0.12"
+    },
+    "min_referral_fee": "0.30",
+    "tier_fees": {
+      "small_standard": {
+        "base_fee": "3",
+        "per_unit_weight_fee": "0.30",
+        "included_weight_grams": 200,
+        "monthly_storage_fee": "0.25"
+      },
+      "large_standard": {
+        "base_fee": "6",
+        "per_unit_weight_fee": "0.30",
+        "included_weight_grams": 500,
+        "monthly_storage_fee": "0.25"
+      },
+      "oversize": {
+        "base_fee": "12",
+        "per_unit_weight_fee": "0.30",
+        "included_weight_grams": 1000,
+        "monthly_storage_fee": "0.25"
+      }
+    }
+  },
+  {
+    "version": "amz-jp-2026-v1",
+    "marketplace": "JP",
+    "currency": "JPY",
+    "default_referral_rate": "0.15",
+    "category_referral_rates": {
+      "electronics": "0.10",
+      "home_kitchen": "0.15",
+      "office_supplies": "0.12"
+    },
+    "min_referral_fee": "30",
+    "tier_fees": {
+      "small_standard": {
+        "base_fee": "300",
+        "per_unit_weight_fee": "25",
+        "included_weight_grams": 200,
+        "monthly_storage_fee": "20"
+      },
+      "large_standard": {
+        "base_fee": "600",
+        "per_unit_weight_fee": "25",
+        "included_weight_grams": 500,
+        "monthly_storage_fee": "20"
+      },
+      "oversize": {
+        "base_fee": "1200",
+        "per_unit_weight_fee": "25",
+        "included_weight_grams": 1000,
+        "monthly_storage_fee": "20"
+      }
+    }
+  },
+  {
+    "version": "amz-ca-2026-v1",
+    "marketplace": "CA",
+    "currency": "CAD",
+    "default_referral_rate": "0.15",
+    "category_referral_rates": {
+      "electronics": "0.10",
+      "home_kitchen": "0.15",
+      "office_supplies": "0.12"
+    },
+    "min_referral_fee": "0.40",
+    "tier_fees": {
+      "small_standard": {
+        "base_fee": "4",
+        "per_unit_weight_fee": "0.40",
+        "included_weight_grams": 200,
+        "monthly_storage_fee": "0.30"
+      },
+      "large_standard": {
+        "base_fee": "8",
+        "per_unit_weight_fee": "0.40",
+        "included_weight_grams": 500,
+        "monthly_storage_fee": "0.30"
+      },
+      "oversize": {
+        "base_fee": "16",
+        "per_unit_weight_fee": "0.40",
+        "included_weight_grams": 1000,
+        "monthly_storage_fee": "0.30"
+      }
+    }
+  }
+]

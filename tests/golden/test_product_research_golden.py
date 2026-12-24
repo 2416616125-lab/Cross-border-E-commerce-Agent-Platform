@@ -1,0 +1,538 @@
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from jun_commerce.application import ProductResearchService
+from jun_commerce.domain.product_research.calculators import compute_profit_breakdown
+from jun_commerce.domain.product_research.models import (
+    PIPELINE_STAGE_ORDER,
+    BrandShare,
+    CompetitorAnalysis,
+    MarketOverview,
+    Marketplace,
+    NumericStats,
+    PeakMonth,
+    PipelineRunResult,
+    PriceStats,
+    ProfitBreakdown,
+    ResearchIntent,
+    ToolResult,
+    TrendAnalysis,
+    TrendEvidence,
+)
+from jun_commerce.domain.product_research.models import PipelineStage as Stage
+from jun_commerce.domain.shared import Confidence, Money
+from jun_commerce.infrastructure.llm import StubLLMAdapter
+from jun_commerce.infrastructure.scrapers import (
+    DEFAULT_PRODUCT_RESEARCH_GOLDEN_DIR,
+    GoldenScenario,
+    InMemoryResearchDataProvider,
+    load_golden_fee_schedules,
+    load_golden_research_provider,
+    load_golden_research_scenarios,
+)
+
+MOUSE, SPINNER, CASE, LAMP = load_golden_research_scenarios().scenarios
+
+
+def _service(llm: StubLLMAdapter | None) -> ProductResearchService:
+    p = load_golden_research_provider()
+    return ProductResearchService(p, p, p, p, llm, clock=lambda: p.updated_at)
+
+
+def _run(
+    s: GoldenScenario, language: str = "en", service: ProductResearchService | None = None
+) -> PipelineRunResult:
+    params = {"timeframe": s.timeframe}
+    if s.profit:
+        params["fee_schedule_version"] = s.profit.version
+    reply = json.dumps(dict(intent="full_pipeline", keyword=s.keyword, additional_params=params))
+    service = service or _service(StubLLMAdapter(reply))
+    query = " ".join([s.keyword, *params.values()])
+    response = service.handle_query(
+        query, profit_input=s.profit.inputs if s.profit else None, report_language=language
+    )
+    assert response.route == "full_pipeline" and response.pipeline_result
+    return response.pipeline_result
+
+
+@pytest.mark.parametrize("intent", [*ResearchIntent, "invalid"])
+def test_acc_001_classification(intent: str) -> None:
+    """ACC-001 结构化分类和默认站点。"""
+    stub = StubLLMAdapter(json.dumps({"intent": intent, "keyword": MOUSE.keyword}))
+    parsed = _service(stub).classify_intent("inspect " + MOUSE.keyword)
+    assert len(ResearchIntent) == 11 and len(stub.calls) == 1
+    assert parsed.intent == ("qna" if intent == "invalid" else intent)
+    assert parsed.marketplace is Marketplace.US and parsed.keyword == MOUSE.keyword
+
+
+def test_acc_001_offline() -> None:
+    parsed = _service(None).classify_intent("趋势 mouse marketplace=UK timeframe=6m")
+    assert parsed.intent is ResearchIntent.TREND and parsed.marketplace is Marketplace.UK
+    assert parsed.keyword == "mouse" and parsed.additional_params["timeframe"] == "6m"
+
+
+def test_acc_002_pipeline() -> None:
+    """ACC-002 九阶段和竞品复用。"""
+    run = _run(MOUSE)
+    assert run.executed_stages == PIPELINE_STAGE_ORDER and len(run.executed_stages) == 9
+    assert run.early_stop is None and run.report_markdown.startswith("# " + MOUSE.keyword)
+    competitors = run.stage_results[Stage.COMPETITOR].data
+    review = run.stage_results[Stage.REVIEW].data
+    assert isinstance(competitors, CompetitorAnalysis) and isinstance(review, Mapping)
+    assert review["asins"] == competitors.asins == ("B0GOLD0000", "B0GOLD0001")
+    assert run.stage_results[Stage.PROFIT].confidence is Confidence.HIGH
+    profit = run.stage_results[Stage.PROFIT].data
+    assert isinstance(profit, ProfitBreakdown) and profit.profit_margin == Decimal("0.43")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "count", "reason"),
+    [
+        (SPINNER, 2, "trend_down"),
+        (CASE, 7, "profit_below_target"),
+        (LAMP, 7, "profit_indeterminate"),
+    ],
+)
+def test_acc_002_007_stop(scenario: GoldenScenario, count: int, reason: str) -> None:
+    """ACC-002 / ACC-007 英文早停报告。"""
+    run = _run(scenario)
+    assert run.executed_stages == PIPELINE_STAGE_ORDER[:count]
+    assert run.early_stop and run.early_stop.stage is run.executed_stages[-1]
+    assert run.early_stop.reason_code == reason and reason in run.report_markdown
+    assert "Stopped at" in run.report_markdown and not re.search("[㐀-鿿]", run.report_markdown)
+
+    with patch(
+        "jun_commerce.application.product_research_service.render_research_report",
+        side_effect=RuntimeError,
+    ):
+        fallback = _run(scenario)
+    assert fallback.report_fallback_used
+    payload = json.loads(
+        fallback.report_markdown, parse_float=pytest.fail, parse_constant=pytest.fail
+    )
+    assert not re.search("[㐀-鿿]", fallback.report_markdown)
+    stop = payload["early_stop"]
+    assert stop["reason_code"] == reason
+    assert stop["message"] and stop["message"] in run.report_markdown
+    assert stop["recommendation"] and stop["recommendation"] in run.report_markdown
+
+
+@pytest.mark.parametrize("versions", [(), ("v1", "v2"), ("v2", "v1")])
+def test_acc_002_005_008_schedule_selection(versions: tuple[str, ...]) -> None:
+    assert MOUSE.profit
+    p = load_golden_research_provider()
+    base = p.get_fee_schedule(MOUSE.marketplace)
+    assert base
+    fees = InMemoryResearchDataProvider(p.updated_at)
+    for version in versions:
+        fees.set_fee_schedule(
+            replace(
+                base, version=version, min_referral_fee=Money(600 if version == "v2" else 30, "USD")
+            )
+        )
+    service = ProductResearchService(p, p, p, fees, None, clock=lambda: p.updated_at)
+    inputs = MOUSE.profit.inputs
+    run = service.run_full_pipeline(MOUSE.keyword, profit_input=inputs)
+    assert run.executed_stages == PIPELINE_STAGE_ORDER[:7]
+    assert run.early_stop and run.early_stop.reason_code == "profit_indeterminate"
+    assert run.stage_results[Stage.PROFIT].data is None
+    assert (
+        service.handle_query("profit mouse", profit_input=inputs).fallback_reason
+        == "missing_fee_schedule"
+    )
+    plain = service.run_full_pipeline(MOUSE.keyword)
+    assert plain.executed_stages == PIPELINE_STAGE_ORDER
+    assert "未提供成本参数" in plain.stage_results[Stage.PROFIT].evidence
+    for version in versions:
+        run = service.run_full_pipeline(
+            MOUSE.keyword, profit_input=inputs, additional_params={"fee_schedule_version": version}
+        )
+        data = run.stage_results[Stage.PROFIT].data
+        assert isinstance(data, ProfitBreakdown) and data.fee_schedule_version == version
+        assert data.referral_fee == Money(600 if version == "v2" else 300, "USD")
+
+
+def test_acc_002_unlisted_category() -> None:
+    assert MOUSE.profit
+    inputs = replace(MOUSE.profit.inputs, category="unlisted")
+    run = _run(replace(MOUSE, profit=replace(MOUSE.profit, inputs=inputs)))
+    assert run.executed_stages == PIPELINE_STAGE_ORDER[:7]
+    assert run.early_stop and run.early_stop.reason_code == "profit_indeterminate"
+    assert run.stage_results[Stage.PROFIT].error == "unlisted_referral_category"
+
+
+def test_acc_003_market() -> None:
+    """ACC-003 市场统计。"""
+    data = _run(MOUSE).stage_results[Stage.MARKET_OVERVIEW].data
+    assert isinstance(data, MarketOverview)
+    assert data.total_product_count == 5
+    assert data.price_stats == PriceStats(
+        "USD",
+        Money(3200, "USD"),
+        Money(3000, "USD"),
+        Money(2000, "USD"),
+        Money(5000, "USD"),
+        Money(1030, "USD"),
+        5,
+    )
+    assert data.rating_stats == NumericStats(
+        Decimal("4.4"), Decimal("4.4"), Decimal(4), Decimal("4.8"), 5
+    )
+    assert data.review_stats == NumericStats(Decimal(40), Decimal(30), Decimal(10), Decimal(100), 5)
+    assert data.brand_count == 4 and data.brand_concentration == Decimal("0.8")
+    assert data.top_brands == (
+        BrandShare("Arc", 2, Decimal("0.4")),
+        BrandShare("Beam", 1, Decimal("0.2")),
+        BrandShare("Core", 1, Decimal("0.2")),
+    )
+    assert data.new_product_count == 2 and data.new_product_ratio == Decimal("0.4")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "direction", "growth"),
+    [(MOUSE, "up", 80), (SPINNER, "down", -50), (CASE, "stable", 0)],
+)
+def test_acc_004_trends(scenario: GoldenScenario, direction: str, growth: int) -> None:
+    """ACC-004 半期增长、跨年同比和峰值。"""
+    data = _run(scenario).stage_results[Stage.TREND].data
+    assert isinstance(data, TrendAnalysis)
+    assert data.direction == direction and data.growth_rate == Decimal(growth)
+    if scenario is MOUSE:
+        assert data.yoy_growth == Decimal(150)
+        assert data.peak_months == (
+            PeakMonth(1, 2026, 2, "2026-02", Decimal(56)),
+            PeakMonth(2, 2026, 1, "2026-01", Decimal(52)),
+            PeakMonth(3, 2025, 12, "2025-12", Decimal(48)),
+        )
+        assert data.trend_evidence == TrendEvidence(
+            scenario.trend[:8],
+            scenario.trend[8:],
+            Decimal(25),
+            Decimal(45),
+            "((recent_avg - earlier_avg) / earlier_avg) * 100",
+        )
+    else:
+        assert data.yoy_growth is None
+
+
+@pytest.mark.parametrize(
+    ("site", "currency", "amounts", "percent"),
+    [
+        ("US", "USD", "30 8 3 3.50 0.20 2 0.40 9.10 12.90", "43.00"),
+        ("UK", "GBP", "2 1 0.25 2 0.10 0.50 0.05 2.90 -1.90", "-95.00"),
+        ("DE", "EUR", "40 10 6 6 0.25 3 0.50 15.75 14.25", "35.63"),
+        ("JP", "JPY", "5000 1200 600 1225 20 400 60 2305 1495", "29.90"),
+        ("CA", "CAD", "60 15 6 4 0.30 4 0.75 15.05 29.95", "49.92"),
+    ],
+)
+def test_acc_005_profit(site: str, currency: str, amounts: str, percent: str) -> None:
+    """ACC-005 UK 触发最低佣金，US 和 JP 向上取整超重单位。"""
+    case = load_golden_research_scenarios().profit_cases[site]
+    version = f"amz-{site.lower()}-2026-v1"
+    reply = json.dumps(
+        {
+            "intent": "profit",
+            "marketplace": site,
+            "additional_params": {"fee_schedule_version": version},
+        }
+    )
+    result = (
+        _service(StubLLMAdapter(reply))
+        .handle_query(f"profit {site} {version}", profit_input=case.inputs)
+        .tool_result
+    )
+    assert result and isinstance(result.data, ProfitBreakdown)
+    b = result.data
+    assert b.fee_schedule_version == case.version == version
+    expected = [Money.from_str(v, currency) for v in amounts.split()]
+    assert [
+        b.selling_price,
+        b.cost_price,
+        b.referral_fee,
+        b.fba_fulfillment,
+        b.storage_fee,
+        b.shipping_fee,
+        b.import_duty,
+        b.total_fees,
+        b.net_profit,
+    ] == expected
+    assert b.profit_margin == Decimal(expected[-1].cents) / expected[0].cents
+    assert b.profit_margin_pct == Decimal(percent)
+
+
+@pytest.mark.parametrize("missing", ["shipping fee", "duty rate"])
+def test_acc_005_unknown(missing: str) -> None:
+    assert MOUSE.profit
+    inputs = MOUSE.profit.inputs
+    partial = (
+        replace(inputs, shipping_fee=None)
+        if missing == "shipping fee"
+        else replace(inputs, duty_rate=None)
+    )
+    schedule = load_golden_research_provider().get_fee_schedule(
+        inputs.marketplace, MOUSE.profit.version
+    )
+    assert schedule
+    b = compute_profit_breakdown(partial, schedule)
+    assert b.note and missing in b.note
+    assert b.total_fees is b.net_profit is b.profit_margin is b.profit_margin_pct is None
+
+
+@pytest.mark.parametrize(
+    ("lang", "headings", "header"),
+    [
+        (
+            "zh",
+            "执行摘要|市场概览|趋势分析|类目穿透|竞品分析|评论洞察|关键词策略|利润测算|供应商信息|综合评分与建议|下一步行动建议",
+            "来源 | 证据 | 置信度 | 数据更新时间",
+        ),
+        (
+            "en",
+            "Executive Summary|Market Overview|Trend Analysis|Category Analysis|"
+            "Competitor Analysis|"
+            "Review Insights|Keyword Strategy|Profit Analysis|Supplier Information|"
+            "Overall Score and Recommendations|Next Steps",
+            "Source | Evidence | Confidence | Updated At",
+        ),
+    ],
+)
+def test_acc_007_markdown(lang: str, headings: str, header: str) -> None:
+    """ACC-007 FR-013 双语章节和证据表。"""
+    run = _run(MOUSE, lang)
+    assert not run.report_fallback_used
+    sections = run.report_markdown.split("\n## ")[1:]
+    for section, title in zip(sections, headings.split("|"), strict=True):
+        assert section.startswith(title + "\n")
+        assert f"| {header} |\n| --- | --- | --- | --- |\n| " in section
+        assert "2026-03-01T00:00:00+00:00" in section
+
+
+def test_acc_007_degradation() -> None:
+    p = load_golden_research_provider()
+    p.errors["market_overview"] = TimeoutError()
+
+    def broken(*args: object, **kwargs: object) -> str:
+        raise RuntimeError
+
+    stub = StubLLMAdapter(
+        json.dumps(
+            {
+                "intent": "full_pipeline",
+                "keyword": MOUSE.keyword,
+                "additional_params": {"timeframe": MOUSE.timeframe},
+            }
+        )
+    )
+    service = ProductResearchService(
+        p, p, p, p, stub, report_renderer=broken, clock=lambda: p.updated_at
+    )
+    run = _run(MOUSE, service=service)
+    assert run.report_fallback_used and run.executed_stages == PIPELINE_STAGE_ORDER
+    result = run.stage_results[Stage.MARKET_OVERVIEW]
+    assert result.confidence is Confidence.LOW and result.error and "TimeoutError" in result.error
+    assert isinstance(result.data, MarketOverview) and result.data.total_product_count == 0
+    payload = json.loads(run.report_markdown, parse_float=pytest.fail, parse_constant=pytest.fail)
+    assert not re.search("[㐀-鿿]", run.report_markdown)
+    assert payload["error"] == "RuntimeError"
+    assert payload["stage_results"]["profit"]["data"]["net_profit"] == "12.90 USD"
+
+
+@pytest.mark.parametrize(
+    ("intent", "kind"),
+    [
+        ("market_overview", MarketOverview),
+        ("trend", TrendAnalysis),
+        ("competitor", CompetitorAnalysis),
+        ("profit", ProfitBreakdown),
+    ],
+)
+def test_acc_008_single(intent: str, kind: type[object]) -> None:
+    """ACC-008 单工具结果。"""
+    assert MOUSE.profit
+    reply = json.dumps(
+        {"intent": intent, "keyword": MOUSE.keyword, "additional_params": {"timeframe": "16m"}}
+    )
+    response = _service(StubLLMAdapter(reply)).handle_query(
+        MOUSE.keyword + " 16m", profit_input=MOUSE.profit.inputs
+    )
+    assert response.route == "single_tool" and isinstance(response.tool_result, ToolResult)
+    assert response.tool_result.tool_name == intent and isinstance(response.tool_result.data, kind)
+
+
+@pytest.mark.parametrize("intent", ["market_overview", "supplier"])
+def test_acc_008_fallback(intent: str) -> None:
+    stub = StubLLMAdapter(
+        responses=[json.dumps({"intent": intent}), "Please provide more details."]
+    )
+    response = _service(stub).handle_query("unknown sample")
+    assert response.route == "qna" and response.answer == "Please provide more details."
+    assert response.fallback_from == intent and response.fallback_reason == (
+        "空样本" if intent == "market_overview" else "P1 工具未注册"
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "lang", "answer", "fallback"),
+    [
+        ("如何开始？", "zh", "先核查需求。", "选品时"),
+        ("Where to start?", "en", "Review demand.", "Check demand"),
+    ],
+)
+def test_acc_009_qna(query: str, lang: str, answer: str, fallback: str) -> None:
+    """ACC-009 问答语言和调用异常兜底。"""
+    stub = StubLLMAdapter(responses=['{"intent":"qna"}', answer])
+    service = _service(stub)
+    response = service.handle_query(query)
+    assert response.route == "qna" and response.answer == answer
+    assert f"({lang})" in stub.calls[-1].messages[0].content
+    with patch.object(stub, "complete", side_effect=TimeoutError):
+        assert service.answer_qna(query).startswith(fallback)
+
+
+@pytest.mark.parametrize(
+    ("filename", "before", "after"),
+    [
+        ("fee_schedule.json", '"0.15"', "0.15"),
+        ("scenarios.json", '"review_count": 10', '"review_count": true'),
+        ("scenarios.json", '"has_video": true', '"has_video": 1'),
+        ("scenarios.json", "+00:00", "+08:00"),
+    ],
+)
+def test_invalid_golden(filename: str, before: str, after: str) -> None:
+    raw = (DEFAULT_PRODUCT_RESEARCH_GOLDEN_DIR / filename).read_text(encoding="utf-8")
+    assert before in raw
+    with (
+        patch.object(Path, "read_text", return_value=raw.replace(before, after, 1)),
+        pytest.raises(ValueError),
+    ):
+        if filename == "fee_schedule.json":
+            load_golden_fee_schedules()
+        else:
+            load_golden_research_scenarios()
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"fee_schedule_version": "amz-us-2026-v1"}, {"cost_price": "8"}],
+)
+def test_acc_002_005_mouse_explicit_defaults(params: dict[str, str]) -> None:
+    assert MOUSE.profit
+    fields = {"timeframe": MOUSE.timeframe, **params}
+    reply = json.dumps(
+        dict(intent="full_pipeline", keyword=MOUSE.keyword, additional_params=fields)
+    )
+    query = MOUSE.keyword + " " + " ".join(f"{k}={v}" for k, v in fields.items())
+    run = (
+        _service(StubLLMAdapter(reply))
+        .handle_query(query, profit_input=MOUSE.profit.inputs)
+        .pipeline_result
+    )
+    assert run and run.executed_stages == PIPELINE_STAGE_ORDER and run.early_stop is None
+    data = run.stage_results[Stage.PROFIT].data
+    assert isinstance(data, ProfitBreakdown)
+    assert data.fee_schedule_version == "amz-us-2026-v1"
+    assert data.profit_margin == Decimal("0.43")
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_acc_002_005_mouse_category_threshold(explicit: bool) -> None:
+    assert MOUSE.profit
+    inputs = replace(MOUSE.profit.inputs, cost_price=Money.from_str("12.50", "USD"), category=None)
+    params = {"timeframe": MOUSE.timeframe}
+    if explicit:
+        params["category"] = "electronics"
+    reply = json.dumps(
+        dict(intent="full_pipeline", keyword=MOUSE.keyword, additional_params=params)
+    )
+    query = MOUSE.keyword + " " + " ".join(f"{k}={v}" for k, v in params.items())
+    run = _service(StubLLMAdapter(reply)).handle_query(query, profit_input=inputs).pipeline_result
+    assert run
+    data = run.stage_results[Stage.PROFIT].data
+    assert isinstance(data, ProfitBreakdown)
+    if explicit:
+        assert data.referral_fee == Money(300, "USD") and data.net_profit == Money(817, "USD")
+        assert data.profit_margin_pct == Decimal("27.23")
+        assert run.executed_stages == PIPELINE_STAGE_ORDER and run.early_stop is None
+    else:
+        assert data.referral_fee == Money(450, "USD")
+        assert data.profit_margin_pct == Decimal("22.23")
+        assert run.executed_stages == PIPELINE_STAGE_ORDER[:7]
+        assert run.early_stop and run.early_stop.reason_code == "profit_below_target"
+
+
+@pytest.mark.parametrize("window", ["4m", "04m"])
+def test_acc_004_explicit_spinner_window(window: str) -> None:
+    reply = json.dumps(
+        dict(
+            intent="full_pipeline", keyword=SPINNER.keyword, additional_params={"timeframe": window}
+        )
+    )
+    run = (
+        _service(StubLLMAdapter(reply))
+        .handle_query(f"完整调研 {SPINNER.keyword} timeframe=4m")
+        .pipeline_result
+    )
+    assert run and run.executed_stages == PIPELINE_STAGE_ORDER[:2]
+    assert run.early_stop and run.early_stop.reason_code == "trend_down"
+
+
+@pytest.mark.parametrize(
+    ("fields", "reported"),
+    [
+        ("timeframe=4m", {}),
+        ("timeframe=4m", {"timeframe": "12m"}),
+        ('timeframe=""', {}),
+        ('timeframe=""', None),
+        ("timeframe=4m timeframe=12m", {"timeframe": "12m"}),
+        ("timeframe=4m timeframe=12m", None),
+    ],
+)
+def test_acc_004_invalid_spinner_window(fields: str, reported: dict[str, str] | None) -> None:
+    for intent, prefix in (("full_pipeline", "完整调研"), ("trend", "趋势")):
+        query = f"{prefix} {SPINNER.keyword} {fields}"
+        reply = json.dumps(dict(intent=intent, keyword=SPINNER.keyword, additional_params=reported))
+        stub = StubLLMAdapter(reply) if reported is not None else None
+        response = _service(stub).handle_query(query, report_language="en")
+        assert response.parsed_intent.additional_params["timeframe"] == ""
+        if intent == "trend":
+            assert response.route == "qna" and response.tool_result is None
+            assert response.fallback_from == ResearchIntent.TREND
+            assert response.fallback_reason == "empty or duplicate timeframe"
+            continue
+        run = response.pipeline_result
+        assert run and run.executed_stages == PIPELINE_STAGE_ORDER[:2]
+        assert run.early_stop and run.early_stop.reason_code == "trend_indeterminate"
+        assert run.stage_results[Stage.TREND].error == "empty or duplicate timeframe"
+        assert not run.report_fallback_used and not re.search("[㐀-鿿]", run.report_markdown)
+        with patch(
+            "jun_commerce.application.product_research_service.render_research_report",
+            side_effect=RuntimeError,
+        ):
+            fallback = _service(stub).handle_query(query, report_language="en").pipeline_result
+        assert fallback and fallback.report_fallback_used
+        assert not re.search("[㐀-鿿]", fallback.report_markdown)
+        assert (
+            json.loads(fallback.report_markdown)["early_stop"]["reason_code"]
+            == "trend_indeterminate"
+        )
+
+
+@pytest.mark.parametrize("offline", [True, False])
+def test_acc_008_competitor_filter(offline: bool) -> None:
+    reply = json.dumps(
+        dict(intent="competitor", keyword=MOUSE.keyword, additional_params={"asins": "B0GOLD0000"})
+    )
+    query = f"竞品 {MOUSE.keyword}" + (" asins=B0GOLD0000" if offline else "")
+    response = _service(None if offline else StubLLMAdapter(reply)).handle_query(query)
+    assert response.route == "single_tool" and response.tool_result
+    data = response.tool_result.data
+    assert isinstance(data, CompetitorAnalysis) and data.asins == ("B0GOLD0000",)
