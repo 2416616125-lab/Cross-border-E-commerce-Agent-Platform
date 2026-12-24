@@ -1,11 +1,11 @@
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from itertools import permutations
 
 import pytest
 
-from jun_commerce.domain.shared import ExchangeRate, Money, StopReason
+from jun_commerce.domain.shared import ExchangeRate, Money, PolicyVersion, RiskLevel, StopReason
 from jun_commerce.domain.supply_chain import InTransitConflictError
 from jun_commerce.domain.supply_chain.models import (
     ApprovalRoute,
@@ -380,3 +380,46 @@ def test_numeric_types(bad):
 def test_invalid_rule(changes):
     with pytest.raises(ValueError):
         replace(RULE, **changes)
+
+
+@pytest.mark.parametrize(("low", "high"), [(0, 10), (10, 10), (11, 10)])
+def test_invalid_approval_thresholds(low, high):
+    with pytest.raises(ValueError):
+        decide(low_threshold=Decimal(low), high_threshold=Decimal(high))
+
+
+@pytest.mark.parametrize("cents", [99, 100, 200, 201])
+def test_route_matches_policy(cents):
+    policy = PolicyVersion("custom", Decimal(1), Decimal(2))
+    cost = Money(cents, "CNY")
+    result = one_unit(
+        cost, low_threshold=policy.low_threshold, high_threshold=policy.high_threshold
+    )
+    routes = {
+        RiskLevel.LOW: ApprovalRoute.AUTO,
+        RiskLevel.MEDIUM: ApprovalRoute.APPROVAL,
+        RiskLevel.HIGH: ApprovalRoute.MULTI_APPROVAL,
+    }
+    assert result.approval_route is routes[policy.assess_risk(cost)]
+
+
+@pytest.mark.parametrize("bad", [datetime(2026, 3, 31), "2026-03-31", None])
+def test_plain_dates_only(bad):
+    with pytest.raises(TypeError, match="Expected plain date for as_of"):
+        evaluate_replenishment(
+            sku_key=SKU,
+            as_of=bad,
+            idempotency_key="key",
+            sales_windows=(),
+            inventory=None,
+            rule=None,
+        )
+    with pytest.raises(TypeError):
+        InTransitShipment("A", 1, bad, True)
+    with pytest.raises(TypeError):
+        ReplenishmentDraft("key", SKU, bad, 1, RULE.unit_cost, ApprovalRoute.AUTO)
+    if bad is not None:
+        with pytest.raises(TypeError):
+            replace(RULE, season_end=bad)
+    else:
+        assert replace(RULE, season_end=None).season_end is None

@@ -9,6 +9,7 @@ from .models import (
     ReplenishmentRule,
     SalesWindow,
 )
+from .purchase_order import ERPReceipt, PurchaseOrder
 
 
 class SalesRepository(Protocol):
@@ -31,3 +32,19 @@ class DraftRepository(Protocol):
     def get_by_idempotency_key(self, idempotency_key: str) -> ReplenishmentDraft | None: ...
 
     def save(self, draft: ReplenishmentDraft) -> None: ...
+
+
+class PurchaseOrderRepository(Protocol):
+    def get(self, po_id: str) -> PurchaseOrder | None: ...
+
+    def get_by_idempotency_key(self, idempotency_key: str) -> PurchaseOrder | None: ...
+
+    def save(self, po: PurchaseOrder) -> None: ...
+
+
+class ERPPort(Protocol):
+    def create_purchase_order(self, po: PurchaseOrder) -> ERPReceipt: ...
+
+
+class SupplierRepository(Protocol):
+    def exists(self, supplier_id: str) -> bool: ...

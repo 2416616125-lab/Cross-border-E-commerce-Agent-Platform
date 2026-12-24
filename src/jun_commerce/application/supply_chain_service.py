@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
+from threading import Lock
+from typing import Generic, TypeVar
+from uuid import uuid4
+from weakref import WeakKeyDictionary, WeakValueDictionary
+
+from jun_commerce.domain.shared.control_plane import (
+    ActionIntent,
+    ActionLedgerRecord,
+    ActionType,
+    ApprovalSnapshot,
+    ApprovalState,
+    AutonomyLevel,
+    ControlPlane,
+    ControlPlaneDecision,
+    ExecutionOutcome,
+    PermissionDenied,
+    PolicyOutcome,
+    PolicyRegistry,
+    PolicyVersion,
+    RBACGuard,
+    Role,
+    UnauthorizedApproverError,
+)
+from jun_commerce.domain.shared.evidence import StopReason
+from jun_commerce.domain.shared.fx import ExchangeRate
+from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
+from jun_commerce.domain.supply_chain import (
+    ERPReceipt,
+    ERPReceiptStatus,
+    PurchaseOrder,
+    PurchaseOrderConflictError,
+    PurchaseOrderStateError,
+    PurchaseOrderStatus,
+    build_purchase_order_intent,
+    evaluate_replenishment,
+    mark_erp_submission_attempted,
+    transition_purchase_order,
+)
+from jun_commerce.domain.supply_chain.models import (
+    ApprovalRoute,
+    ReplenishmentDecision,
+    ReplenishmentDraft,
+    ReplenishmentStatus,
+)
+from jun_commerce.domain.supply_chain.ports import (
+    DraftRepository,
+    ERPPort,
+    InTransitRepository,
+    InventoryRepository,
+    PurchaseOrderRepository,
+    RuleRepository,
+    SalesRepository,
+)
+
+# Shared by service instances so only this execution path can resolve an uncertain PO.
+_PO_RECOVERY_KEY = object()
+_SUPPLY_CHAIN_RUN_ROLES = frozenset({Role.PLANNER, Role.BUYER, Role.ADMIN})
+_SUPPLY_CHAIN_RESUME_ROLES = frozenset({Role.PLANNER, Role.ADMIN})
+
+_APPROVER_NAMES = {
+    Role.APPROVER_MANAGER: "采购经理",
+    Role.APPROVER_FINANCE: "财务",
+    Role.APPROVER_DIRECTOR: "负责人",
+}
+_DRAFT_ROUTES: dict[PolicyOutcome, ApprovalRoute | None] = {
+    PolicyOutcome.AUTO: ApprovalRoute.AUTO,
+    PolicyOutcome.APPROVAL: ApprovalRoute.APPROVAL,
+    PolicyOutcome.MULTI_APPROVAL: ApprovalRoute.MULTI_APPROVAL,
+    PolicyOutcome.DENY: None,
+}
+
+# Owners and waiters keep the lock alive. Idle keys retain neither lock nor repository.
+_index_lock = Lock()
+_locks: WeakValueDictionary[tuple[int, str], Lock] = WeakValueDictionary()
+
+
+def _key_lock(owner: object, key: str) -> Lock:
+    identity = (id(owner), key)
+    with _index_lock:
+        lock = _locks.get(identity)
+        if lock is None:
+            lock = Lock()
+            _locks[identity] = lock
+        return lock
+
+
+@contextmanager
+def _request_locks(
+    drafts: DraftRepository, orders: PurchaseOrderRepository, key: str
+) -> Iterator[None]:
+    # Resolve both locks before waiting, then acquire in a stable order across services.
+    owners: dict[int, object] = {id(drafts): drafts, id(orders): orders}
+    locks = [_key_lock(owners[identity], key) for identity in sorted(owners)]
+    with ExitStack() as stack:
+        for lock in locks:
+            stack.enter_context(lock)
+        yield
+
+
+_Record = TypeVar("_Record", ReplenishmentDraft, PurchaseOrder)
+
+
+class _PendingWrites(Generic[_Record]):
+    """Keep the original immutable record and its decision until save succeeds."""
+
+    def __init__(self) -> None:
+        # ControlPlane has no weakref slot. Only outstanding writes retain it.
+        self._entries: WeakKeyDictionary[object, dict[tuple[ControlPlane, str], _Record]] = (
+            WeakKeyDictionary()
+        )
+
+    def get(self, repo: object, plane: ControlPlane, key: str) -> _Record | None:
+        with _index_lock:
+            entries = self._entries.get(repo)
+            return entries.get((plane, key)) if entries else None
+
+    @contextmanager
+    def saving(self, repo: object, plane: ControlPlane, record: _Record) -> Iterator[None]:
+        key = (plane, record.idempotency_key)
+        with _index_lock:
+            entries = self._entries.setdefault(repo, {})
+            entries[key] = record
+        # On exception leave the record available to a retry under the same request locks.
+        yield
+        with _index_lock:
+            del entries[key]
+            if not entries:
+                del self._entries[repo]
+
+
+_pending_drafts = _PendingWrites[ReplenishmentDraft]()
+_pending_orders = _PendingWrites[PurchaseOrder]()
+
+# A recovered draft retains its original policy stamp. Remember the equivalent version
+# only while that exact draft is alive, without retaining a pending write.
+_recovered_drafts: WeakValueDictionary[tuple[int, int, str, str], ReplenishmentDraft] = (
+    WeakValueDictionary()
+)
+
+
+@dataclass(frozen=True)
+class ReplenishmentRunOutcome:
+    decision: ReplenishmentDecision
+    control_plane_decision: ControlPlaneDecision | None = None
+
+
+@dataclass(frozen=True)
+class PurchaseOrderResult:
+    po: PurchaseOrder | None
+    control_plane_decision: ControlPlaneDecision | None = None
+
+
+@dataclass
+class SupplyChainService:
+    """Use the same active policy registry as the injected control plane."""
+
+    sales_repo: SalesRepository
+    inventory_repo: InventoryRepository
+    in_transit_repo: InTransitRepository
+    rule_repo: RuleRepository
+    draft_repo: DraftRepository
+    po_repo: PurchaseOrderRepository
+    erp_port: ERPPort
+    control_plane: ControlPlane
+    policy_registry: PolicyRegistry
+
+    def __post_init__(self) -> None:
+        if self.policy_registry is not self.control_plane.policy_registry:
+            raise ValueError(
+                "SupplyChainService and ControlPlane must share the same PolicyRegistry"
+            )
+
+    def _evaluate(
+        self, intent: ActionIntent, *, now: datetime | None, fx: ExchangeRate | None = None
+    ) -> ControlPlaneDecision:
+        # Approval IDs derive from ledger length, including across unrelated business keys.
+        with _key_lock(self.control_plane, "ledger"):
+            return self.control_plane.evaluate(intent, fx=fx, now=now)
+
+    def _record_denial(
+        self,
+        policy: PolicyVersion,
+        action: ActionType,
+        ref: str,
+        key: str,
+        amount: Money,
+        *,
+        fx: ExchangeRate | None,
+        now: datetime | None,
+    ) -> ControlPlaneDecision:
+        # Keep risk, outcome and audit version bound to the same policy snapshot.
+        try:
+            risk = policy.assess_risk(amount, fx=fx)
+        except CurrencyMismatchError:
+            # An unavailable conversion must not suppress the denial audit.
+            risk = policy.assess_risk(Money(0, policy.currency))
+        timestamp = now if now is not None else datetime.now(UTC)
+        if timestamp.utcoffset() is None:
+            timestamp = timestamp.replace(tzinfo=UTC)
+        with _key_lock(self.control_plane, "ledger"):
+            ledger = self.control_plane.ledger
+            ledger.append(
+                ActionLedgerRecord(
+                    record_id=f"record-{len(ledger) + 1}",
+                    action_type=action,
+                    object_ref=ref,
+                    risk_level=risk,
+                    outcome=PolicyOutcome.DENY,
+                    approval_id=None,
+                    idempotency_key=key,
+                    policy_version=policy.version,
+                    created_at=timestamp.astimezone(UTC),
+                )
+            )
+        return ControlPlaneDecision(risk, PolicyOutcome.DENY, policy.version, None, ())
+
+    def _require_run(
+        self, role: Role, action: ActionType, ref: str, key: str, now: datetime | None
+    ) -> None:
+        try:
+            RBACGuard.require(role, "run")
+            if role not in _SUPPLY_CHAIN_RUN_ROLES:
+                raise PermissionDenied("Supply chain run role required")
+        except PermissionDenied:
+            policy = self.control_plane.policy_registry.active
+            self._record_denial(
+                policy, action, ref, key, Money(0, policy.currency), fx=None, now=now
+            )
+            raise PermissionDenied("Supply chain run role required") from None
+
+    def _deny_pending_draft(
+        self,
+        policy: PolicyVersion,
+        pending: ReplenishmentDraft,
+        decision: ReplenishmentDecision,
+        *,
+        fx: ExchangeRate | None,
+        now: datetime | None,
+    ) -> ReplenishmentRunOutcome:
+        denial = self._record_denial(
+            policy,
+            ActionType.DRAFT,
+            pending.sku_key,
+            pending.idempotency_key,
+            pending.cargo_value,
+            fx=fx,
+            now=now,
+        )
+        return ReplenishmentRunOutcome(replace(decision, approval_route=None), denial)
+
+    def run_replenishment(
+        self,
+        *,
+        sku_key: str,
+        as_of: date,
+        idempotency_key: str,
+        actor_role: Role,
+        fx: ExchangeRate | None = None,
+        now: datetime | None = None,
+    ) -> ReplenishmentRunOutcome:
+        self._require_run(actor_role, ActionType.DRAFT, sku_key, idempotency_key, now)
+        with _request_locks(self.draft_repo, self.po_repo, idempotency_key):
+            existing_po = self.po_repo.get_by_idempotency_key(
+                idempotency_key
+            ) or _pending_orders.get(self.po_repo, self.control_plane, idempotency_key)
+            if existing_po is not None and existing_po.sku_key != sku_key:
+                return ReplenishmentRunOutcome(
+                    ReplenishmentDecision(
+                        sku_key=sku_key,
+                        as_of=as_of,
+                        idempotency_key=idempotency_key,
+                        status=ReplenishmentStatus.STOP,
+                        inventory=None,
+                        calculation=None,
+                        approval_route=None,
+                        stop_reason=StopReason.IDEMPOTENCY_CONFLICT,
+                        stop_message="Purchase order SKU differs",
+                    )
+                )
+            pending = _pending_drafts.get(self.draft_repo, self.control_plane, idempotency_key)
+            existing = pending or self.draft_repo.get_by_idempotency_key(idempotency_key)
+            policy = self.control_plane.policy_registry.active
+            decision = evaluate_replenishment(
+                sku_key=sku_key,
+                as_of=as_of,
+                idempotency_key=idempotency_key,
+                sales_windows=self.sales_repo.get_sales_windows(sku_key, as_of),
+                inventory=self.inventory_repo.get_inventory(sku_key, as_of),
+                rule=self.rule_repo.get_rule(sku_key),
+                shipments=self.in_transit_repo.list_in_transit(sku_key, as_of),
+                existing_draft=existing,
+                low_threshold=policy.low_threshold,
+                high_threshold=policy.high_threshold,
+                policy_currency=policy.currency,
+                fx=fx,
+            )
+            calc = decision.calculation
+            if (
+                calc is not None
+                and existing_po is not None
+                and existing_po.qty != calc.suggested_qty
+            ):
+                return ReplenishmentRunOutcome(
+                    replace(
+                        decision,
+                        status=ReplenishmentStatus.STOP,
+                        approval_route=None,
+                        stop_reason=StopReason.IDEMPOTENCY_CONFLICT,
+                        stop_message="Purchase order quantity differs",
+                        reused_draft=False,
+                    )
+                )
+            if decision.status is ReplenishmentStatus.STOP:
+                if pending is not None and decision.stop_reason is StopReason.MISSING_FX:
+                    current_policy = (
+                        policy
+                        if policy.autonomy_level is AutonomyLevel.ASSISTED
+                        else self.control_plane.policy_registry.active
+                    )
+                    if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
+                        return self._deny_pending_draft(
+                            current_policy, pending, decision, fx=fx, now=now
+                        )
+                return ReplenishmentRunOutcome(decision)
+            assert calc is not None and decision.approval_route is not None
+            # Keep an observed denial final. Otherwise refresh after the repository reads.
+            current_policy = (
+                policy
+                if policy.autonomy_level is AutonomyLevel.ASSISTED
+                else self.control_plane.policy_registry.active
+            )
+            if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
+                denial = self._record_denial(
+                    current_policy,
+                    ActionType.DRAFT,
+                    sku_key,
+                    idempotency_key,
+                    calc.cargo_value,
+                    fx=fx,
+                    now=now,
+                )
+                return ReplenishmentRunOutcome(replace(decision, approval_route=None), denial)
+            intent = ActionIntent(
+                uuid4().hex,
+                ActionType.DRAFT,
+                sku_key,
+                calc.cargo_value,
+                True,
+                idempotency_key,
+                actor_role,
+            )
+            previous = existing.control_plane_decision if existing is not None else None
+            if decision.reused_draft and existing is not None and previous is not None:
+                preview = self.control_plane.replay(intent, current_policy.version, fx=fx)
+                if pending is not None:
+                    latest_policy = self.control_plane.policy_registry.active
+                    if latest_policy.autonomy_level is AutonomyLevel.ASSISTED:
+                        return self._deny_pending_draft(
+                            latest_policy, pending, decision, fx=fx, now=now
+                        )
+                    # Persist the original approval before any change in routing can supersede it.
+                    with _pending_drafts.saving(self.draft_repo, self.control_plane, pending):
+                        self.draft_repo.save(pending)
+                equivalent = (
+                    preview.outcome is previous.outcome
+                    and preview.required_approvers == previous.required_approvers
+                )
+                same_version = previous.policy_version == current_policy.version
+                if equivalent and not same_version:
+                    recovery_key = (
+                        id(self.draft_repo),
+                        id(self.control_plane),
+                        idempotency_key,
+                        current_policy.version,
+                    )
+                    with _index_lock:
+                        if pending is not None:
+                            _recovered_drafts[recovery_key] = pending
+                        equivalent = _recovered_drafts.get(recovery_key) is existing
+                if equivalent:
+                    route = _DRAFT_ROUTES[previous.outcome]
+                    if route is not None and existing.approval_route is not route:
+                        self.draft_repo.save(replace(existing, approval_route=route))
+                    return ReplenishmentRunOutcome(
+                        replace(decision, approval_route=route), previous
+                    )
+
+            routing = self._evaluate(intent, fx=fx, now=now)
+            route = _DRAFT_ROUTES[routing.outcome]
+            decision = replace(decision, approval_route=route)
+            if route is not None:
+                draft = ReplenishmentDraft(
+                    idempotency_key,
+                    sku_key,
+                    existing.as_of if existing is not None else as_of,
+                    calc.suggested_qty,
+                    calc.cargo_value,
+                    route,
+                    control_plane_decision=routing,
+                )
+                with _pending_drafts.saving(self.draft_repo, self.control_plane, draft):
+                    self.draft_repo.save(draft)
+            return ReplenishmentRunOutcome(decision, routing)
+
+    def create_purchase_order(
+        self,
+        *,
+        sku_key: str,
+        supplier_id: str,
+        qty: int,
+        unit_price: Money,
+        idempotency_key: str,
+        actor_role: Role,
+        fx: ExchangeRate | None = None,
+        now: datetime | None = None,
+    ) -> PurchaseOrderResult:
+        po_id = uuid4().hex
+        self._require_run(actor_role, ActionType.PURCHASE_ORDER, po_id, idempotency_key, now)
+        with _request_locks(self.draft_repo, self.po_repo, idempotency_key):
+            draft = self.draft_repo.get_by_idempotency_key(idempotency_key) or _pending_drafts.get(
+                self.draft_repo, self.control_plane, idempotency_key
+            )
+            if draft is not None and (draft.sku_key != sku_key or draft.suggested_qty != qty):
+                raise PurchaseOrderConflictError("idempotency_conflict")
+            stored = self.po_repo.get_by_idempotency_key(idempotency_key)
+            pending = _pending_orders.get(self.po_repo, self.control_plane, idempotency_key)
+            existing = stored or pending
+            if existing is not None:
+                if not existing.matches(sku_key, supplier_id, qty, unit_price):
+                    raise PurchaseOrderConflictError("idempotency_conflict")
+                if pending is not None:
+                    if stored is None:
+                        current_policy = self.control_plane.policy_registry.active
+                        if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
+                            denial = self._record_denial(
+                                current_policy,
+                                ActionType.PURCHASE_ORDER,
+                                pending.po_id,
+                                pending.idempotency_key,
+                                pending.total,
+                                fx=fx,
+                                now=now,
+                            )
+                            return PurchaseOrderResult(None, denial)
+                    with _pending_orders.saving(self.po_repo, self.control_plane, pending):
+                        if stored is None:
+                            self.po_repo.save(pending)
+                return PurchaseOrderResult(existing, existing.control_plane_decision)
+
+            intent = build_purchase_order_intent(
+                intent_id=po_id,
+                po_id=po_id,
+                sku_key=sku_key,
+                supplier_id=supplier_id,
+                qty=qty,
+                unit_price=unit_price,
+                idempotency_key=idempotency_key,
+                actor_role=actor_role,
+            )
+            routing = self._evaluate(intent, fx=fx, now=now)
+            if routing.outcome is PolicyOutcome.DENY:
+                return PurchaseOrderResult(None, routing)
+            if (
+                routing.outcome not in (PolicyOutcome.APPROVAL, PolicyOutcome.MULTI_APPROVAL)
+                or not routing.approval_id
+            ):
+                raise PurchaseOrderStateError("Purchase order requires approval")
+            po = PurchaseOrder(
+                po_id,
+                sku_key,
+                supplier_id,
+                qty,
+                unit_price,
+                intent.amount,
+                idempotency_key,
+                PurchaseOrderStatus.PENDING_APPROVAL,
+                routing.approval_id,
+                control_plane_decision=routing,
+            )
+            with _pending_orders.saving(self.po_repo, self.control_plane, po):
+                self.po_repo.save(po)
+            return PurchaseOrderResult(po, routing)
+
+    def _require_pending(
+        self, po_id: str, po: PurchaseOrder | None
+    ) -> tuple[PurchaseOrder, ApprovalSnapshot]:
+        if (
+            po is None
+            or po.status is not PurchaseOrderStatus.PENDING_APPROVAL
+            or not po.approval_id
+        ):
+            raise PurchaseOrderStateError("Pending purchase order required")
+        approval = self.control_plane.get_approval(po.approval_id)
+        if approval.intent_id != po_id:
+            raise PurchaseOrderStateError("Approval belongs to another intent")
+        return po, approval
+
+    def approve_purchase_order(self, po_id: str, actor_role: Role) -> ApprovalSnapshot:
+        with _key_lock(self.po_repo, po_id):
+            _, approval = self._require_pending(po_id, self.po_repo.get(po_id))
+            self.control_plane.approve_request(approval.approval_id, actor_role)
+            return self.control_plane.get_approval(approval.approval_id)
+
+    def reject_purchase_order(
+        self, po_id: str, actor_role: Role, reason: str = ""
+    ) -> PurchaseOrder:
+        with _key_lock(self.po_repo, po_id):
+            po, approval = self._require_pending(po_id, self.po_repo.get(po_id))
+            if po.erp_submission_attempted:
+                raise PurchaseOrderStateError(
+                    "ERP submission already attempted; cannot reject uncertain order"
+                )
+            if approval.state is ApprovalState.REJECTED:
+                RBACGuard.require(actor_role, "reject")
+                if _APPROVER_NAMES.get(actor_role) not in approval.required_approvers:
+                    raise UnauthorizedApproverError(actor_role.value)
+                failure_reason = approval.reason
+            else:
+                self.control_plane.reject_request(approval.approval_id, actor_role, reason)
+                failure_reason = reason
+            rejected = transition_purchase_order(
+                po, PurchaseOrderStatus.REJECTED, failure_reason=failure_reason or None
+            )
+            self.po_repo.save(rejected)
+            return rejected
+
+    def _require_erp_write(
+        self, po: PurchaseOrder, *, fx: ExchangeRate | None, now: datetime | None
+    ) -> None:
+        policy = self.control_plane.policy_registry.active
+        if policy.autonomy_level is AutonomyLevel.ASSISTED:
+            self._record_denial(
+                policy,
+                ActionType.PURCHASE_ORDER,
+                po.po_id,
+                po.idempotency_key,
+                po.total,
+                fx=fx,
+                now=now,
+            )
+            raise PermissionDenied("Assisted mode blocks external ERP writes")
+
+    def execute_purchase_order(
+        self,
+        po_id: str,
+        actor_role: Role,
+        *,
+        fx: ExchangeRate | None = None,
+        now: datetime | None = None,
+    ) -> PurchaseOrder:
+        with _key_lock(self.po_repo, po_id):
+            try:
+                RBACGuard.require(actor_role, "resume")
+                if actor_role not in _SUPPLY_CHAIN_RESUME_ROLES:
+                    raise PermissionDenied("Supply chain resume role required")
+            except PermissionDenied:
+                if isinstance(actor_role, Role):
+                    policy = self.control_plane.policy_registry.active
+                    denied_po = self.po_repo.get(po_id)
+                    self._record_denial(
+                        policy,
+                        ActionType.PURCHASE_ORDER,
+                        po_id,
+                        denied_po.idempotency_key if denied_po is not None else po_id,
+                        denied_po.total if denied_po is not None else Money(0, policy.currency),
+                        fx=fx,
+                        now=now,
+                    )
+                raise
+            stored = self.po_repo.get(po_id)
+            # A failed order can be durable even if the save acknowledgement was lost.
+            if (
+                stored is not None
+                and stored.po_id == po_id
+                and stored.status is PurchaseOrderStatus.FAILED
+                and stored.approval_id is not None
+                and stored.erp_receipt is not None
+                and stored.erp_receipt.status is ERPReceiptStatus.REJECTED
+                and stored.erp_receipt.idempotency_key == stored.idempotency_key
+            ):
+                approval = self.control_plane.get_approval(stored.approval_id)
+                if (
+                    approval.intent_id == stored.po_id
+                    and approval.state is ApprovalState.APPROVED
+                    and approval.execution_locked
+                ):
+                    self._require_erp_write(stored, fx=fx, now=now)
+                    return self.control_plane.run_approved_execution(
+                        stored.approval_id,
+                        actor_role,
+                        lambda: (ExecutionOutcome.EXTERNAL_REJECTED, stored),
+                        _recovery_key=_PO_RECOVERY_KEY,
+                    )
+
+            po, approval = self._require_pending(po_id, stored)
+            recovering = approval.state is ApprovalState.EXECUTED and po.erp_submission_attempted
+            if approval.state is not ApprovalState.APPROVED and not recovering:
+                raise PurchaseOrderStateError("Approval incomplete")
+            self._require_erp_write(po, fx=fx, now=now)
+            attempted = mark_erp_submission_attempted(po)
+
+            def _run() -> tuple[ExecutionOutcome, ERPReceipt | PurchaseOrder | Exception]:
+                if not po.erp_submission_attempted:
+                    try:
+                        self.po_repo.save(attempted)
+                    except Exception as exc:
+                        # A save can fail after committing the marker.
+                        try:
+                            persisted = self.po_repo.get(po.po_id)
+                        except Exception:
+                            return ExecutionOutcome.UNCERTAIN_KEEP_LOCK, exc
+                        if persisted is not None and persisted.erp_submission_attempted is False:
+                            return ExecutionOutcome.ABORTED_BEFORE_SUBMIT, exc
+                        return ExecutionOutcome.UNCERTAIN_KEEP_LOCK, exc
+                # Policy can change while the submission marker is being saved.
+                self._require_erp_write(attempted, fx=fx, now=now)
+                response = self.erp_port.create_purchase_order(attempted)
+                if response.idempotency_key != attempted.idempotency_key:
+                    raise PurchaseOrderStateError("ERP receipt key mismatch")
+                if response.status is ERPReceiptStatus.CONFIRMED:
+                    return ExecutionOutcome.CONFIRMED, response
+                if response.status is ERPReceiptStatus.REJECTED:
+                    failed = transition_purchase_order(
+                        attempted,
+                        PurchaseOrderStatus.FAILED,
+                        erp_receipt=response,
+                        failure_reason=response.message or "ERP rejected order",
+                    )
+                    self.po_repo.save(failed)
+                    return ExecutionOutcome.EXTERNAL_REJECTED, failed
+                raise PurchaseOrderStateError("Unknown ERP outcome")
+
+            if recovering:
+                receipt = self.erp_port.create_purchase_order(attempted)
+                if receipt.status is not ERPReceiptStatus.CONFIRMED:
+                    raise PurchaseOrderStateError("ERP confirmation could not be recovered")
+            else:
+                payload = self.control_plane.run_approved_execution(
+                    approval.approval_id, actor_role, _run, _recovery_key=_PO_RECOVERY_KEY
+                )
+                if isinstance(payload, Exception):
+                    raise payload
+                if isinstance(payload, PurchaseOrder):
+                    return payload
+                receipt = payload
+
+            result = transition_purchase_order(
+                attempted, PurchaseOrderStatus.CONFIRMED, erp_receipt=receipt
+            )
+            self.po_repo.save(result)
+            return result

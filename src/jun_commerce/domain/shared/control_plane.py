@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
+from typing import Protocol, TypeVar
 
 from .fx import ExchangeRate, USDToCNYConverter
 from .money import CurrencyMismatchError, Money
@@ -56,6 +57,29 @@ class PolicyOutcome(str, Enum):  # noqa: UP042
     APPROVAL = "approval"
     MULTI_APPROVAL = "multi_approval"
     DENY = "deny"
+
+
+T = TypeVar("T")
+
+
+class StateLock(Protocol):
+    def __enter__(self) -> object: ...
+    def __exit__(self, *args: object) -> None: ...
+
+
+class _NoOpLock:
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+
+class ExecutionOutcome(str, Enum):  # noqa: UP042
+    CONFIRMED = "confirmed"
+    EXTERNAL_REJECTED = "external_rejected"
+    ABORTED_BEFORE_SUBMIT = "aborted_before_submit"
+    UNCERTAIN_KEEP_LOCK = "uncertain_keep_lock"
 
 
 class ApprovalState(str, Enum):  # noqa: UP042
@@ -183,6 +207,9 @@ class ApprovalRequest:
     approved_by: tuple[str, ...] = field(default=(), init=False)
     rejected_by: str | None = field(default=None, init=False)
     reason: str | None = field(default=None, init=False)
+    execution_locked: bool = field(default=False, init=False)
+    _claim: dict[str, str] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _recovery_key: object | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if isinstance(self.required_approvers, str):
@@ -216,13 +243,43 @@ class ApprovalRequest:
     def reject(self, approver: str, reason: str = "") -> None:
         self._require(ApprovalState.DRAFT, ApprovalState.PENDING, ApprovalState.APPROVED)
         self._authorize(approver)
+        if self._claim.setdefault("gate", "rejected") != "rejected":
+            raise InvalidStateTransitionError("Approval locked for execution")
         object.__setattr__(self, "rejected_by", approver)
         object.__setattr__(self, "reason", reason)
         object.__setattr__(self, "state", ApprovalState.REJECTED)
 
+    def _lock_for_execution(self, recovery_key: object | None) -> None:
+        self._require(ApprovalState.APPROVED)
+        if self._claim.setdefault("gate", "executing") != "executing":
+            raise InvalidStateTransitionError("Approval cannot be locked for execution")
+        if self.execution_locked and (
+            self._recovery_key is None or self._recovery_key is not recovery_key
+        ):
+            raise InvalidStateTransitionError("Execution recovery owner mismatch")
+        object.__setattr__(self, "_recovery_key", recovery_key)
+        object.__setattr__(self, "execution_locked", True)
+
+    def _release_execution_lock(self) -> None:
+        self._require(ApprovalState.APPROVED)
+        if self._claim.get("gate") != "executing":
+            raise InvalidStateTransitionError("Approval is not executing")
+        object.__setattr__(self, "_recovery_key", None)
+        object.__setattr__(self, "execution_locked", False)
+        self._claim.pop("gate", None)
+
     def mark_executed(self) -> None:
         self._require(ApprovalState.APPROVED)
+        if self._claim.setdefault("gate", "executed") != "executed":
+            raise InvalidStateTransitionError("Approval already claimed")
+        self._finish_execution()
+
+    def _finish_execution(self) -> None:
+        self._require(ApprovalState.APPROVED)
+        self._claim["gate"] = "executed"
         object.__setattr__(self, "state", ApprovalState.EXECUTED)
+        object.__setattr__(self, "_recovery_key", None)
+        object.__setattr__(self, "execution_locked", False)
 
 
 @dataclass(frozen=True)
@@ -234,6 +291,7 @@ class ApprovalSnapshot:
     approved_by: tuple[str, ...]
     rejected_by: str | None
     reason: str | None
+    execution_locked: bool = False
 
 
 @dataclass(frozen=True)
@@ -377,42 +435,95 @@ def _assess(intent: ActionIntent, policy: PolicyVersion, risk: RiskLevel) -> Pol
 
 
 class ControlPlane:
-    __slots__ = ("_approvals", "_clock", "ledger", "_policies")
+    __slots__ = ("_approvals", "_clock", "ledger", "_policies", "_state_lock", "_active")
 
     def __init__(
         self,
         registry: PolicyRegistry,
         ledger: ActionLedger | None = None,
         clock: Callable[[], datetime] | None = None,
+        state_lock: StateLock | None = None,
     ) -> None:
+        self._state_lock: StateLock = state_lock if state_lock is not None else _NoOpLock()
+        self._active: dict[str, object] = {}
         self._policies = registry
         self.ledger = ledger if ledger is not None else ActionLedger()
         self._approvals: dict[str, ApprovalRequest] = {}
         self._clock = clock if clock is not None else lambda: datetime.now(UTC)
 
+    @property
+    def policy_registry(self) -> PolicyRegistry:
+        return self._policies
+
     def get_approval(self, approval_id: str) -> ApprovalSnapshot:
-        request = self._approvals[approval_id]
-        return ApprovalSnapshot(
-            request.approval_id,
-            request.intent_id,
-            request.required_approvers,
-            request.state,
-            request.approved_by,
-            request.rejected_by,
-            request.reason,
-        )
+        with self._state_lock:
+            request = self._approvals[approval_id]
+            return ApprovalSnapshot(
+                request.approval_id,
+                request.intent_id,
+                request.required_approvers,
+                request.state,
+                request.approved_by,
+                request.rejected_by,
+                request.reason,
+                request.execution_locked,
+            )
 
     def approve_request(self, approval_id: str, actor_role: Role) -> None:
-        RBACGuard.require(actor_role, "approve")
-        self._approvals[approval_id].approve(_APPROVERS[actor_role])
+        with self._state_lock:
+            RBACGuard.require(actor_role, "approve")
+            self._approvals[approval_id].approve(_APPROVERS[actor_role])
 
     def reject_request(self, approval_id: str, actor_role: Role, reason: str = "") -> None:
-        RBACGuard.require(actor_role, "reject")
-        self._approvals[approval_id].reject(_APPROVERS[actor_role], reason)
+        with self._state_lock:
+            RBACGuard.require(actor_role, "reject")
+            self._approvals[approval_id].reject(_APPROVERS[actor_role], reason)
+
+    def _require_approved_execution(self, actor_role: Role) -> None:
+        RBACGuard.require(actor_role, "resume")
+        if self._policies.active.autonomy_level is AutonomyLevel.ASSISTED:
+            raise PermissionDenied("Assisted mode blocks approved execution")
 
     def execute_approved(self, approval_id: str, actor_role: Role) -> None:
-        RBACGuard.require(actor_role, "resume")
-        self._approvals[approval_id].mark_executed()
+        with self._state_lock:
+            self._require_approved_execution(actor_role)
+            self._approvals[approval_id].mark_executed()
+
+    def run_approved_execution(
+        self,
+        approval_id: str,
+        actor_role: Role,
+        runner: Callable[[], tuple[ExecutionOutcome, T]],
+        *,
+        _recovery_key: object | None = None,
+    ) -> T:
+        """An uncertain execution can only resume with its original non-null key."""
+        # A live runner is exclusive even when a previous attempt left a retryable claim.
+        token = object()
+        with self._state_lock:
+            self._require_approved_execution(actor_role)
+            request = self._approvals[approval_id]
+            if self._active.setdefault(approval_id, token) is not token:
+                raise InvalidStateTransitionError("Execution already running")
+            try:
+                request._lock_for_execution(_recovery_key)
+            except BaseException:
+                self._active.pop(approval_id)
+                raise
+        try:
+            outcome, payload = runner()
+            with self._state_lock:
+                if outcome is ExecutionOutcome.CONFIRMED:
+                    request._finish_execution()
+                elif (
+                    outcome is ExecutionOutcome.EXTERNAL_REJECTED
+                    or outcome is ExecutionOutcome.ABORTED_BEFORE_SUBMIT
+                ):
+                    request._release_execution_lock()
+            return payload
+        finally:
+            with self._state_lock:
+                self._active.pop(approval_id)
 
     def replay(
         self, intent: ActionIntent, policy_version: str, *, fx: ExchangeRate | None = None

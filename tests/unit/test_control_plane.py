@@ -1,7 +1,9 @@
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from threading import Lock
 from unittest import TestCase
+from unittest.mock import Mock
 
 from jun_commerce.domain.shared import (
     ActionIntent,
@@ -13,9 +15,11 @@ from jun_commerce.domain.shared import (
     ControlPlane,
     CurrencyMismatchError,
     ExchangeRate,
+    InvalidStateTransitionError,
     LLMMessage,
     LLMPort,
     Money,
+    PermissionDenied,
     PolicyNotFoundError,
     PolicyOutcome,
     PolicyRegistry,
@@ -24,6 +28,7 @@ from jun_commerce.domain.shared import (
     RiskLevel,
     Role,
 )
+from jun_commerce.domain.shared.control_plane import ExecutionOutcome
 from jun_commerce.infrastructure.llm import StubLLMAdapter
 
 
@@ -37,6 +42,134 @@ class ControlTests(TestCase):
         self.registry.register(PolicyVersion("v1"))
         self.ledger = ActionLedger()
         self.plane = ControlPlane(self.registry, self.ledger)
+
+    def test_assisted_blocks_legacy_execute_approved(self) -> None:
+        key = self.plane.evaluate(intent(1)).approval_id
+        self.plane.approve_request(key, Role.APPROVER_MANAGER)
+        before = self.plane.get_approval(key)
+        self.assertIs(before.state, ApprovalState.APPROVED)
+        self.registry.register(PolicyVersion("assisted", autonomy_level=AutonomyLevel.ASSISTED))
+        self.registry.activate("assisted")
+        with self.assertRaisesRegex(PermissionDenied, "Assisted mode blocks approved execution"):
+            self.plane.execute_approved(key, Role.PLANNER)
+        self.assertEqual(self.plane.get_approval(key), before)
+        self.registry.activate("v1")
+        self.plane.execute_approved(key, Role.PLANNER)
+        self.assertIs(self.plane.get_approval(key).state, ApprovalState.EXECUTED)
+
+    def test_assisted_mode_blocks_approved_execution_before_locking(self) -> None:
+        self.assertIs(self.plane.policy_registry, self.registry)
+        key = self.plane.evaluate(intent(1)).approval_id
+        self.plane.approve_request(key, Role.APPROVER_MANAGER)
+        before = self.plane.get_approval(key)
+        self.registry.register(PolicyVersion("assisted", autonomy_level=AutonomyLevel.ASSISTED))
+        self.registry.activate("assisted")
+        runner = Mock(return_value=(ExecutionOutcome.CONFIRMED, None))
+        with self.assertRaisesRegex(PermissionDenied, "Assisted mode blocks approved execution"):
+            self.plane.run_approved_execution(key, Role.PLANNER, runner)
+        runner.assert_not_called()
+        self.assertEqual(self.plane.get_approval(key), before)
+        self.assertFalse(self.plane.get_approval(key).execution_locked)
+        self.registry.activate("v1")
+        self.plane.run_approved_execution(key, Role.PLANNER, runner)
+        runner.assert_called_once_with()
+        self.assertIs(self.plane.get_approval(key).state, ApprovalState.EXECUTED)
+
+    def test_execution_lock_guards_and_release(self) -> None:
+        key = self.plane.evaluate(intent(1)).approval_id
+        run = self.plane.run_approved_execution
+        self.assertFalse(hasattr(self.plane, "release_approval_execution_lock"))
+        self.assertFalse(hasattr(ApprovalRequest, "release_execution_lock"))
+        with self.assertRaises(InvalidStateTransitionError):
+            run(key, Role.PLANNER, lambda: (ExecutionOutcome.CONFIRMED, None))
+        self.plane.approve_request(key, Role.APPROVER_MANAGER)
+        with self.assertRaises(PermissionDenied):
+            run(key, Role.BUYER, lambda: (ExecutionOutcome.CONFIRMED, None))
+        for outcome in (ExecutionOutcome.EXTERNAL_REJECTED, ExecutionOutcome.ABORTED_BEFORE_SUBMIT):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(run(key, Role.PLANNER, lambda result=outcome: (result, 42)), 42)
+                snapshot = self.plane.get_approval(key)
+                self.assertIs(snapshot.state, ApprovalState.APPROVED)
+                self.assertFalse(snapshot.execution_locked)
+        self.plane.reject_request(key, Role.APPROVER_MANAGER)
+        self.assertIs(self.plane.get_approval(key).state, ApprovalState.REJECTED)
+
+    def test_runner_runs_outside_injected_state_lock(self) -> None:
+        state_lock = Lock()
+        plane = ControlPlane(self.registry, state_lock=state_lock)
+        key = plane.evaluate(intent(1)).approval_id
+        plane.approve_request(key, Role.APPROVER_MANAGER)
+
+        def submit() -> tuple[ExecutionOutcome, None]:
+            self.assertFalse(state_lock.locked())
+            self.assertTrue(plane.get_approval(key).execution_locked)
+            with self.assertRaises(InvalidStateTransitionError):
+                plane.reject_request(key, Role.APPROVER_MANAGER)
+            return ExecutionOutcome.CONFIRMED, None
+
+        plane.run_approved_execution(key, Role.PLANNER, submit)
+        self.assertFalse(state_lock.locked())
+        self.assertIs(plane.get_approval(key).state, ApprovalState.EXECUTED)
+
+    def test_timeout_without_recovery_key_blocks_every_outcome(self) -> None:
+        key = self.plane.evaluate(intent(1)).approval_id
+        self.plane.approve_request(key, Role.APPROVER_MANAGER)
+        run = self.plane.run_approved_execution
+        with self.assertRaises(TimeoutError):
+            run(key, Role.PLANNER, Mock(side_effect=TimeoutError))
+        locked = self.plane.get_approval(key)
+        self.assertIs(locked.state, ApprovalState.APPROVED)
+        self.assertTrue(locked.execution_locked)
+        for outcome in ExecutionOutcome:
+            with self.subTest(outcome=outcome):
+                forged = Mock(return_value=(outcome, None))
+                with self.assertRaises(InvalidStateTransitionError):
+                    run(key, Role.PLANNER, forged)
+                with self.assertRaises(InvalidStateTransitionError):
+                    run(key, Role.ADMIN, forged, _recovery_key=object())
+                forged.assert_not_called()
+                with self.assertRaises(InvalidStateTransitionError):
+                    self.plane.reject_request(key, Role.APPROVER_MANAGER)
+                self.assertEqual(self.plane.get_approval(key), locked)
+
+    def test_execution_lock_retry_and_completion(self) -> None:
+        key = self.plane.evaluate(intent(1)).approval_id
+        self.plane.approve_request(key, Role.APPROVER_MANAGER)
+        run = self.plane.run_approved_execution
+
+        def timeout() -> tuple[ExecutionOutcome, None]:
+            self.assertTrue(self.plane.get_approval(key).execution_locked)
+            raise TimeoutError
+
+        recovery_key = object()
+        with self.assertRaises(TimeoutError):
+            run(key, Role.PLANNER, timeout, _recovery_key=recovery_key)
+        self.assertTrue(self.plane.get_approval(key).execution_locked)
+        self.assertEqual(
+            run(
+                key,
+                Role.PLANNER,
+                lambda: (ExecutionOutcome.UNCERTAIN_KEEP_LOCK, 1),
+                _recovery_key=recovery_key,
+            ),
+            1,
+        )
+        with self.assertRaises(InvalidStateTransitionError):
+            self.plane.reject_request(key, Role.APPROVER_MANAGER)
+        with self.assertRaises(InvalidStateTransitionError):
+            self.plane.execute_approved(key, Role.ADMIN)
+        self.assertTrue(self.plane.get_approval(key).execution_locked)
+        self.assertEqual(
+            run(
+                key, Role.ADMIN, lambda: (ExecutionOutcome.CONFIRMED, 2), _recovery_key=recovery_key
+            ),
+            2,
+        )
+        snapshot = self.plane.get_approval(key)
+        self.assertIs(snapshot.state, ApprovalState.EXECUTED)
+        self.assertFalse(snapshot.execution_locked)
+        with self.assertRaises(InvalidStateTransitionError):
+            run(key, Role.PLANNER, lambda: (ExecutionOutcome.CONFIRMED, None))
 
     def test_zero_amount_and_threshold_boundaries(self) -> None:
         for cents, risk in [

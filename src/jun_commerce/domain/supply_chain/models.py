@@ -5,6 +5,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 
+from jun_commerce.domain.shared.control_plane import ControlPlaneDecision
 from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
 
@@ -136,6 +137,8 @@ class InTransitShipment:
     confirmed: bool
 
     def __post_init__(self) -> None:
+        if type(self.eta_available) is not date:
+            raise TypeError("Expected date for eta_available")
         _require_ints(self.qty)
         if not isinstance(self.confirmed, bool):
             raise TypeError("Expected boolean confirmation")
@@ -154,6 +157,8 @@ class ReplenishmentRule:
     season_end: date | None = None
 
     def __post_init__(self) -> None:
+        if self.season_end is not None and type(self.season_end) is not date:
+            raise TypeError("Expected date for season_end")
         _require_ints(self.lead_time_days, self.safety_days, self.moq, self.carton)
         if min(self.lead_time_days, self.safety_days, self.moq) < 0:
             raise ValueError("Negative lead time, safety days or MOQ")
@@ -171,12 +176,23 @@ class ReplenishmentDraft:
     suggested_qty: int
     cargo_value: Money
     approval_route: ApprovalRoute
+    control_plane_decision: ControlPlaneDecision | None = None
 
     def __post_init__(self) -> None:
+        if type(self.as_of) is not date:
+            raise TypeError("Expected date for as_of")
         _require_ints(self.suggested_qty)
         _require_money(self.cargo_value)
         if self.suggested_qty < 0:
             raise ValueError("Negative draft quantity")
+
+    def matches(self, sku_key: str, qty: int, cargo: Money) -> bool:
+        return (
+            self.sku_key == sku_key
+            and self.suggested_qty == qty
+            and self.cargo_value.currency == cargo.currency
+            and self.cargo_value == cargo
+        )
 
 
 @dataclass(frozen=True)

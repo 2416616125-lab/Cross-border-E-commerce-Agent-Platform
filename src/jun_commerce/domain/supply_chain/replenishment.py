@@ -72,12 +72,12 @@ def deduct_in_transit(
     return sum(deducted.values()), tuple(sorted(deducted))
 
 
-def _approval_route(
+def replenishment_approval_route(
     cargo: Money, low: Decimal, high: Decimal, currency: str, fx: ExchangeRate | None
 ) -> ApprovalRoute:
     if not isinstance(low, Decimal) or not isinstance(high, Decimal):
         raise TypeError("Expected Decimal approval thresholds")
-    if not low.is_finite() or not high.is_finite() or not 0 <= low <= high:
+    if not low.is_finite() or not high.is_finite() or not 0 < low < high:
         raise ValueError("Invalid approval thresholds")
     value = cargo.amount_decimal
     if cargo.currency != currency:
@@ -106,6 +106,8 @@ def evaluate_replenishment(
     policy_currency: str = "CNY",
     fx: ExchangeRate | None = None,
 ) -> ReplenishmentDecision:
+    if type(as_of) is not date:
+        raise TypeError("Expected plain date for as_of")
     if not sku_key.strip() or not idempotency_key.strip():
         raise ValueError("SKU and idempotency key required")
     ids: tuple[str, ...] = ()
@@ -159,16 +161,19 @@ def evaluate_replenishment(
 
     cargo = rule.unit_cost.multiply(qty)
     calculation = ReplenishmentCalculation(daily_avg, arrival, target, transit, gap, qty, cargo)
-    if cargo > rule.budget:
-        return stop(StopReason.BUDGET_CONFLICT, "Cargo value exceeds budget")
-
     reused = False
     if existing_draft is not None and existing_draft.idempotency_key == idempotency_key:
-        if existing_draft.sku_key != sku_key or existing_draft.suggested_qty != qty:
-            return stop(StopReason.IDEMPOTENCY_CONFLICT, "Draft SKU or quantity differs")
+        if not existing_draft.matches(sku_key, qty, cargo):
+            return stop(
+                StopReason.IDEMPOTENCY_CONFLICT, "Draft SKU, quantity or cargo value differs"
+            )
         reused = True
+    if cargo > rule.budget:
+        return stop(StopReason.BUDGET_CONFLICT, "Cargo value exceeds budget")
     try:
-        route = _approval_route(cargo, low_threshold, high_threshold, policy_currency, fx)
+        route = replenishment_approval_route(
+            cargo, low_threshold, high_threshold, policy_currency, fx
+        )
     except (MissingExchangeRateError, CurrencyMismatchError):
         return stop(StopReason.MISSING_FX, "Missing or unsupported policy exchange rate")
     return ReplenishmentDecision(
