@@ -104,8 +104,11 @@ class AfterSalesFourNumbers:
     refund_amount: Money | None
     closed_tickets: int
     metrics: tuple[AfterSalesMetric, ...]
+    missing_refund_amount_count: int = 0
+    refund_total_incomplete: bool = False
 
     def __post_init__(self) -> None:
+        _integer(self.missing_refund_amount_count)
         for count in (self.return_requests, self.received_returns, self.closed_tickets):
             _integer(count)
         _amount(self.refund_amount)
@@ -222,6 +225,7 @@ class RetrievalTrace:
     reranker_used: str = ""
     hop_count: int = 1
     sub_queries: tuple[str, ...] = ()
+    rule_conflicts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _integer(self.hop_count, 1)

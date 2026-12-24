@@ -60,6 +60,24 @@ class TestReturns(TestCase):
             )
         self.assertRaises(ValueError, sc.compute_return_rate, "x", -1, 100)
 
+    def test_return_windows(self) -> None:
+        with self.assertRaisesRegex(ValueError, "窗口不一致"):
+            sc.compute_return_rate("甲", 5, 100, returned_window="May", fulfilled_window="June")
+        for qty in (100, 2, None):
+            result = sc.compute_return_rate(
+                "甲",
+                1,
+                qty,
+                returned_window=" May ",
+                fulfilled_window="May",
+                observation_mature=False,
+            )
+            self.assertIs(result.confidence, Confidence.LOW)
+            self.assertFalse(result.quality_defect_concluded)
+            self.assertIn("尚未成熟", result.low_sample_warning)
+            if qty == 2:
+                self.assertIn("样本不足", result.low_sample_warning)
+
     def test_four_numbers(self):
         paid = replace(RMA, rma_id="b", refund_executed=True, ticket_closed=True, received_qty=0)
         other = replace(paid, rma_id="c", ticket_closed=False, refund_amount=Money(77, "USD"))
@@ -76,7 +94,11 @@ class TestReturns(TestCase):
         )
         self.assertEqual([m.value for m in summary.metrics], [4, 3, Money(200, "USD"), 1])
         self.assertTrue(all(m.source_fact and m.does_not_mean for m in summary.metrics))
-        self.assertIn("库存", summary.metrics[2].does_not_mean)
+        self.assertEqual(summary.missing_refund_amount_count, 1)
+        self.assertTrue(summary.refund_total_incomplete)
+        self.assertIn("总额不完整", summary.metrics[2].source_fact)
+        self.assertEqual(summary.metrics[2].does_not_mean, "不代表退货件数，也不代表库存回补")
+        self.assertEqual(summary.metrics[3].does_not_mean, "不代表客户必然满意，也不代表已退款")
         self.assertIsNone(sc.summarize_after_sales_four_numbers([RMA, missing]).refund_amount)
         self.assertRaises(
             CurrencyMismatchError,
@@ -162,6 +184,87 @@ class TestRules(TestCase):
             ).passed
         )
 
+    def test_missing_scope(self) -> None:
+        universal = replace(RULE, rule_id="all", region=" all ", category=" * ")
+        for region, category in ((None, None), ("US", None), (None, "3C")):
+            accepted, rejected = sc.filter_applicable_rules(
+                [RULE, universal],
+                as_of=DAY,
+                actor_role=Role.CS_AGENT,
+                region=region,
+                category=category,
+            )
+            self.assertEqual(accepted, (universal,))
+            self.assertEqual(rejected, (RULE.rule_id,))
+
+    def test_conflict_scope_period_and_version(self) -> None:
+        detect = sc.detect_unresolved_rule_conflicts
+        a = replace(RULE, rule_id="waiver", text="退货无需审核。")
+        b = replace(a, rule_id="review", text="退货必须审核。")
+        (conflict,) = detect((a, b))
+        assert "waiver" in conflict and "review" in conflict
+        assert detect((a, replace(b, region="ALL", category="*")))
+        assert detect((a, replace(b, version="v2", source="其他")))
+        assert detect((a, replace(b, version="v2"))) == (conflict,)
+        assert detect((a, replace(b, version="unknown")))
+        for other in (
+            replace(b, rule_id=a.rule_id),
+            replace(b, status=sc.RuleStatus.DRAFT),
+            replace(b, region="EU"),
+            replace(b, category="服装"),
+            replace(
+                b, effective_from=DAY + timedelta(days=1), effective_to=DAY + timedelta(days=2)
+            ),
+            replace(b, text="不需要审核"),
+        ):
+            assert not detect((a, other))
+        for grant, deny in (
+            ("无需审批", "必须审批"),
+            ("No review required", "Must be reviewed"),
+            ("允许无条件退款", "禁止无条件退款"),
+            ("支持退货", "不支持退货"),
+            ("允许换货", "不可换货"),
+            ("提供保修", "不提供保修"),
+        ):
+            assert detect((replace(a, text=grant), replace(b, text=deny)))
+            assert not detect((replace(a, text=deny), replace(b, text=deny)))
+
+    def test_restriction_must_appear_in_claim_and_quote(self) -> None:
+        full = "可免审核退货。仅限未拆封商品。"
+        hit = sc.SearchHit(replace(RULE, text=full), Decimal("1"), sc.MatchChannel.HYBRID)
+        short = "可免审核退货"
+        for quote in (short, full):
+            claim = sc.CitationClaim(short, RULE.source, RULE.section, quote)
+            assert sc.verify_citation_support(claim, [hit]) == sc.CitationVerificationResult(
+                False, True, False, "引文遗漏原文限制条件，需人工核验", RULE.rule_id
+            )
+        claim = sc.CitationClaim(full, RULE.source, RULE.section, full)
+        assert sc.verify_citation_support(claim, [hit]).passed
+
+    def test_receipt_does_not_prove_amount_or_arrival(self) -> None:
+        for text in (
+            "退款100元",
+            "100元将到账",
+            "明天到账",
+            "2026年6月2日到账",
+            "3天内到账",
+            "保证到账",
+        ):
+            for receipt in (True, False):
+                result = sc.check_commitment_boundary(
+                    text,
+                    order_status="已退款",
+                    has_refund_receipt=receipt,
+                    applicable_rules=(replace(RULE, text="允许" + text),),
+                )
+                assert not result.compliant, text
+        assert sc.check_commitment_boundary(
+            "可按退货流程申请退款",
+            order_status="待审核",
+            has_refund_receipt=False,
+            applicable_rules=(),
+        ).compliant
+
     def test_commitments(self):
         def check(text, receipt=False, rules=()):
             return sc.check_commitment_boundary(
@@ -188,6 +291,9 @@ class TestRules(TestCase):
         for rules in ([grant, deny], [deny], [RULE], [replace(grant, status=None)]):
             self.assertFalse(check("无条件退款", rules=rules).compliant)
         self.assertFalse(check("立即全额退款", rules=[grant]).compliant)
+        full = replace(RULE, text="允许全额退款。")
+        self.assertFalse(check("立即全额退款", rules=[full]).compliant)
+        self.assertTrue(check("全额退款", rules=[full]).compliant)
 
 
 class TestService(TestCase):

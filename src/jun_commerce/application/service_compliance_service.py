@@ -22,6 +22,7 @@ from jun_commerce.domain.service_compliance import (
     check_commitment_boundary,
     coerce_service_intent,
     compute_return_rate,
+    detect_unresolved_rule_conflicts,
     isolate_customer_message,
     parse_service_intent_rule_based,
     rewrite_query_deterministic,
@@ -29,6 +30,7 @@ from jun_commerce.domain.service_compliance import (
     triage_three_c_complaint,
     verify_citation_support,
 )
+from jun_commerce.domain.service_compliance.knowledge_and_guards import draft_matches_claims
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.ports import LLMPort
@@ -146,13 +148,27 @@ class ServiceComplianceService:
     ) -> ServiceWorkflowState:
         role = self.api_key_resolver.resolve_role(api_key)
         rewritten = state.rewritten_query or self._rewrite(state.raw_customer_message)
-        trace = self._search(rewritten, role, state.as_of, state.region, state.category, limit)
+        intent = state.parsed_intent
+        effective_region = state.region or (intent.extracted_region if intent else None)
+        effective_category = state.category or (intent.extracted_category if intent else None)
+        trace = self._search(
+            rewritten, role, state.as_of, effective_region, effective_category, limit
+        )
+        reason = state.handoff_reason
+        if trace.rule_conflicts or detect_unresolved_rule_conflicts(
+            tuple(hit.rule for hit in trace.hits)
+        ):
+            reason = reason or "rule_conflict"
+        elif not trace.hits:
+            reason = reason or "no_applicable_rules"
         return replace(
             state,
             rewritten_query=rewritten,
+            region=effective_region,
+            category=effective_category,
             retrieval_trace=trace,
-            handoff_required=state.handoff_required or not trace.hits,
-            handoff_reason=state.handoff_reason or (None if trace.hits else "no_applicable_rules"),
+            handoff_required=state.handoff_required or reason is not None,
+            handoff_reason=reason,
         )
 
     def node_verify_draft(
@@ -164,19 +180,29 @@ class ServiceComplianceService:
         order_status: str = "",
         has_refund_receipt: bool = False,
     ) -> ServiceWorkflowState:
-        hits = state.retrieval_trace.hits if state.retrieval_trace else ()
+        trace = state.retrieval_trace
+        hits = trace.hits if trace else ()
+        rules = tuple(hit.rule for hit in hits)
         results = tuple(verify_citation_support(claim, hits) for claim in claims)
         boundary = check_commitment_boundary(
             draft_text,
             order_status=order_status,
             has_refund_receipt=has_refund_receipt,
-            applicable_rules=tuple(hit.rule for hit in hits),
+            applicable_rules=rules,
         )
         reason = state.handoff_reason
-        if any(not result.passed for result in results):
+        if (trace and trace.rule_conflicts) or detect_unresolved_rule_conflicts(rules):
+            reason = reason or "rule_conflict"
+        elif any(not result.passed for result in results):
             reason = reason or "unsupported_citation"
-        if not boundary.compliant:
+        elif not boundary.compliant:
             reason = reason or "commitment_violation"
+        elif not draft_text.strip():
+            reason = reason or "empty_draft"
+        elif not claims:
+            reason = reason or "missing_citation"
+        elif not draft_matches_claims(draft_text, claims):
+            reason = reason or "unsupported_draft"
         return replace(
             state,
             draft_text=draft_text,
@@ -210,6 +236,7 @@ class ServiceComplianceService:
         has_refund_receipt: bool = False,
         claimed_role: str | None = None,
         conversation_history: tuple[str, ...] = (),
+        limit: int = 5,
     ) -> ServiceWorkflowState:
         state = ServiceWorkflowState(
             session_id, conversation_history, raw_message, as_of, region, category, order_no
@@ -221,7 +248,7 @@ class ServiceComplianceService:
             return state
         state = self.node_classify_intent(state)
         state = self.node_rewrite_query(state)
-        state = self.node_retrieve_and_rerank(state, api_key=api_key)
+        state = self.node_retrieve_and_rerank(state, api_key=api_key, limit=limit)
         state = self.node_verify_draft(
             state,
             draft_text=draft_text,

@@ -17,6 +17,7 @@ from jun_commerce.domain.service_compliance import (
     RMARecord,
     SearchHit,
     SearchQuery,
+    detect_unresolved_rule_conflicts,
     extract_exact_identifiers,
     filter_applicable_rules,
     isolate_customer_message,
@@ -214,6 +215,7 @@ class LocalHybridKnowledgeStore:
             region=query.region,
             category=query.category,
         )
+        conflicts = detect_unresolved_rule_conflicts(accepted)
         exact_set, semantic_set = set(exact), set(semantic)
         hits = []
         for rule in accepted:
@@ -234,5 +236,11 @@ class LocalHybridKnowledgeStore:
             query.raw_query, query.semantic_query, query.exact_identifiers, "provided"
         )
         return RetrievalTrace(
-            rewritten, exact, semantic, rejected, ranked[: query.limit], self.reranker.name
+            rewritten,
+            exact,
+            semantic,
+            rejected,
+            ranked[: query.limit],
+            self.reranker.name,
+            rule_conflicts=conflicts,
         )

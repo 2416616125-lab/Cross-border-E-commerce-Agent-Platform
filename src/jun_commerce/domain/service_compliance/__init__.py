@@ -7,6 +7,7 @@ from .intent_and_rewrite import (
 )
 from .knowledge_and_guards import (
     check_commitment_boundary,
+    detect_unresolved_rule_conflicts,
     filter_applicable_rules,
     isolate_customer_message,
     triage_three_c_complaint,
@@ -83,6 +84,7 @@ __all__ = [
     "check_commitment_boundary",
     "coerce_service_intent",
     "compute_return_rate",
+    "detect_unresolved_rule_conflicts",
     "extract_exact_identifiers",
     "filter_applicable_rules",
     "isolate_customer_message",
