@@ -1,0 +1,121 @@
+[
+  {
+    "id": "srs_main_230_to_240",
+    "sku_key": "store-A_T恤_白_M",
+    "as_of": "2026-09-16",
+    "idempotency_key": "demo-1",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 630,
+        "qty_cancelled": 30,
+        "is_promo": false
+      },
+      {
+        "window_days": 30,
+        "qty_sold": 3000,
+        "qty_cancelled": 30,
+        "is_promo": true
+      }
+    ],
+    "inventory": {
+      "on_hand": 80,
+      "fba": 60,
+      "reserved": 35,
+      "unavailable": 12
+    },
+    "shipments": [
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S1", "qty": 50, "confirmed": true, "eta_available": "2026-09-30" },
+      { "shipment_id": "S2", "qty": 17, "confirmed": false, "eta_available": "2026-09-30" },
+      { "shipment_id": "S3", "qty": 28, "confirmed": true, "eta_available": "2026-10-01" }
+    ],
+    "rule": {
+      "lead_time_days": 14,
+      "safety_days": 7,
+      "moq": 100,
+      "carton": 40,
+      "unit_cost": "20.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "daily_avg": "20",
+      "target_arrival_date": "2026-09-30",
+      "target_qty": "420",
+      "effective_in_transit": 50,
+      "net_gap": "230",
+      "suggested_qty": 240,
+      "cargo_value": "4800.00",
+      "domain_approval_route": "auto",
+      "semi_auto_outcome": "approval",
+      "autonomous_outcome": "auto",
+      "inventory": {
+        "on_hand": 80,
+        "fba": 60,
+        "reserved": 35,
+        "unavailable": 12
+      },
+      "deducted_shipment_ids": [
+        "S1"
+      ]
+    }
+  },
+  {
+    "id": "client_tee_rd_s_51_to_72",
+    "sku_key": "TEE-RD-S",
+    "as_of": "2026-03-31",
+    "idempotency_key": "client-tee-rd-s-1",
+    "sales_windows": [
+      {
+        "window_days": 30,
+        "qty_sold": 125,
+        "qty_cancelled": 5,
+        "is_promo": false
+      }
+    ],
+    "inventory": {
+      "local": {
+        "available": 15,
+        "quantity": 55,
+        "defective": 30,
+        "unavailable_other": 14
+      },
+      "fba": {
+        "available": 70,
+        "quantity": 120,
+        "defective": 50,
+        "unavailable_other": 20
+      }
+    },
+    "shipments": [],
+    "rule": {
+      "lead_time_days": 20,
+      "safety_days": 14,
+      "moq": 24,
+      "carton": 24,
+      "unit_cost": "39.00",
+      "budget": "10000.00",
+      "currency": "CNY"
+    },
+    "expected": {
+      "daily_avg": "4",
+      "target_arrival_date": "2026-04-20",
+      "target_qty": "136",
+      "effective_in_transit": 0,
+      "net_gap": "51",
+      "suggested_qty": 72,
+      "cargo_value": "2808.00",
+      "domain_approval_route": "auto",
+      "semi_auto_outcome": "approval",
+      "autonomous_outcome": "auto",
+      "inventory": {
+        "on_hand": 15,
+        "fba": 70,
+        "reserved": 90,
+        "unavailable": 114
+      },
+      "deducted_shipment_ids": []
+    }
+  }
+]
