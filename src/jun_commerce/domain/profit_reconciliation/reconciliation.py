@@ -4,7 +4,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date
 from operator import attrgetter
 
-from jun_commerce.domain.shared import Money, StopReason
+from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money, StopReason
 
 from .models import (
     DiscrepancyItem,
@@ -55,9 +55,8 @@ def match_reconciliation_lines(
         signs = {line.sign_semantics for line in lines}
         sign = signs.pop() if len(signs) == 1 else SignSemantics.UNKNOWN
         versions = {
-            line.fee_rate_version
+            line.fee_rate_version if (line.fee_rate_version or "").strip() else None
             for line in lines
-            if line.fee_rate_version and line.fee_rate_version.strip()
         }
         exp, act = _total(left), _total(right)
         difference = None
@@ -164,7 +163,24 @@ def build_discrepancy_table(
     return tuple(items)
 
 
-def rank_discrepancies(items: Sequence[DiscrepancyItem]) -> tuple[DiscrepancyItem, ...]:
+def rank_discrepancies(
+    items: Sequence[DiscrepancyItem], *, fx_rate: ExchangeRate | None = None
+) -> tuple[DiscrepancyItem, ...]:
+    currencies = {i.impact_amount.currency for i in items if i.impact_amount is not None}
+    usd_scale = cny_scale = 1
+    if len(currencies) > 1:
+        if currencies != {"USD", "CNY"} or not isinstance(fx_rate, ExchangeRate):
+            raise CurrencyMismatchError(
+                "cannot rank mixed-currency discrepancies without valid exchange rate"
+            )
+        # 同乘汇率分子，避免折算后舍入改变排序。
+        usd_scale, cny_scale = fx_rate.rate.as_integer_ratio()
+
+    def impact(amount: Money | None) -> int:
+        if amount is None:
+            return 0
+        return abs(amount.cents) * (cny_scale if amount.currency == "CNY" else usd_scale)
+
     priority = {
         EvidenceCompleteness.COMPLETE: 0,
         EvidenceCompleteness.PARTIAL: 1,
@@ -175,7 +191,7 @@ def rank_discrepancies(items: Sequence[DiscrepancyItem]) -> tuple[DiscrepancyIte
             items,
             key=lambda item: (
                 item.impact_amount is None,
-                -abs(item.impact_amount.cents) if item.impact_amount is not None else 0,
+                -impact(item.impact_amount),
                 priority[item.evidence_completeness],
                 item.resolution_deadline is None,
                 item.resolution_deadline or date.max,

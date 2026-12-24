@@ -45,7 +45,10 @@ class ProfitReconciliationService:
     converter: RateConverter | None = None
 
     def _bridge(self, record: OrderEconomicRecord) -> ProfitBridgeResult:
-        fallback = self.fx_repo.by_date(record.business_date) if record.fx_rate is None else None
+        fallback = None
+        if record.cogs_cny is not None and record.fx_rate is None:
+            fallback = self.fx_repo.by_date(record.business_date)
+            # 由利润桥统一校验保存和查询所得汇率的观察日，保留停止原因。
         return compute_profit_bridge(record, fallback_fx_rate=fallback, converter=self.converter)
 
     def compute_order_profit_bridge(self, order_no: str) -> tuple[ProfitBridgeResult, ...]:
@@ -75,12 +78,16 @@ class ProfitReconciliationService:
             fee_rate_port=self.fee_rate_port,
             resolution_deadlines=resolution_deadlines,
         )
+        currencies = {i.impact_amount.currency for i in items if i.impact_amount is not None}
+        fx = self.fx_repo.by_date(as_of) if currencies == {"USD", "CNY"} else None
+        if fx is not None and fx.fx_date > as_of:
+            fx = None
         return ReconciliationReport(
             period=period,
             store_id=store_id,
             as_of=as_of,
             matches=matches,
-            discrepancies=rank_discrepancies(items),
+            discrepancies=rank_discrepancies(items, fx_rate=fx),
             row_expansion_count=sum(m.row_expansion_flag for m in matches),
             pending_verification_count=sum(
                 i.status is DiscrepancyStatus.PENDING_VERIFICATION for i in items

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from math import gcd
 
 from jun_commerce.domain.shared import (
     CurrencyMismatchError,
@@ -53,23 +54,35 @@ def compute_profit_bridge(
 ) -> ProfitBridgeResult:
     net = record.gross_sales - record.discount - record.refund
     cost = record.cogs_usd
+    cost_ratio = None
     metadata = None
     stop = None
     notes = []
     if record.cogs_cny is not None:
         fx = record.fx_rate if record.fx_rate is not None else fallback_fx_rate
+        future_fx = fx is not None and fx.fx_date > record.as_of
         try:
-            converted, _, metadata = convert_cny_cost_to_usd(
-                record.cogs_cny, fx, converter=converter
+            converted, exact, metadata = convert_cny_cost_to_usd(
+                record.cogs_cny, None if future_fx else fx, converter=converter
             )
         except MissingExchangeRateError:
             stop = StopReason.MISSING_FX
             cost = None
-            notes.append("缺失历史汇率、来源 fx_source 或日期 fx_date，无法核定美元成本")
+            notes.append(
+                "汇率日期 fx_date 晚于观察日 as_of"
+                if future_fx
+                else "缺失历史汇率、来源 fx_source 或日期 fx_date，无法核定美元成本"
+            )
         else:
             if cost is not None and cost != converted:
                 raise ValueError("cogs_usd conflicts with converted cogs_cny")
             cost = converted
+            if converter is None or type(converter) is USDToCNYConverter:
+                fx_num, fx_den = metadata.rate.as_integer_ratio()
+                cost_ratio = (record.cogs_cny.cents * fx_den, fx_num)
+            else:
+                num, den = exact.as_integer_ratio()
+                cost_ratio = (num * 100, den)
     if cost is not None and cost.currency != net.currency:
         raise CurrencyMismatchError("USD cost requires USD sales")
 
@@ -94,14 +107,23 @@ def compute_profit_bridge(
             for name, amount in deductions
         ),
     )
+    profit_ratio = None
     profit = None
     rate = None
     if cost is None or platform is None or fulfillment is None or ads is None:
         notes.append("缺失成本或费用：" + "、".join(i.item_name for i in scope.unknown_items))
     else:
-        profit = net - cost - platform - fulfillment - ads
+        other_cents = (net - platform - fulfillment - ads).cents
+        cost_num, cost_den = cost_ratio or (cost.cents, 1)
+        profit_num = other_cents * cost_den - cost_num
+        divisor = gcd(profit_num, cost_den)
+        profit_num, profit_den = profit_num // divisor, cost_den // divisor
+        profit_ratio = (profit_num, profit_den)
+        amount = safe_ratio(profit_num, profit_den * 100)
+        assert amount is not None
+        profit = Money.from_decimal(amount, net.currency)
         if net.cents > 0:
-            rate = safe_ratio(profit.cents, net.cents)
+            rate = safe_ratio(profit_num, profit_den * net.cents)
     if net.cents <= 0:
         notes.append("净销售非正，无法计算贡献率")
 
@@ -122,6 +144,7 @@ def compute_profit_bridge(
         fulfillment_fee=fulfillment,
         ad_fee=ads,
         contribution_profit=profit,
+        exact_profit_cents_ratio=profit_ratio,
         contribution_rate=rate,
         contribution_rate_display=format_percentage(rate, 2),
         deduction_scope=scope,
@@ -140,7 +163,11 @@ def meets_contribution_rate_threshold(
     if result.contribution_profit is None or result.net_sales.cents <= 0:
         return None
     num, denom = target_rate.as_integer_ratio()
-    return result.contribution_profit.cents * denom >= num * result.net_sales.cents
+    profit_num, profit_den = result.exact_profit_cents_ratio or (
+        result.contribution_profit.cents,
+        1,
+    )
+    return profit_num * denom >= num * profit_den * result.net_sales.cents
 
 
 def summarize_four_calibers(
@@ -178,6 +205,11 @@ def summarize_four_calibers(
         if (
             record.cogs_cny is not None
             and record.fx_rate is not None
+            and not (
+                record.fx_rate.fx_date > record.as_of
+                and bridge.stop_reason is StopReason.MISSING_FX
+                and bridge.fx_metadata is None
+            )
             and bridge.fx_metadata != FxMetadata.from_exchange_rate(record.fx_rate)
         ):
             raise ValueError("bridge does not use the saved rate")

@@ -1,0 +1,198 @@
+{
+  "acc_028_classroom_baseline": {
+    "order": {
+      "order_no": "P1",
+      "store_id": "US",
+      "sku_key": "SKU-1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "caliber_version": "v1",
+      "source_system": "orders",
+      "gross_sales": "1000.00",
+      "discount": "50.00",
+      "refund": "100.00",
+      "cogs_cny": "1400.00",
+      "fx_rate": "7",
+      "fx_date": "2026-01-05",
+      "fx_source": "historical",
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": "150.00",
+      "cash_received": "950.00",
+      "settlement_amount": "580.00"
+    },
+    "expected": {
+      "net_sales": "850.00",
+      "cogs_usd": "200.00",
+      "contribution_profit": "300.00",
+      "contribution_rate_display": "35.29%",
+      "stop_reason": null,
+      "unknown_items": [],
+      "calibers": {
+        "order_gmv": "1000.00",
+        "net_receipt": "850.00",
+        "contribution_profit": "300.00",
+        "settlement": "580.00"
+      }
+    }
+  },
+  "acc_029_fx_shift_6_5": {
+    "order": {
+      "order_no": "P2",
+      "store_id": "US",
+      "sku_key": "SKU-1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "caliber_version": "v1",
+      "source_system": "orders",
+      "gross_sales": "1000.00",
+      "discount": "50.00",
+      "refund": "100.00",
+      "cogs_cny": "1400.00",
+      "fx_rate": "6.5",
+      "fx_date": "2026-01-05",
+      "fx_source": "historical",
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": "150.00",
+      "cash_received": "950.00",
+      "settlement_amount": "580.00"
+    },
+    "expected": {
+      "net_sales": "850.00",
+      "cogs_usd": "215.38",
+      "contribution_profit": "284.62",
+      "contribution_rate_display": "33.48%",
+      "stop_reason": null,
+      "unknown_items": []
+    }
+  },
+  "acc_040_missing_fx": {
+    "order": {
+      "order_no": "P3",
+      "store_id": "US",
+      "sku_key": "SKU-1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "caliber_version": "v1",
+      "source_system": "orders",
+      "gross_sales": "1000.00",
+      "discount": "50.00",
+      "refund": "100.00",
+      "cogs_cny": "1400.00",
+      "fx_rate": null,
+      "fx_date": null,
+      "fx_source": null,
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": "150.00",
+      "cash_received": "950.00",
+      "settlement_amount": "580.00"
+    },
+    "expected": {
+      "net_sales": "850.00",
+      "cogs_usd": null,
+      "contribution_profit": null,
+      "contribution_rate_display": null,
+      "stop_reason": "missing_fx",
+      "unknown_items": [
+        "cogs_usd"
+      ]
+    }
+  },
+  "acc_041_missing_cost": {
+    "order": {
+      "order_no": "P4",
+      "store_id": "US",
+      "sku_key": "SKU-1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "caliber_version": "v1",
+      "source_system": "orders",
+      "gross_sales": "1000.00",
+      "discount": "50.00",
+      "refund": "100.00",
+      "cogs_cny": "1400.00",
+      "fx_rate": "7",
+      "fx_date": "2026-01-05",
+      "fx_source": "historical",
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": null,
+      "cash_received": "950.00",
+      "settlement_amount": "580.00"
+    },
+    "expected": {
+      "net_sales": "850.00",
+      "cogs_usd": "200.00",
+      "contribution_profit": null,
+      "contribution_rate_display": null,
+      "stop_reason": null,
+      "unknown_items": [
+        "ad_fee"
+      ]
+    }
+  },
+  "nonpositive_net_sales": {
+    "order": {
+      "order_no": "P5",
+      "store_id": "US",
+      "sku_key": "SKU-1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "caliber_version": "v1",
+      "source_system": "orders",
+      "gross_sales": "1000.00",
+      "discount": "50.00",
+      "refund": "950.00",
+      "cogs_cny": "1400.00",
+      "fx_rate": "7",
+      "fx_date": "2026-01-05",
+      "fx_source": "historical",
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": "150.00",
+      "cash_received": "950.00",
+      "settlement_amount": "-270.00"
+    },
+    "expected": {
+      "net_sales": "0.00",
+      "cogs_usd": "200.00",
+      "contribution_profit": "-550.00",
+      "contribution_rate_display": null,
+      "stop_reason": null,
+      "unknown_items": []
+    }
+  },
+  "precision_threshold_boundary": {
+    "order": {
+      "order_no": "P6",
+      "store_id": "US",
+      "sku_key": "SKU-1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "caliber_version": "v1",
+      "source_system": "orders",
+      "gross_sales": "1000.00",
+      "discount": "0.00",
+      "refund": "0.00",
+      "cogs_cny": "1400.00",
+      "fx_rate": "7",
+      "fx_date": "2026-01-05",
+      "fx_source": "historical",
+      "platform_fee": "120.00",
+      "fulfillment_fee": "80.00",
+      "ad_fee": "350.01",
+      "cash_received": "1000.00",
+      "settlement_amount": "580.00"
+    },
+    "expected": {
+      "net_sales": "1000.00",
+      "cogs_usd": "200.00",
+      "contribution_profit": "249.99",
+      "contribution_rate_display": "25.00%",
+      "stop_reason": null,
+      "unknown_items": []
+    }
+  }
+}

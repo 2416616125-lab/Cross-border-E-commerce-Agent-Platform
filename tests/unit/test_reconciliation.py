@@ -18,7 +18,7 @@ from jun_commerce.domain.profit_reconciliation import (
     match_reconciliation_lines,
     rank_discrepancies,
 )
-from jun_commerce.domain.shared import ExchangeRate, Money, StopReason
+from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money, StopReason
 from jun_commerce.infrastructure.repositories import (
     InMemoryExchangeRateRepository,
     InMemoryOrderEconomicsRepository,
@@ -123,7 +123,8 @@ def test_unmatched_rows_retain_query_and_missing_side():
 
 
 @pytest.mark.parametrize(
-    ("v1", "v2", "merged"), [(None, None, None), ("v1", "v2", None), ("v1", None, "v1")]
+    ("v1", "v2", "merged"),
+    [(None, None, None), ("v1", "v2", None), ("v1", None, None), (" ", "v1", None)],
 )
 def test_missing_conflicting_or_expired_fee_is_unconfirmed(v1, v2, merged):
     port = InMemoryReconciliationFeeRatePort({"v1": (DAY, DAY)}, {"v1": {"fee": Decimal("0.1")}})
@@ -187,7 +188,7 @@ def test_service_historical_rates_calibers_and_period_report():
     assert len(orders.by_period(PERIOD, "shop")) == 3
     batch = (PERIOD, "shop")
     settlements = InMemorySettlementRepository(
-        {batch: [line("x", 100), line("y", 200, "B", None), line("z", 0, "C")]},
+        {batch: [line("x", 100), line("y", 200, "B"), line("z", 0, "C")]},
         {batch: [line("a", 40), line("b", 50), line("c", 100, "B", None)]},
     )
     service = ProfitReconciliationService(
@@ -211,3 +212,35 @@ def test_service_historical_rates_calibers_and_period_report():
     assert [i.source_order_no for i in report.discrepancies] == ["B", "A", "C"]
     assert report.discrepancies[0].resolution_deadline == END
     assert not service.reconcile_period(PERIOD, "other", as_of=END).matches
+
+
+def test_raw_sign_rejected_on_lines_and_matches():
+    expected = line("e", 100)
+    (match,) = match_reconciliation_lines([expected], [line("a", 90)])
+    for record in (expected, match):
+        with pytest.raises(TypeError, match="expected SignSemantics"):
+            replace(record, sign_semantics="unknown")
+
+
+def test_mixed_currency_ranking_requires_dated_fx():
+    batch = (PERIOD, "shop")
+    cny = replace(line("c", 0, "C"), currency="CNY", amount=Money(10000, "CNY"))
+    orders = [cny, line("u", 5000, "U")]
+    service = ProfitReconciliationService(
+        InMemoryOrderEconomicsRepository([]),
+        InMemorySettlementRepository({batch: orders}, {}),
+        InMemoryExchangeRateRepository(),
+    )
+    with pytest.raises(CurrencyMismatchError):
+        service.reconcile_period(*batch, as_of=END)
+    fx = ExchangeRate.create("7", END, "history")
+    service = replace(service, fx_repo=InMemoryExchangeRateRepository({END: fx}))
+    report = service.reconcile_period(*batch, as_of=END)
+    usd_item, cny_item = report.discrepancies
+    assert [usd_item.impact_amount, cny_item.impact_amount] == [usd(5000), Money(10000, "CNY")]
+    with pytest.raises(CurrencyMismatchError):
+        rank_discrepancies(report.discrepancies)
+    with pytest.raises(CurrencyMismatchError):
+        rank_discrepancies([usd_item, replace(cny_item, impact_amount=Money(1, "EUR"))], fx_rate=fx)
+    larger = replace(cny_item, impact_amount=Money(35001, "CNY"), source_order_no="Z")
+    assert rank_discrepancies([usd_item, larger], fx_rate=fx)[0] == larger

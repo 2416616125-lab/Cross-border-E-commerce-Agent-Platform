@@ -181,6 +181,39 @@ class TestProfitBridge(TestCase):
             self.assertIn("fx_source", result.note)
             self.assertIn("fx_date", result.note)
 
+    def test_fx_threshold_uses_unrounded_cost(self):
+        order = replace(ORDER, cogs_usd=None, cogs_cny=Money(201251, "CNY"), fx_rate=FX)
+        result = compute_profit_bridge(order)
+        self.assertEqual(result.exact_profit_cents_ratio, (148749, 7))
+        self.assertEqual(result.contribution_profit, usd(21250))
+        self.assertEqual(result.contribution_rate_display, "25.00%")
+        self.assertLess(result.contribution_rate, Decimal("0.25"))
+        self.assertIs(meets_contribution_rate_threshold(result, Decimal("0.25")), False)
+
+    def test_custom_converter_keeps_fractional_cents(self):
+        class Converter:
+            def convert(self, amount, fx):
+                return usd(28750), Decimal("287.501")
+
+        order = replace(ORDER, cogs_usd=None, cogs_cny=CNY, fx_rate=FX)
+        result = compute_profit_bridge(order, converter=Converter())
+        self.assertEqual(result.exact_profit_cents_ratio, (212499, 10))
+        self.assertIs(meets_contribution_rate_threshold(result, Decimal("0.25")), False)
+
+    def test_future_fx_blocks_saved_and_fallback_cost(self):
+        future = replace(FX, fx_date=date(2026, 2, 1))
+        for saved, fallback in ((future, FX), (None, future)):
+            order = replace(ORDER, cogs_cny=CNY, fx_rate=saved)
+            result = compute_profit_bridge(order, fallback_fx_rate=fallback)
+            self.assertIs(result.stop_reason, StopReason.MISSING_FX)
+            self.assertIsNone(result.fx_metadata)
+            self.assertIsNone(result.cogs_usd)
+            self.assertIsNone(result.contribution_rate)
+            self.assertIsNone(result.contribution_profit)
+            self.assertIn("as_of", result.note)
+            self.assertEqual(result.deduction_scope.unknown_items[0].item_name, "cogs_usd")
+            self.assertIsNone(summarize_four_calibers(order, bridge=result)[2].amount)
+
     def test_exact_threshold(self):
         result = compute_profit_bridge(replace(ORDER, gross_sales=usd(115000), ad_fee=usd(35001)))
         self.assertEqual(result.contribution_rate_display, "25.00%")

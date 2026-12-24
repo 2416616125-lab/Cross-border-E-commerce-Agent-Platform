@@ -182,6 +182,7 @@ class ProfitBridgeResult:
     deduction_scope: DeductionScopeTable
     stop_reason: StopReason | None = None
     note: str | None = None
+    exact_profit_cents_ratio: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         if self.deduction_scope.caliber is not CaliberType.CONTRIBUTION_PROFIT:
@@ -216,6 +217,8 @@ class ReconciliationLine:
     evidence_ref: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.sign_semantics, SignSemantics):
+            raise TypeError("expected SignSemantics")
         if self.amount.currency != self.currency:
             raise CurrencyMismatchError("inconsistent reconciliation currency")
 
@@ -247,6 +250,10 @@ class MatchRecord:
     row_expansion_flag: bool
     fee_rate_version: str | None
     evidence_sources: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.sign_semantics, SignSemantics):
+            raise TypeError("expected SignSemantics")
 
 
 @dataclass(frozen=True)
