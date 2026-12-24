@@ -137,6 +137,8 @@ class FunnelMetrics:
     observation_cutoff: date
     attribution_maturity_note: str
     low_sample_warning: str | None = None
+    min_clicks_threshold: int = 30
+    attribution_mature: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.group_key, AdGroupKey):
@@ -144,6 +146,9 @@ class FunnelMetrics:
         _date(self.observation_cutoff)
         _required(attribution_maturity_note=self.attribution_maturity_note)
         _count(self.fact_count, positive=True)
+        _count(self.min_clicks_threshold, positive=True)
+        if not isinstance(self.attribution_mature, bool):
+            raise TypeError("expected boolean attribution_mature")
         for value in (self.impressions, self.clicks, self.attributed_orders):
             _count(value)
         _amount(self.spend, self.group_key.currency)

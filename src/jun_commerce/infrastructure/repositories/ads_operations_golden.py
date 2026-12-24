@@ -1,0 +1,183 @@
+"""广告漏斗离线金样，金额以整数分记录。"""
+
+import json
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import NoReturn
+
+from jun_commerce.application import AdsOperationsService
+from jun_commerce.domain.ads_operations import AdGroupKey, AdTrafficFact
+from jun_commerce.domain.shared.control_plane import ControlPlane
+from jun_commerce.domain.shared.evidence import StopReason
+
+from .ads_operations_memory import InMemoryAdTrafficRepository
+
+DEFAULT_ADS_OPERATIONS_GOLDEN_DIR = (
+    Path(__file__).resolve().parents[4] / "data/golden/ads_operations"
+)
+Row = dict[str, object]
+
+
+@dataclass(frozen=True)
+class GoldenAdGroup:
+    group_key: AdGroupKey
+    spend_cents: int
+    attributed_sales_cents: int
+    ctr_display: str | None
+    cpc_display: str | None
+    cvr_display: str | None
+    acos_display: str | None
+    roas_display: str | None
+    naive_row_avg_acos_display: str | None
+
+
+@dataclass(frozen=True)
+class GoldenAdTrafficCase:
+    store_id: str
+    observation_cutoff: date
+    facts: tuple[AdTrafficFact, ...]
+    expected_groups: tuple[GoldenAdGroup, ...]
+    blocked_records: dict[str, StopReason]
+    guard_allowed: bool | None
+
+
+def _reject(raw: str) -> NoReturn:
+    raise ValueError(f"Unexpected JSON number: {raw}")
+
+
+def _unique(pairs: list[tuple[str, object]]) -> Row:
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return row
+
+
+def _row(value: object, fields: str = "") -> Row:
+    if not isinstance(value, dict) or not value or (fields and set(value) != set(fields.split())):
+        raise ValueError(f"Expected object with fields {fields}")
+    return value
+
+
+def _array(value: object) -> list[object]:
+    if not isinstance(value, list):
+        raise ValueError("Expected array")
+    return value
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError("Expected nonblank string")
+    return value
+
+
+def _optional_text(value: object) -> str | None:
+    return None if value is None else _text(value)
+
+
+def _integer(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("Expected nonnegative integer")
+    return value
+
+
+def _date(value: object) -> date:
+    raw = _text(value)
+    try:
+        day = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError("Expected YYYY-MM-DD") from exc
+    if day.isoformat() != value:
+        raise ValueError("Expected YYYY-MM-DD")
+    return day
+
+
+def _fact(store_id: str, raw: object) -> AdTrafficFact:
+    row = _row(
+        raw,
+        "fact_id business_date campaign_id sku currency attribution_window_days "
+        "impressions clicks attributed_orders spend_cents attributed_sales_cents",
+    )
+    window = row["attribution_window_days"]
+    return AdTrafficFact(
+        fact_id=_text(row["fact_id"]),
+        business_date=_date(row["business_date"]),
+        store_id=store_id,
+        campaign_id=_text(row["campaign_id"]),
+        sku=_text(row["sku"]),
+        currency=_optional_text(row["currency"]),
+        attribution_window_days=None if window is None else _integer(window),
+        impressions=_integer(row["impressions"]),
+        clicks=_integer(row["clicks"]),
+        attributed_orders=_integer(row["attributed_orders"]),
+        spend_cents=_integer(row["spend_cents"]),
+        attributed_sales_cents=_integer(row["attributed_sales_cents"]),
+    )
+
+
+def _group(store_id: str, raw: object) -> GoldenAdGroup:
+    row = _row(
+        raw,
+        "currency attribution_window_days spend_cents attributed_sales_cents "
+        "ctr_display cpc_display cvr_display acos_display roas_display naive_row_avg_acos_display",
+    )
+    return GoldenAdGroup(
+        group_key=AdGroupKey(
+            store_id, _text(row["currency"]), _integer(row["attribution_window_days"])
+        ),
+        spend_cents=_integer(row["spend_cents"]),
+        attributed_sales_cents=_integer(row["attributed_sales_cents"]),
+        ctr_display=_optional_text(row["ctr_display"]),
+        cpc_display=_optional_text(row["cpc_display"]),
+        cvr_display=_optional_text(row["cvr_display"]),
+        acos_display=_optional_text(row["acos_display"]),
+        roas_display=_optional_text(row["roas_display"]),
+        naive_row_avg_acos_display=_optional_text(row["naive_row_avg_acos_display"]),
+    )
+
+
+def _case(raw: object) -> GoldenAdTrafficCase:
+    row = _row(raw, "store_id observation_cutoff facts expected")
+    store = _text(row["store_id"])
+    facts = tuple(_fact(store, item) for item in _array(row["facts"]))
+    ids = {fact.fact_id for fact in facts}
+    if not facts or len(ids) != len(facts):
+        raise ValueError("Expected facts with unique fact_id")
+    expected = _row(row["expected"], "groups blocked_records guard_allowed")
+    groups = tuple(_group(store, item) for item in _array(expected["groups"]))
+    if len({group.group_key for group in groups}) != len(groups):
+        raise ValueError("Duplicate expected group")
+    blocked: dict[str, StopReason] = {}
+    for item in _array(expected["blocked_records"]):
+        record = _row(item, "fact_id stop_reason")
+        key = _text(record["fact_id"])
+        if key in blocked or key not in ids:
+            raise ValueError("Invalid blocked fact_id")
+        blocked[key] = StopReason(_text(record["stop_reason"]))
+    allowed = expected["guard_allowed"]
+    if allowed is not None and not isinstance(allowed, bool):
+        raise ValueError("Expected boolean or null")
+    return GoldenAdTrafficCase(
+        store, _date(row["observation_cutoff"]), facts, groups, blocked, allowed
+    )
+
+
+def load_ad_traffic_cases(
+    directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
+) -> dict[str, GoldenAdTrafficCase]:
+    data = json.loads(
+        (directory / "ad_traffic_cases.json").read_text(encoding="utf-8"),
+        parse_float=_reject,
+        parse_constant=_reject,
+        object_pairs_hook=_unique,
+    )
+    return {_text(name): _case(raw) for name, raw in _row(data).items()}
+
+
+def build_ads_service_from_golden(
+    case_id: str,
+    control_plane: ControlPlane | None = None,
+    directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
+) -> AdsOperationsService:
+    case = load_ad_traffic_cases(directory)[case_id]
+    return AdsOperationsService(InMemoryAdTrafficRepository(case.facts), control_plane)

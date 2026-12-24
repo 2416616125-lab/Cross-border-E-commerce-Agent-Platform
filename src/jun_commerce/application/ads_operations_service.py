@@ -59,7 +59,7 @@ class AdsOperationsService:
         )
 
     def evaluate_search_term_guard(
-        self, metrics: FunnelMetrics, *, min_clicks: int = 30
+        self, metrics: FunnelMetrics, *, min_clicks: int | None = None
     ) -> GuardDecision:
         return evaluate_search_term_verdict(metrics, min_clicks=min_clicks)
 

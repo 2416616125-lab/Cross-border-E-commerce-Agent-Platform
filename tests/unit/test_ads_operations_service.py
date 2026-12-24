@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -98,6 +98,35 @@ def test_search_term_guard(clicks, orders, allowed):
     if not allowed:
         assert "预算上限" in decision.alternative_suggestion
     assert not service.evaluate_search_term_guard(metrics, min_clicks=31).allowed
+
+
+def test_guard_inherits_analysis_threshold():
+    row = replace(ROW, clicks=30, attributed_orders=1)
+    service = AdsOperationsService(InMemoryAdTrafficRepository([row]))
+    (metrics,) = service.analyze_funnel(
+        "store", observation_cutoff=CUTOFF, min_clicks_for_conclusion=31
+    ).groups
+    assert metrics.attribution_mature is True
+    assert metrics.low_sample_warning is not None
+    decision = service.evaluate_search_term_guard(metrics)
+    assert decision.allowed is False
+    assert "预算上限" in decision.alternative_suggestion
+    assert not service.evaluate_search_term_guard(metrics, min_clicks=10).allowed
+
+
+@pytest.mark.parametrize("days", [0, 6, 7, 8])
+def test_guard_waits_for_attribution_window(days):
+    service = AdsOperationsService(InMemoryAdTrafficRepository([ROW]))
+    cutoff = DAY + timedelta(days=days)
+    (metrics,) = service.analyze_funnel("store", observation_cutoff=cutoff).groups
+    decision = service.evaluate_search_term_guard(metrics)
+    assert metrics.attribution_mature is (days >= 7)
+    assert decision.allowed is (days >= 7)
+    if days < 7:
+        assert decision.stop_reason is None
+        assert decision.observation_cutoff == cutoff
+        assert f"归因窗口尚未成熟（观察截点 {cutoff.isoformat()}）" in decision.reason
+        assert "预算上限" in decision.alternative_suggestion
 
 
 def make_plane(mode=AutonomyLevel.SEMI_AUTO):

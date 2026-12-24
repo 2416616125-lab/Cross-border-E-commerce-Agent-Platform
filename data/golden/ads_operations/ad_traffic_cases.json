@@ -1,0 +1,298 @@
+{
+  "acc_033_classroom_funnel": {
+    "store_id": "store-1",
+    "observation_cutoff": "2026-01-16",
+    "facts": [
+      {
+        "fact_id": "classroom",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-classroom",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 10000,
+        "attributed_sales_cents": 80000
+      }
+    ],
+    "expected": {
+      "groups": [
+        {
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "spend_cents": 10000,
+          "attributed_sales_cents": 80000,
+          "ctr_display": "2.00%",
+          "cpc_display": "0.50",
+          "cvr_display": "10.00%",
+          "acos_display": "12.50%",
+          "roas_display": "8.00",
+          "naive_row_avg_acos_display": "12.50%"
+        }
+      ],
+      "blocked_records": [],
+      "guard_allowed": null
+    }
+  },
+  "acc_034_weighted_vs_row_avg": {
+    "store_id": "store-1",
+    "observation_cutoff": "2026-01-16",
+    "facts": [
+      {
+        "fact_id": "large",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-large",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 10000,
+        "attributed_sales_cents": 80000
+      },
+      {
+        "fact_id": "small",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-small",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2500,
+        "clicks": 50,
+        "attributed_orders": 5,
+        "spend_cents": 2500,
+        "attributed_sales_cents": 5000
+      }
+    ],
+    "expected": {
+      "groups": [
+        {
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "spend_cents": 12500,
+          "attributed_sales_cents": 85000,
+          "ctr_display": "2.00%",
+          "cpc_display": "0.50",
+          "cvr_display": "10.00%",
+          "acos_display": "14.71%",
+          "roas_display": "6.80",
+          "naive_row_avg_acos_display": "31.25%"
+        }
+      ],
+      "blocked_records": [],
+      "guard_allowed": null
+    }
+  },
+  "acc_035_grouping_and_blocking": {
+    "store_id": "store-1",
+    "observation_cutoff": "2026-01-16",
+    "facts": [
+      {
+        "fact_id": "usd7",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-usd7",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 10000,
+        "attributed_sales_cents": 80000
+      },
+      {
+        "fact_id": "usd14",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-usd14",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 14,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 5000,
+        "attributed_sales_cents": 20000
+      },
+      {
+        "fact_id": "cny7",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-cny7",
+        "sku": "sku-1",
+        "currency": "CNY",
+        "attribution_window_days": 7,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 20000,
+        "attributed_sales_cents": 40000
+      },
+      {
+        "fact_id": "no-window",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-no-window",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": null,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 10000,
+        "attributed_sales_cents": 80000
+      },
+      {
+        "fact_id": "no-currency",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-no-currency",
+        "sku": "sku-1",
+        "currency": null,
+        "attribution_window_days": 7,
+        "impressions": 10000,
+        "clicks": 200,
+        "attributed_orders": 20,
+        "spend_cents": 10000,
+        "attributed_sales_cents": 80000
+      }
+    ],
+    "expected": {
+      "groups": [
+        {
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "spend_cents": 10000,
+          "attributed_sales_cents": 80000,
+          "ctr_display": "2.00%",
+          "cpc_display": "0.50",
+          "cvr_display": "10.00%",
+          "acos_display": "12.50%",
+          "roas_display": "8.00",
+          "naive_row_avg_acos_display": "12.50%"
+        },
+        {
+          "currency": "USD",
+          "attribution_window_days": 14,
+          "spend_cents": 5000,
+          "attributed_sales_cents": 20000,
+          "ctr_display": "2.00%",
+          "cpc_display": "0.25",
+          "cvr_display": "10.00%",
+          "acos_display": "25.00%",
+          "roas_display": "4.00",
+          "naive_row_avg_acos_display": "25.00%"
+        },
+        {
+          "currency": "CNY",
+          "attribution_window_days": 7,
+          "spend_cents": 20000,
+          "attributed_sales_cents": 40000,
+          "ctr_display": "2.00%",
+          "cpc_display": "1.00",
+          "cvr_display": "10.00%",
+          "acos_display": "50.00%",
+          "roas_display": "2.00",
+          "naive_row_avg_acos_display": "50.00%"
+        }
+      ],
+      "blocked_records": [
+        {
+          "fact_id": "no-window",
+          "stop_reason": "missing_attribution_or_currency"
+        },
+        {
+          "fact_id": "no-currency",
+          "stop_reason": "missing_attribution_or_currency"
+        }
+      ],
+      "guard_allowed": null
+    }
+  },
+  "acc_042_zero_denominators": {
+    "store_id": "store-1",
+    "observation_cutoff": "2026-01-16",
+    "facts": [
+      {
+        "fact_id": "empty1",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-empty1",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 0,
+        "clicks": 0,
+        "attributed_orders": 0,
+        "spend_cents": 0,
+        "attributed_sales_cents": 0
+      },
+      {
+        "fact_id": "empty2",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-empty2",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 0,
+        "clicks": 0,
+        "attributed_orders": 0,
+        "spend_cents": 0,
+        "attributed_sales_cents": 0
+      }
+    ],
+    "expected": {
+      "groups": [
+        {
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "spend_cents": 0,
+          "attributed_sales_cents": 0,
+          "ctr_display": null,
+          "cpc_display": null,
+          "cvr_display": null,
+          "acos_display": null,
+          "roas_display": null,
+          "naive_row_avg_acos_display": null
+        }
+      ],
+      "blocked_records": [],
+      "guard_allowed": null
+    }
+  },
+  "fr_071_low_sample_zero_orders": {
+    "store_id": "store-1",
+    "observation_cutoff": "2026-01-16",
+    "facts": [
+      {
+        "fact_id": "low",
+        "business_date": "2026-01-01",
+        "campaign_id": "campaign-low",
+        "sku": "sku-1",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 100,
+        "clicks": 5,
+        "attributed_orders": 0,
+        "spend_cents": 1000,
+        "attributed_sales_cents": 0
+      }
+    ],
+    "expected": {
+      "groups": [
+        {
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "spend_cents": 1000,
+          "attributed_sales_cents": 0,
+          "ctr_display": "5.00%",
+          "cpc_display": "2.00",
+          "cvr_display": "0.00%",
+          "acos_display": null,
+          "roas_display": "0.00",
+          "naive_row_avg_acos_display": null
+        }
+      ],
+      "blocked_records": [],
+      "guard_allowed": false
+    }
+  }
+}

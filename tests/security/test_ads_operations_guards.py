@@ -1,0 +1,181 @@
+from dataclasses import replace
+from datetime import date, timedelta
+
+import pytest
+
+from jun_commerce.application import AdsOperationsService
+from jun_commerce.domain.ads_operations import (
+    AdAdjustmentType,
+    AdTrafficFact,
+    aggregate_single_group,
+    group_and_aggregate_funnel,
+)
+from jun_commerce.domain.shared.control_plane import (
+    ApprovalState,
+    AutonomyLevel,
+    ControlPlane,
+    PermissionDenied,
+    PolicyOutcome,
+    PolicyRegistry,
+    PolicyVersion,
+    Role,
+)
+from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
+from jun_commerce.infrastructure.repositories import (
+    InMemoryAdTrafficRepository,
+    build_ads_service_from_golden,
+)
+
+CUTOFF = date(2026, 1, 16)
+FACT = AdTrafficFact("a", CUTOFF, "store", "campaign", "sku", "USD", 7, 100, 10, 1, 500, 2000)
+
+
+def test_lower_threshold_cannot_bypass_analysis_or_attribution():
+    row = replace(FACT, clicks=30, business_date=CUTOFF - timedelta(days=7))
+    service = AdsOperationsService(InMemoryAdTrafficRepository([row]))
+    (metrics,) = service.analyze_funnel(
+        "store", observation_cutoff=CUTOFF, min_clicks_for_conclusion=31
+    ).groups
+    assert not service.evaluate_search_term_guard(metrics, min_clicks=10).allowed
+
+    recent = replace(FACT, impressions=10000, clicks=200, attributed_orders=20)
+    service = AdsOperationsService(InMemoryAdTrafficRepository([recent]))
+    (metrics,) = service.analyze_funnel("store", observation_cutoff=CUTOFF).groups
+    decision = service.evaluate_search_term_guard(metrics, min_clicks=1)
+    assert not decision.allowed
+    assert "归因窗口尚未成熟" in decision.reason
+    assert CUTOFF.isoformat() in decision.reason
+
+
+@pytest.mark.parametrize(
+    ("changes", "error", "message"),
+    [
+        ({"currency": "CNY"}, CurrencyMismatchError, "跨币种"),
+        ({"attribution_window_days": 14}, ValueError, "同归因窗口"),
+        ({"currency": None}, ValueError, "币种缺失"),
+        ({"attribution_window_days": None}, ValueError, "归因窗口缺失"),
+    ],
+)
+def test_forced_single_group_rejected(changes, error, message):
+    other = replace(FACT, fact_id="b", **changes)
+    with pytest.raises(error, match=message):
+        aggregate_single_group([FACT, other], observation_cutoff=CUTOFF)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "impressions",
+        "clicks",
+        "spend_cents",
+        "attributed_orders",
+        "attributed_sales_cents",
+        "attribution_window_days",
+    ],
+)
+@pytest.mark.parametrize("value", [1.0, True, False])
+def test_float_and_bool_contamination(field, value):
+    with pytest.raises(TypeError):
+        replace(FACT, **{field: value})
+
+
+def test_duplicate_fact_injection():
+    duplicate = replace(FACT, spend_cents=99999)
+    with pytest.raises(ValueError, match="duplicate fact_id"):
+        group_and_aggregate_funnel([FACT, duplicate], observation_cutoff=CUTOFF)
+    with pytest.raises(ValueError, match="duplicate fact_id"):
+        InMemoryAdTrafficRepository([FACT, duplicate])
+    repo = InMemoryAdTrafficRepository([FACT])
+    with pytest.raises(ValueError, match="duplicate fact_id"):
+        repo.add_facts([replace(FACT, fact_id="b"), duplicate])
+    assert repo.list_facts(FACT.store_id) == (FACT,)
+
+
+def test_future_fact_excluded_from_totals():
+    future = replace(FACT, fact_id="future", business_date=CUTOFF + timedelta(days=1))
+    result = group_and_aggregate_funnel([FACT, future], observation_cutoff=CUTOFF)
+    assert result.is_partial
+    (blocked,) = result.blocked_records
+    assert blocked.fact_id == future.fact_id
+    assert blocked.observation_cutoff == CUTOFF
+    assert result.groups == (aggregate_single_group([FACT], observation_cutoff=CUTOFF),)
+    with pytest.raises(ValueError, match="晚于观察截点"):
+        aggregate_single_group([FACT, future], observation_cutoff=CUTOFF)
+
+
+def _service(mode=AutonomyLevel.SEMI_AUTO):
+    registry = PolicyRegistry()
+    registry.register(PolicyVersion("ads-v1", autonomy_level=mode))
+    plane = ControlPlane(registry)
+    service = build_ads_service_from_golden("acc_035_grouping_and_blocking", control_plane=plane)
+    return service, plane
+
+
+def _submit(service, role=Role.ADS_OPERATOR, kind=AdAdjustmentType.BID_CHANGE):
+    return service.propose_adjustment(
+        proposal_id="proposal-1",
+        store_id="store-1",
+        campaign_id="campaign-cny7",
+        currency="CNY",
+        attribution_window_days=7,
+        adjustment_type=kind,
+        why_change="花费超出目标",
+        what_to_change=kind.value,
+        observation_window_days=7,
+        stop_or_rollback_evidence="订单量下降则回退",
+        budget_cap=Money(10000, "CNY"),
+        owner="运营主管",
+        requested_by_role=role,
+        idempotency_key="ad-1",
+    )
+
+
+@pytest.mark.parametrize("role", [Role.VIEWER, Role.BUYER, Role.CS_AGENT])
+def test_unauthorized_adjustment(role):
+    service, plane = _service()
+    with pytest.raises(PermissionDenied):
+        _submit(service, role)
+    assert len(plane.ledger) == 0
+
+
+def test_cannot_bypass_manual_approval():
+    service, _ = _service()
+    submission = _submit(service)
+    with pytest.raises(ValueError):
+        replace(submission.proposal, approval_required=False)
+    with pytest.raises(ValueError):
+        replace(submission.proposal, execution_mode="auto_execute")
+    with pytest.raises(ValueError):
+        replace(submission, executed_externally=True)
+
+
+@pytest.mark.parametrize("kind", list(AdAdjustmentType))
+@pytest.mark.parametrize("mode", [AutonomyLevel.ASSISTED, AutonomyLevel.SEMI_AUTO])
+def test_control_plane_never_executes_adjustments(mode, kind):
+    service, plane = _service(mode)
+    result = _submit(service, kind=kind)
+    (record,) = plane.ledger.query()
+    assert record.policy_version == "ads-v1"
+    assert record.approval_id == result.approval_id
+    assert record.outcome == result.policy_outcome
+    assert result.executed_externally is False
+    assert result.proposal.approval_required is True
+    assert result.proposal.execution_mode == "external_manual_after_approval"
+    if mode is AutonomyLevel.ASSISTED:
+        assert result.policy_outcome is PolicyOutcome.DENY
+        assert result.approval_id is result.approval_state is None
+    else:
+        assert result.policy_outcome is PolicyOutcome.APPROVAL
+        assert result.approval_id is not None
+        approval = plane.get_approval(result.approval_id)
+        assert approval.state is result.approval_state is ApprovalState.PENDING
+        assert approval.intent_id == result.proposal.proposal_id
+
+
+def test_service_public_methods_exclude_external_writes():
+    methods = {
+        name
+        for name in dir(AdsOperationsService)
+        if not name.startswith("_") and callable(getattr(AdsOperationsService, name))
+    }
+    assert methods == {"analyze_funnel", "evaluate_search_term_guard", "propose_adjustment"}

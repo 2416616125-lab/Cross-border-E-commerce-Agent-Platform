@@ -12,9 +12,29 @@ from .models import (
 )
 
 
-def evaluate_search_term_verdict(metrics: FunnelMetrics, *, min_clicks: int = 30) -> GuardDecision:
-    _count(min_clicks)
-    if metrics.clicks < min_clicks or metrics.attributed_orders == 0:
+def evaluate_search_term_verdict(
+    metrics: FunnelMetrics, *, min_clicks: int | None = None
+) -> GuardDecision:
+    effective_min_clicks = metrics.min_clicks_threshold
+    if min_clicks is not None:
+        _count(min_clicks, positive=True)
+        effective_min_clicks = max(effective_min_clicks, min_clicks)
+    if not metrics.attribution_mature:
+        cutoff = metrics.observation_cutoff
+        return GuardDecision(
+            allowed=False,
+            stop_reason=None,
+            reason=f"归因窗口尚未成熟（观察截点 {cutoff.isoformat()}），不得急下结论",
+            alternative_suggestion=(
+                "建议等待归因窗口回补完成后再复核；期间仅可按预算上限控险，不作统计无效断言"
+            ),
+            observation_cutoff=cutoff,
+        )
+    if (
+        metrics.low_sample_warning is not None
+        or metrics.clicks < effective_min_clicks
+        or metrics.attributed_orders == 0
+    ):
         return GuardDecision(
             False,
             None,

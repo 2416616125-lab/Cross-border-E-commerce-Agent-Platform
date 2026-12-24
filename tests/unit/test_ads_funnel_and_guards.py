@@ -147,6 +147,41 @@ class TestFunnel(TestCase):
                 [], observation_cutoff=CUTOFF, min_clicks_for_conclusion=False
             )
 
+    def test_guard_preserves_threshold_and_warning_independently(self):
+        metrics = aggregate_single_group(
+            [replace(ROW, clicks=30, attributed_orders=1)],
+            observation_cutoff=CUTOFF,
+            min_clicks_for_conclusion=31,
+        )
+        self.assertEqual(metrics.min_clicks_threshold, 31)
+        self.assertIsNotNone(metrics.low_sample_warning)
+        self.assertFalse(evaluate_search_term_verdict(metrics).allowed)
+        for m in (
+            replace(metrics, low_sample_warning=None),
+            replace(metrics, min_clicks_threshold=30),
+        ):
+            self.assertFalse(evaluate_search_term_verdict(m, min_clicks=10).allowed)
+
+    def test_guard_uses_latest_business_date(self):
+        latest = replace(ROW, fact_id="latest", business_date=CUTOFF)
+        metrics = aggregate_single_group([ROW, latest], observation_cutoff=CUTOFF)
+        self.assertIs(metrics.attribution_mature, False)
+        self.assertFalse(evaluate_search_term_verdict(metrics).allowed)
+
+    def test_guard_input_validation(self):
+        metrics = aggregate_single_group([ROW], observation_cutoff=ROW.business_date)
+        with self.assertRaises(TypeError):
+            replace(metrics, attribution_mature=1)
+        for value, error in ((True, TypeError), (0, ValueError), (-1, ValueError)):
+            with self.assertRaises(error):
+                replace(metrics, min_clicks_threshold=value)
+            with self.assertRaises(error):
+                evaluate_search_term_verdict(metrics, min_clicks=value)
+            with self.assertRaises(error):
+                group_and_aggregate_funnel(
+                    [], observation_cutoff=CUTOFF, min_clicks_for_conclusion=value
+                )
+
     def test_fr_071_sample_guard(self):
         for clicks, orders in ((5, 0), (29, 1), (30, 0), (30, 1)):
             m = aggregate_single_group(

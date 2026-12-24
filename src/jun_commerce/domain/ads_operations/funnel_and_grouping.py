@@ -51,7 +51,8 @@ def _aggregate(
         naive = safe_ratio(sum(ratios, Decimal(0)), len(ratios))
 
     latest = max(row.business_date for row in rows)
-    if (cutoff - latest).days < key.attribution_window_days:
+    is_mature = (cutoff - latest).days >= key.attribution_window_days
+    if not is_mature:
         note = f"归因窗口尚未完全成熟（观察截点 {cutoff}），请勿急下结论"
     else:
         note = "已过归因窗口，平台归因不等同于因果增量"
@@ -81,6 +82,8 @@ def _aggregate(
         observation_cutoff=cutoff,
         attribution_maturity_note=note,
         low_sample_warning=warning,
+        min_clicks_threshold=min_clicks,
+        attribution_mature=is_mature,
     )
 
 
@@ -88,7 +91,7 @@ def group_and_aggregate_funnel(
     facts: Sequence[AdTrafficFact], *, observation_cutoff: date, min_clicks_for_conclusion: int = 30
 ) -> FunnelAggregationResult:
     _date(observation_cutoff)
-    _count(min_clicks_for_conclusion)
+    _count(min_clicks_for_conclusion, positive=True)
     if len({row.fact_id for row in facts}) != len(facts):
         raise ValueError("duplicate fact_id")
     groups: dict[AdGroupKey, list[AdTrafficFact]] = defaultdict(list)
