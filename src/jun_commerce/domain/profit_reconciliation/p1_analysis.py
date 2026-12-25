@@ -6,6 +6,7 @@ from enum import Enum
 
 from jun_commerce.domain.shared import Money, format_percentage, safe_ratio
 
+from .caliber_and_bridge import ExactMultiSkuSummary, profit_from_cents
 from .models import DeductionScopeItem, MultiSkuProfitSummary, ProfitBridgeResult
 
 
@@ -57,11 +58,14 @@ class FeeDisputeResult:
     reason: str
 
 
-def evaluate_fee_dispute(item: FeeDisputeInput) -> FeeDisputeResult:
+def evaluate_fee_dispute(
+    item: FeeDisputeInput, *, fee_schedule_verified: bool = False
+) -> FeeDisputeResult:
     difference = item.actual_amount - item.expected_amount
     notes: list[str] = []
     status = FeeDisputeStatus.PENDING_VERIFICATION
-    if not difference.cents:
+    has_version = bool((item.fee_schedule_version or "").strip())
+    if not difference.cents and has_version and fee_schedule_verified is True:
         status = FeeDisputeStatus.NO_DISCREPANCY
         reason = "实际与预期费用一致"
     else:
@@ -73,8 +77,10 @@ def evaluate_fee_dispute(item: FeeDisputeInput) -> FeeDisputeResult:
             notes.append("待补附件")
         if not item.owner.strip():
             notes.append("待补责任人")
-        if not (item.fee_schedule_version or "").strip():
+        if not has_version:
             reason = "缺少适用费率版本，仅标记差异待核对"
+        elif fee_schedule_verified is not True:
+            reason = "费率版本失效或适用性（地区、费用类型、规格档）未经核验，仅标记差异待核对"
         elif difference.cents < 0:
             reason = "实际费用低于预期，差异待核对"
         elif notes:
@@ -215,7 +221,9 @@ def run_single_factor_sensitivity(
     if isinstance(bridge, MultiSkuProfitSummary):
         sales, profit = bridge.total_net_sales, bridge.total_contribution_profit
         scope = bridge.deduction_scope
-        exact = None
+        exact = (
+            bridge.exact_profit_cents_ratio if isinstance(bridge, ExactMultiSkuSummary) else None
+        )
     else:
         sales, profit = bridge.net_sales, bridge.contribution_profit
         scope = bridge.deduction_scope.items
@@ -228,11 +236,12 @@ def run_single_factor_sensitivity(
         raise ValueError("未知敏感性因素")
 
     adjusted_sales = sales - delta if factor is SensitivityFactor.REFUND else sales
-    adjusted_profit = profit - delta
     # 沿用历史汇率折算前保留的分数精度，仅展示时舍入。
     numerator, denominator = exact or (profit.cents, 1)
+    adjusted_cents = numerator - delta.cents * denominator
+    adjusted_profit = profit_from_cents(adjusted_cents, denominator, profit.currency)
     rate = (
-        safe_ratio(numerator - delta.cents * denominator, denominator * adjusted_sales.cents)
+        safe_ratio(adjusted_cents, denominator * adjusted_sales.cents)
         if adjusted_sales.cents > 0
         else None
     )

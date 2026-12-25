@@ -20,6 +20,8 @@ from jun_commerce.domain.product_research.models import (
     PipelineRunResult,
     PipelineStage,
 )
+from jun_commerce.domain.profit_reconciliation import FeeDisputeInput
+from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.control_plane import (
     InvalidStateTransitionError,
     PermissionDenied,
@@ -351,6 +353,37 @@ def create_app(
         (summaries,) = c.profit_service.summarize_order_calibers(body.order_no)
         response.calibers = [s.Caliber.model_validate(item) for item in summaries]
         return response
+
+    @api.post("/api/v1/profit/multi-sku")
+    def multi_sku(body: s.MultiSkuProfitRequest) -> s.MultiSkuProfitResponse:
+        summary = c.profit_service.compute_multi_sku_profit(body.order_nos)
+        return s.MultiSkuProfitResponse.model_validate(summary)
+
+    @api.post("/api/v1/profit/sensitivity")
+    def sensitivity(body: s.SensitivityRequest) -> list[s.SensitivityResponse]:
+        scenarios = c.profit_service.analyze_order_sensitivity(
+            body.order_no or s.ProfitBridgeRequest().order_no,
+            Money.from_str(body.delta, body.currency),
+        )
+        return [s.SensitivityResponse.model_validate(item) for item in scenarios]
+
+    @api.post("/api/v1/profit/dispute")
+    def dispute(body: s.FeeDisputeRequest) -> s.FeeDisputeResponse:
+        item = FeeDisputeInput(
+            transaction_id=body.transaction_id,
+            fee_type=body.fee_type,
+            region=body.region,
+            transaction_date=body.transaction_date,
+            product_spec=body.product_spec,
+            expected_amount=Money.from_str(body.expected_amount, body.currency),
+            actual_amount=Money.from_str(body.actual_amount, body.currency),
+            fee_schedule_version=body.fee_schedule_version,
+            attachments=tuple(body.attachments),
+            owner=body.owner,
+            cross_period_possible=body.cross_period_possible,
+            spec_changed_possible=body.spec_changed_possible,
+        )
+        return s.FeeDisputeResponse.model_validate(c.profit_service.evaluate_dispute(item))
 
     @api.post("/api/v1/ads/funnel")
     def funnel(body: s.AdsFunnelRequest) -> s.AdsFunnelResponse:

@@ -286,6 +286,22 @@ class TestMultiSkuContribution(TestCase):
         self.assertTrue(result.deduction_scope)
         self.assertIsNone(result.missing_or_blocked_reason)
 
+    def test_acc_030_round_only_after_aggregating_p2(self):
+        order = replace(
+            ORDER,
+            order_no="P2",
+            cogs_usd=None,
+            cogs_cny=CNY,
+            fx_rate=ExchangeRate.create("6.5", DAY, "historical"),
+        )
+        for count, cents in ((2, 56923), (100, 2846154)):
+            bridges = [
+                compute_profit_bridge(replace(order, sku_key=f"SKU{i}")) for i in range(count)
+            ]
+            result = compute_multi_sku_contribution(bridges)
+            self.assertEqual(result.total_contribution_profit, usd(cents))
+            self.assertEqual(result.contribution_rate, Decimal(370000) / Decimal(13 * 85000))
+
     def test_missing_inputs_and_scope(self):
         a = compute_profit_bridge(ORDER)
         b = compute_profit_bridge(replace(ORDER, sku_key="B", cogs_usd=None))

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date
 
 from jun_commerce.domain.profit_reconciliation import (
@@ -33,6 +33,7 @@ from jun_commerce.domain.profit_reconciliation import (
     rank_discrepancies,
     summarize_four_calibers,
 )
+from jun_commerce.domain.profit_reconciliation.ports import DisputeScopePort
 from jun_commerce.domain.shared import Money, RateConverter, StopReason
 
 
@@ -126,19 +127,33 @@ class ProfitReconciliationService:
     def analyze_order_caliber_penetration(
         self, order_nos: Sequence[str] | None = None
     ) -> CaliberPenetrationReport:
-        return analyze_caliber_penetration(self._order_records(order_nos or ()))
+        records: list[OrderEconomicRecord] = []
+        missing: list[str] = []
+        for order_no in dict.fromkeys(order_nos or ()):
+            lines = self.order_repo.by_order_no(order_no)
+            if not lines:
+                missing.append(order_no)
+            records.extend(lines)
+        return analyze_caliber_penetration(
+            records, missing_order_nos=missing, bridges=tuple(self._bridge(r) for r in records)
+        )
 
     def evaluate_dispute(self, item: FeeDisputeInput) -> FeeDisputeResult:
         version = item.fee_schedule_version
-        if (
-            self.fee_rate_port is not None
-            and version
-            and version.strip()
-            and item.actual_amount != item.expected_amount
-            and not self.fee_rate_port.is_valid(version, item.transaction_date)
-        ):
-            item = replace(item, fee_schedule_version=None)
-        return evaluate_fee_dispute(item)
+        port = self.fee_rate_port
+        verified = (
+            port is not None
+            and version is not None
+            and bool(version.strip())
+            and callable(getattr(port, "is_valid", None))
+            and port.is_valid(version, item.transaction_date) is True
+            and isinstance(port, DisputeScopePort)
+            and port.matches_dispute_scope(
+                version, item.transaction_date, item.region, item.fee_type, item.product_spec
+            )
+            is True
+        )
+        return evaluate_fee_dispute(item, fee_schedule_verified=verified)
 
     def evaluate_refund_reversal(self, item: RefundCostReversalInput) -> RefundCostReversalResult:
         return evaluate_refund_cost_reversal(item)

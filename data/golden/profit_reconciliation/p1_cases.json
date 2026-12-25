@@ -1,0 +1,75 @@
+{
+  "acc_030_multi_sku": {
+    "currency": "USD",
+    "rows": [
+      {"sku_key": "SKU-A", "net_sales": "100.00", "cogs": "90.00", "contribution_profit": "10.00", "rate": "10.00%"},
+      {"sku_key": "SKU-B", "net_sales": "1000.00", "cogs": "100.00", "contribution_profit": "900.00", "rate": "90.00%"}
+    ],
+    "expected": {
+      "total_net_sales": "1100.00",
+      "total_contribution_profit": "910.00",
+      "contribution_rate_display": "82.73%"
+    }
+  },
+  "acc_032_sensitivity": {
+    "order_no": "P1",
+    "currency": "USD",
+    "delta": "50.00",
+    "baseline_net_sales": "850.00",
+    "baseline_profit": "300.00",
+    "adjusted_profit": "250.00",
+    "cost_auto_reversed": false,
+    "scenarios": {
+      "refund": {"adjusted_net_sales": "800.00", "adjusted_rate_display": "31.25%"},
+      "ad_fee": {"adjusted_net_sales": "850.00", "adjusted_rate_display": "29.41%"},
+      "cogs": {"adjusted_net_sales": "850.00", "adjusted_rate_display": "29.41%"}
+    }
+  },
+  "acc_041_missing_rate_and_detail": {
+    "dispute": {
+      "transaction_id": "T1",
+      "fee_type": "仓储",
+      "region": "US",
+      "transaction_date": "2026-01-05",
+      "product_spec": "20cm 1kg",
+      "currency": "USD",
+      "expected_amount": "10.00",
+      "actual_amount": "12.00",
+      "fee_schedule_version": null,
+      "attachments": ["bill"],
+      "owner": "财务"
+    },
+    "order_nos": ["P1", "P4"],
+    "expected": {
+      "status": "pending_verification",
+      "platform_overcharge_concluded": false,
+      "complete_profit_available": false,
+      "missing_detail_count": 1,
+      "orders_requiring_backfill": ["P4"]
+    }
+  },
+  "fr_052_refund_reversal": {
+    "order_no": "P1",
+    "sku_key": "SKU-1",
+    "original_net_cost": "200.00",
+    "currency": "USD",
+    "auto_reversed": false,
+    "cases": [
+      {"refund_type": "refund_only", "records": {}, "decision": "do_not_reverse"},
+      {
+        "refund_type": "damaged",
+        "records": {"inventory_disposal_record_id": "D1"},
+        "decision": "evidence_required"
+      },
+      {
+        "refund_type": "return_to_sellable",
+        "records": {
+          "inspection_record_id": "I2",
+          "inventory_disposal_record_id": "D2",
+          "cost_reversal_evidence": "R2"
+        },
+        "decision": "reversal_supported"
+      }
+    ]
+  }
+}
