@@ -2,7 +2,14 @@
   "validity": {
     "v1": {
       "start": "2026-01-01",
-      "end": null
+      "end": null,
+      "scopes": [
+        {
+          "region": "US",
+          "fee_type": "仓储",
+          "size_weight_tier": "20cm 1kg"
+        }
+      ]
     },
     "old": {
       "start": "2025-01-01",

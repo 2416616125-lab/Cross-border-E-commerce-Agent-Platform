@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 
 from jun_commerce.domain.profit_reconciliation import OrderEconomicRecord, ReconciliationLine
+from jun_commerce.domain.profit_reconciliation.ports import FeeScheduleScope
 from jun_commerce.domain.shared import ExchangeRate
 
 
@@ -68,9 +69,29 @@ class InMemoryReconciliationFeeRatePort:
         self,
         validity: Mapping[str, tuple[date, date | None]] | None = None,
         rates: Mapping[str, Mapping[str, Decimal]] | None = None,
+        *,
+        scopes: Sequence[FeeScheduleScope] = (),
     ) -> None:
         self._validity = dict(validity or {})
         self._rates = {v: dict(details) for v, details in (rates or {}).items()}
+
+        self._scopes = frozenset(
+            scope
+            for scope in scopes
+            if scope.version in self._validity
+            and all(
+                isinstance(value, str) and value.strip() and value == value.strip()
+                for value in (scope.version, scope.region, scope.fee_type, scope.size_weight_tier)
+            )
+        )
+
+    def matches_dispute_scope(
+        self, version: str, on_date: date, region: str, fee_type: str, size_weight_tier: str
+    ) -> bool:
+        return (
+            self.is_valid(version, on_date)
+            and FeeScheduleScope(version, region, fee_type, size_weight_tier) in self._scopes
+        )
 
     def is_valid(self, version: str, business_date: date) -> bool:
         if version not in self._validity:

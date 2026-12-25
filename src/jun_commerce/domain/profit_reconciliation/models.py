@@ -162,6 +162,7 @@ class OrderEconomicRecord:
 @dataclass(frozen=True)
 class ProfitBridgeResult:
     order_no: str
+    sku_key: str
     currency: str
     caliber_version: str
     business_date: date
@@ -189,6 +190,40 @@ class ProfitBridgeResult:
             raise ValueError("profit scope required")
 
 
+@dataclass(frozen=True)
+class MultiSkuProfitSummary:
+    sku_keys: tuple[str, ...]
+    currency: str
+    caliber_version: str
+    total_net_sales: Money | None
+    total_contribution_profit: Money | None
+    contribution_rate: Decimal | None
+    contribution_rate_display: str | None
+    deduction_scope: tuple[DeductionScopeItem, ...]
+    missing_or_blocked_reason: str | None = None
+    incomplete_sku_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CaliberPenetrationReport:
+    report_caliber_name: str
+    management_caliber_name: str
+    caliber_differences: tuple[str, ...]
+    total_orders: int
+    complete_orders: int
+    missing_detail_count: int
+    orders_requiring_backfill: tuple[str, ...]
+    deduction_scope: tuple[DeductionScopeItem, ...]
+    complete_profit_available: bool
+    warning: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.missing_detail_count and (
+            self.complete_profit_available or not self.warning or not self.warning.strip()
+        ):
+            raise ValueError("missing details require a warning and block complete profit")
+
+
 class SignSemantics(str, Enum):  # noqa: UP042
     RECEIVABLE = "receivable"
     DEDUCTION = "deduction"
@@ -201,6 +236,12 @@ class ReconciliationKey:
     transaction_type: str
     currency: str
     period: str
+
+    def __post_init__(self) -> None:
+        for name in ("order_no", "transaction_type", "currency", "period"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} required")
 
 
 @dataclass(frozen=True)
@@ -217,6 +258,9 @@ class ReconciliationLine:
     evidence_ref: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.record_id, str) or not self.record_id.strip():
+            raise ValueError("record_id required")
+        ReconciliationKey(self.order_no, self.transaction_type, self.currency, self.period)
         if not isinstance(self.sign_semantics, SignSemantics):
             raise TypeError("expected SignSemantics")
         if self.amount.currency != self.currency:

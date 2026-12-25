@@ -17,6 +17,7 @@ from jun_commerce.domain.profit_reconciliation import (
     ReconciliationLine,
     SignSemantics,
 )
+from jun_commerce.domain.profit_reconciliation.ports import FeeScheduleScope
 from jun_commerce.domain.shared import ExchangeRate, Money, StopReason
 
 from .profit_reconciliation_memory import (
@@ -228,16 +229,30 @@ def _difference(value: object) -> GoldenDifference:
     )
 
 
-def _reconciliation(directory: Path) -> tuple[Validity, dict[str, GoldenReconciliationCase]]:
+def _reconciliation(
+    directory: Path,
+) -> tuple[InMemoryReconciliationFeeRatePort, dict[str, GoldenReconciliationCase]]:
     data = _row(_read(directory / "reconciliation_cases.json"), "validity cases")
     validity: Validity = {}
+    scopes: list[FeeScheduleScope] = []
     for version, raw in _row(data["validity"]).items():
-        interval = _row(raw, "start end")
+        interval = _row(raw)
+        _row(interval, "start end scopes" if "scopes" in interval else "start end")
         start = _date(interval["start"])
         end = None if interval["end"] is None else _date(interval["end"])
         if end is not None and end < start:
             raise ValueError("Invalid fee validity interval")
         validity[_text(version)] = start, end
+        for entry in _array(interval.get("scopes", [])):
+            scope = _row(entry, "region fee_type size_weight_tier")
+            scopes.append(
+                FeeScheduleScope(
+                    version,
+                    _text(scope["region"]),
+                    _text(scope["fee_type"]),
+                    _text(scope["size_weight_tier"]),
+                )
+            )
     cases: dict[str, GoldenReconciliationCase] = {}
     for name, raw in _row(data["cases"]).items():
         row = _row(
@@ -259,7 +274,7 @@ def _reconciliation(directory: Path) -> tuple[Validity, dict[str, GoldenReconcil
         )
     if not cases or len({(c.period, c.store_id) for c in cases.values()}) != len(cases):
         raise ValueError("Expected distinct settlement batches")
-    return validity, cases
+    return InMemoryReconciliationFeeRatePort(validity, scopes=scopes), cases
 
 
 def load_reconciliation_cases(
@@ -272,7 +287,7 @@ def build_profit_service_from_golden(
     directory: Path = DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR,
 ) -> ProfitReconciliationService:
     orders = load_profit_bridge_cases(directory)
-    validity, cases = _reconciliation(directory)
+    fee_rates, cases = _reconciliation(directory)
     return ProfitReconciliationService(
         InMemoryOrderEconomicsRepository([c.order for c in orders.values()]),
         InMemorySettlementRepository(
@@ -281,5 +296,5 @@ def build_profit_service_from_golden(
         ),
         # 汇率随订单保存，避免同日不同情景互相污染。
         InMemoryExchangeRateRepository(),
-        InMemoryReconciliationFeeRatePort(validity),
+        fee_rates,
     )

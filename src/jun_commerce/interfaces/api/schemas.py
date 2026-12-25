@@ -2,10 +2,18 @@ from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+)
 
 from jun_commerce.domain.product_research.models import Marketplace
-from jun_commerce.domain.shared import ApprovalState, StopReason
+from jun_commerce.domain.shared import ApprovalState, Money, StopReason
 from jun_commerce.domain.shared.tools import ToolDescriptor
 from jun_commerce.domain.supply_chain.models import ArrivalTracking, CheckpointStatus
 
@@ -157,6 +165,95 @@ class ProfitBridgeResponse(Projection):
     stop_reason: str | None
     note: str | None
     calibers: list[Caliber] = Field(default_factory=list)
+
+
+def _amount_text(value: object) -> str:
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    raise ValueError("Amount must be a decimal string")
+
+
+def _display_money(value: Money) -> str:
+    return value.to_display_str()
+
+
+AmountText = Annotated[Text, BeforeValidator(_amount_text)]
+MoneyText = Annotated[str, BeforeValidator(_display_money)]
+
+
+class MultiSkuProfitRequest(RequestModel):
+    order_nos: list[Text] = Field(min_length=1)
+
+
+class MultiSkuProfitResponse(Projection):
+    sku_keys: list[str]
+    currency: str
+    caliber_version: str
+    total_net_sales: MoneyText | None
+    total_contribution_profit: MoneyText | None
+    contribution_rate: AmountText | None
+    contribution_rate_display: str | None
+    deduction_scope: list[Deduction]
+    missing_or_blocked_reason: str | None
+    incomplete_sku_keys: list[str]
+
+
+class SensitivityRequest(RequestModel):
+    order_no: Text | None = None
+    delta: AmountText = "50.00"
+    currency: Text = "USD"
+
+
+class SensitivityResponse(Projection):
+    factor: str
+    delta: MoneyText
+    baseline_net_sales: MoneyText
+    adjusted_net_sales: MoneyText
+    baseline_profit: MoneyText
+    adjusted_profit: MoneyText
+    profit_delta: MoneyText
+    baseline_rate_display: str | None
+    adjusted_rate_display: str | None
+    cost_auto_reversed: bool
+    owner_action: str
+    deduction_scope: list[Deduction]
+
+
+class FeeDisputeRequest(RequestModel):
+    transaction_id: Text
+    fee_type: Text
+    region: Text
+    transaction_date: date
+    product_spec: Text
+    expected_amount: AmountText
+    actual_amount: AmountText
+    currency: Text
+    fee_schedule_version: str | None = None
+    attachments: list[str] = Field(default_factory=list)
+    owner: str = ""
+    cross_period_possible: bool = False
+    spec_changed_possible: bool = False
+
+
+class FeeDisputeResponse(Projection):
+    status: str
+    transaction_id: str
+    fee_type: str
+    region: str
+    transaction_date: date
+    product_spec: str
+    expected_amount: MoneyText
+    actual_amount: MoneyText
+    difference: MoneyText
+    currency: str = Field(validation_alias=AliasPath("difference", "currency"))
+    fee_schedule_version: str | None
+    attachments: list[str]
+    owner: str
+    platform_overcharge_concluded: bool
+    checklist_notes: list[str]
+    reason: str
 
 
 class AdsFunnelRequest(RequestModel):

@@ -10,6 +10,8 @@ from jun_commerce.domain.profit_reconciliation import (
     DeductionStatus,
     DiscrepancyStatus,
     EvidenceCompleteness,
+    FeeDisputeInput,
+    FeeDisputeStatus,
     SignSemantics,
     compute_profit_bridge,
     match_reconciliation_lines,
@@ -129,6 +131,11 @@ def test_read_only_service_api() -> None:
         "compute_order_profit_bridge",
         "summarize_order_calibers",
         "reconcile_period",
+        "compute_multi_sku_profit",
+        "analyze_order_caliber_penetration",
+        "evaluate_dispute",
+        "evaluate_refund_reversal",
+        "analyze_order_sensitivity",
     }
 
 
@@ -201,3 +208,26 @@ def test_mixed_impacts_reject_missing_or_future_rates() -> None:
         Money(5000, "USD"),
         Money(10000, "CNY"),
     ]
+
+
+def test_dispute_scope_cannot_be_supplied_by_request() -> None:
+    service = build_profit_service_from_golden()
+    item = FeeDisputeInput(
+        "T1",
+        "仓储",
+        "US",
+        date(2025, 12, 31),
+        "20cm 1kg",
+        Money(1000, "USD"),
+        Money(1200, "USD"),
+        "old",
+        ("bill",),
+        "财务",
+    )
+    assert service.fee_rate_port is not None
+    assert service.fee_rate_port.is_valid("old", item.transaction_date)
+    result = service.evaluate_dispute(item)
+    assert result.status is FeeDisputeStatus.PENDING_VERIFICATION
+    assert result.platform_overcharge_concluded is False
+    assert result.difference == Money(200, "USD")
+    assert result.fee_schedule_version == "old"

@@ -1,3 +1,6 @@
+import json
+from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -7,6 +10,12 @@ from jun_commerce.domain.profit_reconciliation import (
     CaliberType,
     DeductionStatus,
     DiscrepancyStatus,
+    FeeDisputeInput,
+    OrderEconomicRecord,
+    RefundCostReversalInput,
+    RefundDisposalType,
+    compute_multi_sku_contribution,
+    compute_profit_bridge,
     meets_contribution_rate_threshold,
 )
 from jun_commerce.domain.shared import Money, StopReason
@@ -179,3 +188,188 @@ def test_reject_invalid_snapshot(
     )
     with pytest.raises(ValueError):
         load_profit_bridge_cases()
+
+
+P1_CASES = json.loads(
+    (DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR / "p1_cases.json").read_text(encoding="utf-8")
+)
+
+
+def test_acc_030_multi_sku() -> None:
+    case = P1_CASES["acc_030_multi_sku"]
+    currency = case["currency"]
+    zero = Money(0, currency)
+    day = date(2026, 1, 5)
+    bridges = []
+    for row in case["rows"]:
+        order = OrderEconomicRecord(
+            order_no=row["sku_key"],
+            sku_key=row["sku_key"],
+            store_id="US",
+            business_date=day,
+            as_of=day,
+            source_system="orders",
+            gross_sales=Money.from_str(row["net_sales"], currency),
+            discount=zero,
+            refund=zero,
+            cogs_usd=Money.from_str(row["cogs"], currency),
+            platform_fee=zero,
+            fulfillment_fee=zero,
+            ad_fee=zero,
+        )
+        bridge = compute_profit_bridge(order)
+        assert bridge.contribution_profit == Money.from_str(row["contribution_profit"], currency)
+        assert bridge.contribution_rate_display == row["rate"]
+        bridges.append(bridge)
+
+    result = compute_multi_sku_contribution(bridges)
+    expected = case["expected"]
+    assert result.sku_keys == ("SKU-A", "SKU-B")
+    assert result.total_net_sales == Money.from_str(expected["total_net_sales"], currency)
+    assert result.total_contribution_profit == Money.from_str(
+        expected["total_contribution_profit"], currency
+    )
+    assert result.contribution_rate_display == expected["contribution_rate_display"] == "82.73%"
+    assert result.contribution_rate_display != "50.00%"
+    assert result.deduction_scope and not result.incomplete_sku_keys
+
+
+def test_acc_041_dispute_scope_is_checked_per_request() -> None:
+    service = build_profit_service_from_golden()
+    item = FeeDisputeInput(
+        "T1",
+        "仓储",
+        "US",
+        date(2026, 1, 5),
+        "20cm 1kg",
+        Money(1000, "USD"),
+        Money(1200, "USD"),
+        "v1",
+        ("bill",),
+        "财务",
+    )
+    for request, ready in (
+        (item, True),
+        (replace(item, region="CA"), False),
+        (item, True),
+        (replace(item, fee_type="广告"), False),
+        (replace(item, product_spec="2kg"), False),
+        (replace(item, fee_schedule_version=None), False),
+        (replace(item, fee_schedule_version="unknown"), False),
+        (replace(item, fee_schedule_version="old"), False),
+        (replace(item, transaction_date=date(2025, 12, 31)), False),
+        (replace(item, transaction_date=date(2026, 1, 1)), True),
+    ):
+        result = service.evaluate_dispute(request)
+        assert result.status.value == ("dispute_ready" if ready else "pending_verification")
+        assert result.platform_overcharge_concluded is ready
+        assert result.difference == Money(200, "USD")
+        assert result.fee_schedule_version == request.fee_schedule_version
+        assert result.reason
+
+
+def test_acc_041_expired_schedule_and_missing_order() -> None:
+    service = build_profit_service_from_golden()
+    item = FeeDisputeInput(
+        "T1",
+        "仓储",
+        "US",
+        date(2026, 1, 1),
+        "20cm 1kg",
+        Money(1000, "USD"),
+        Money(1200, "USD"),
+        "old",
+        ("bill",),
+        "财务",
+    )
+    for candidate in (service, replace(service, fee_rate_port=None)):
+        dispute = candidate.evaluate_dispute(item)
+        assert dispute.status.value == "pending_verification"
+        assert dispute.platform_overcharge_concluded is False
+        assert dispute.fee_schedule_version == "old"
+    assert service.evaluate_dispute(
+        replace(item, fee_schedule_version="v1")
+    ).platform_overcharge_concluded
+    report = service.analyze_order_caliber_penetration(["P1", "NO_DETAIL"])
+    assert (report.total_orders, report.complete_orders, report.missing_detail_count) == (2, 1, 1)
+    assert report.orders_requiring_backfill == ("NO_DETAIL",)
+    assert not report.complete_profit_available
+    assert report.warning and "缺失" in report.warning
+
+
+def test_acc_032_sensitivity() -> None:
+    case = P1_CASES["acc_032_sensitivity"]
+    delta = Money.from_str(case["delta"], case["currency"])
+    service = build_profit_service_from_golden()
+    scenarios = service.analyze_order_sensitivity(case["order_no"], delta)
+    (baseline,) = service.compute_order_profit_bridge(case["order_no"])
+    assert {s.factor.value for s in scenarios} == case["scenarios"].keys()
+    assert len(scenarios) == len({s.owner_action for s in scenarios}) == 3
+    for item in scenarios:
+        expected = case["scenarios"][item.factor.value]
+        assert item.delta == delta
+        assert item.baseline_net_sales.to_display_str() == case["baseline_net_sales"]
+        assert item.baseline_profit.to_display_str() == case["baseline_profit"]
+        assert item.adjusted_profit.to_display_str() == case["adjusted_profit"]
+        assert item.profit_delta == Money(-delta.cents, delta.currency)
+        assert item.adjusted_net_sales.to_display_str() == expected["adjusted_net_sales"]
+        assert item.adjusted_rate_display == expected["adjusted_rate_display"]
+        assert item.cost_auto_reversed is case["cost_auto_reversed"] is False
+        assert item.owner_action and item.deduction_scope == baseline.deduction_scope.items
+
+
+def test_acc_041_missing_rate_and_detail() -> None:
+    case = P1_CASES["acc_041_missing_rate_and_detail"]
+    expected = case["expected"]
+    service = build_profit_service_from_golden()
+    fee = case["dispute"]
+    dispute = service.evaluate_dispute(
+        FeeDisputeInput(
+            transaction_id=fee["transaction_id"],
+            fee_type=fee["fee_type"],
+            region=fee["region"],
+            transaction_date=date.fromisoformat(fee["transaction_date"]),
+            product_spec=fee["product_spec"],
+            expected_amount=Money.from_str(fee["expected_amount"], fee["currency"]),
+            actual_amount=Money.from_str(fee["actual_amount"], fee["currency"]),
+            fee_schedule_version=fee["fee_schedule_version"],
+            attachments=tuple(fee["attachments"]),
+            owner=fee["owner"],
+        )
+    )
+    assert dispute.status.value == expected["status"]
+    assert (
+        dispute.platform_overcharge_concluded is expected["platform_overcharge_concluded"] is False
+    )
+    assert dispute.difference == Money(200, "USD")
+    report = service.analyze_order_caliber_penetration(case["order_nos"])
+    assert report.complete_profit_available is expected["complete_profit_available"] is False
+    assert report.missing_detail_count == expected["missing_detail_count"] > 0
+    assert list(report.orders_requiring_backfill) == expected["orders_requiring_backfill"]
+    assert report.caliber_differences and report.deduction_scope
+    assert report.warning and "禁止将缺失成本按 0" in report.warning
+    with pytest.raises(ValueError):
+        replace(report, warning=None)
+
+
+def test_fr_052_refund_reversal() -> None:
+    case = P1_CASES["fr_052_refund_reversal"]
+    service = build_profit_service_from_golden()
+    cost = Money.from_str(case["original_net_cost"], case["currency"])
+    assert {row["refund_type"] for row in case["cases"]} == {t.value for t in RefundDisposalType}
+    for row in case["cases"]:
+        result = service.evaluate_refund_reversal(
+            RefundCostReversalInput(
+                order_no=case["order_no"],
+                sku_key=case["sku_key"],
+                refund_type=RefundDisposalType(row["refund_type"]),
+                original_net_cost=cost,
+                **row["records"],
+            )
+        )
+        assert result.decision.value == row["decision"]
+        assert result.auto_reversed is case["auto_reversed"] is False
+        assert result.adjusted_net_cost == cost
+        assert result.basis
+        if row["refund_type"] == "damaged":
+            assert result.missing_evidence == ("inspection_record_id",)

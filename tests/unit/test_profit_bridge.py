@@ -11,6 +11,8 @@ from jun_commerce.domain.profit_reconciliation import (
     DeductionScopeTable,
     DeductionStatus,
     OrderEconomicRecord,
+    analyze_caliber_penetration,
+    compute_multi_sku_contribution,
     compute_profit_bridge,
     convert_cny_cost_to_usd,
     meets_contribution_rate_threshold,
@@ -257,3 +259,139 @@ class TestProfitBridge(TestCase):
             replace(ORDER, platform_fee=usd(-1))
         with self.assertRaises(ValueError):
             replace(ORDER, cogs_cny=-CNY)
+
+
+class TestMultiSkuContribution(TestCase):
+    def test_acc_030_weighted_rate(self):
+        a = replace(
+            ORDER,
+            sku_key="A",
+            gross_sales=usd(10000),
+            discount=usd(0),
+            refund=usd(0),
+            cogs_usd=usd(9000),
+            platform_fee=usd(0),
+            fulfillment_fee=usd(0),
+            ad_fee=usd(0),
+        )
+        b = replace(a, sku_key="B", gross_sales=usd(100000), cogs_usd=usd(10000))
+        result = compute_multi_sku_contribution(
+            [compute_profit_bridge(a), compute_profit_bridge(b)]
+        )
+        self.assertEqual(result.sku_keys, ("A", "B"))
+        self.assertEqual(result.total_net_sales, usd(110000))
+        self.assertEqual(result.total_contribution_profit, usd(91000))
+        self.assertEqual(result.contribution_rate, Decimal(910) / Decimal(1100))
+        self.assertEqual(result.contribution_rate_display, "82.73%")
+        self.assertTrue(result.deduction_scope)
+        self.assertIsNone(result.missing_or_blocked_reason)
+
+    def test_acc_030_round_only_after_aggregating_p2(self):
+        order = replace(
+            ORDER,
+            order_no="P2",
+            cogs_usd=None,
+            cogs_cny=CNY,
+            fx_rate=ExchangeRate.create("6.5", DAY, "historical"),
+        )
+        for count, cents in ((2, 56923), (100, 2846154)):
+            bridges = [
+                compute_profit_bridge(replace(order, sku_key=f"SKU{i}")) for i in range(count)
+            ]
+            result = compute_multi_sku_contribution(bridges)
+            self.assertEqual(result.total_contribution_profit, usd(cents))
+            self.assertEqual(result.contribution_rate, Decimal(370000) / Decimal(13 * 85000))
+
+    def test_missing_inputs_and_scope(self):
+        a = compute_profit_bridge(ORDER)
+        b = compute_profit_bridge(replace(ORDER, sku_key="B", cogs_usd=None))
+        c = compute_profit_bridge(replace(ORDER, sku_key="C", cogs_usd=None, cogs_cny=CNY))
+        result = compute_multi_sku_contribution([a, b, c, b])
+        self.assertEqual(result.incomplete_sku_keys, ("B", "C"))
+        self.assertIsNone(result.total_contribution_profit)
+        self.assertIsNone(result.contribution_rate)
+        self.assertIsNone(result.contribution_rate_display)
+        self.assertTrue(result.missing_or_blocked_reason)
+        statuses = {i.item_name: i.status for i in result.deduction_scope}
+        self.assertEqual(statuses["cogs_usd"], DeductionStatus.UNKNOWN)
+        scope = replace(
+            a.deduction_scope, items=(DeductionScopeItem("ad_fee", DeductionStatus.EXCLUDED),)
+        )
+        mixed = compute_multi_sku_contribution([a, replace(a, deduction_scope=scope)])
+        statuses = {i.item_name: i.status for i in mixed.deduction_scope}
+        self.assertEqual(statuses["ad_fee"], DeductionStatus.EXCLUDED)
+        self.assertEqual(statuses["refund"], DeductionStatus.UNKNOWN)
+        missing = compute_multi_sku_contribution([replace(a, net_sales=None)])
+        self.assertIsNone(missing.total_net_sales)
+        self.assertIsNone(missing.total_contribution_profit)
+        self.assertEqual(missing.incomplete_sku_keys, ("SKU1",))
+
+    def test_empty_and_mixed_inputs(self):
+        with self.assertRaises(ValueError):
+            compute_multi_sku_contribution([])
+        a = compute_profit_bridge(ORDER)
+        for b, reason in [
+            (replace(a, currency="CNY"), "跨币种"),
+            (replace(a, caliber_version="v3"), "跨口径"),
+        ]:
+            result = compute_multi_sku_contribution([a, b])
+            self.assertIsNone(result.total_net_sales)
+            self.assertIsNone(result.total_contribution_profit)
+            self.assertIsNone(result.contribution_rate)
+            self.assertIn(reason, result.missing_or_blocked_reason)
+            self.assertTrue(result.deduction_scope)
+
+    def test_nonpositive_total(self):
+        for extra in (0, 1):
+            negative = replace(ORDER, refund=usd(180000 + extra))
+            result = compute_multi_sku_contribution(
+                [compute_profit_bridge(ORDER), compute_profit_bridge(negative)]
+            )
+            self.assertEqual(result.total_net_sales, usd(-extra))
+            self.assertEqual(result.total_contribution_profit, usd(-110000 - extra))
+            self.assertIsNone(result.contribution_rate)
+            self.assertIsNone(result.contribution_rate_display)
+            self.assertIn("净销售", result.missing_or_blocked_reason)
+
+
+class TestCaliberPenetration(TestCase):
+    def test_acc_041_missing_details(self):
+        missing = replace(ORDER, order_no="O3", cogs_usd=None)
+        report = analyze_caliber_penetration(
+            [
+                ORDER,
+                missing,
+                replace(missing, order_no="O2", cogs_cny=CNY),
+                replace(ORDER, order_no="O3"),
+                missing,
+                replace(ORDER, order_no="O4", settlement_amount=None),
+                replace(ORDER, order_no="O5", ad_fee=None),
+            ]
+        )
+        self.assertEqual((report.total_orders, report.complete_orders), (5, 1))
+        self.assertEqual(report.missing_detail_count, 4)
+        self.assertEqual(report.orders_requiring_backfill, ("O3", "O2", "O4", "O5"))
+        self.assertFalse(report.complete_profit_available)
+        self.assertIn("按 0", report.warning)
+        for word in ("净结算", "历史汇率", "广告", "头程", "管理费", "不可直接对比"):
+            self.assertIn(word, "".join(report.caliber_differences))
+        self.assertTrue(report.deduction_scope)
+        self.assertTrue(all(i.status == DeductionStatus.UNKNOWN for i in report.deduction_scope))
+        with self.assertRaises(ValueError):
+            replace(report, warning=None)
+        with self.assertRaises(ValueError):
+            replace(report, complete_profit_available=True)
+
+    def test_complete_and_empty(self):
+        report = analyze_caliber_penetration(
+            [replace(ORDER, cogs_cny=CNY, fx_rate=FX)],
+            report_caliber_name="线上",
+            management_caliber_name="内部",
+        )
+        self.assertEqual(
+            (report.report_caliber_name, report.management_caliber_name), ("线上", "内部")
+        )
+        self.assertTrue(report.complete_profit_available)
+        self.assertEqual(report.missing_detail_count, 0)
+        self.assertIsNone(report.warning)
+        self.assertFalse(analyze_caliber_penetration([]).complete_profit_available)

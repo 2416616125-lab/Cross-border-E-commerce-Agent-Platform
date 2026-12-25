@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 from math import gcd
 
@@ -16,12 +18,14 @@ from jun_commerce.domain.shared import (
 )
 
 from .models import (
+    CaliberPenetrationReport,
     CaliberSummary,
     CaliberType,
     DeductionScopeItem,
     DeductionScopeTable,
     DeductionStatus,
     FxMetadata,
+    MultiSkuProfitSummary,
     OrderEconomicRecord,
     ProfitBridgeResult,
 )
@@ -119,9 +123,7 @@ def compute_profit_bridge(
         divisor = gcd(profit_num, cost_den)
         profit_num, profit_den = profit_num // divisor, cost_den // divisor
         profit_ratio = (profit_num, profit_den)
-        amount = safe_ratio(profit_num, profit_den * 100)
-        assert amount is not None
-        profit = Money.from_decimal(amount, net.currency)
+        profit = profit_from_cents(profit_num, profit_den, net.currency)
         if net.cents > 0:
             rate = safe_ratio(profit_num, profit_den * net.cents)
     if net.cents <= 0:
@@ -129,6 +131,7 @@ def compute_profit_bridge(
 
     return ProfitBridgeResult(
         order_no=record.order_no,
+        sku_key=record.sku_key,
         currency=net.currency,
         caliber_version=record.caliber_version,
         business_date=record.business_date,
@@ -184,6 +187,7 @@ def summarize_four_calibers(
     else:
         shared_fields = (
             "order_no",
+            "sku_key",
             "caliber_version",
             "business_date",
             "as_of",
@@ -287,4 +291,158 @@ def summarize_four_calibers(
             DeductionScopeTable(CaliberType.SETTLEMENT, settlement_items),
             "缺失 settlement_amount" if record.settlement_amount is None else None,
         ),
+    )
+
+
+def _merged_scope(bridges: Sequence[ProfitBridgeResult]) -> tuple[DeductionScopeItem, ...]:
+    statuses: dict[str, list[DeductionStatus]] = {}
+    for bridge in bridges:
+        for item in bridge.deduction_scope.items:
+            statuses.setdefault(item.item_name.strip(), []).append(item.status)
+
+    result = []
+    for name, values in statuses.items():
+        if len(values) != len(bridges) or DeductionStatus.UNKNOWN in values:
+            status = DeductionStatus.UNKNOWN
+        elif DeductionStatus.EXCLUDED in values:
+            status = DeductionStatus.EXCLUDED
+        else:
+            status = DeductionStatus.INCLUDED
+        result.append(DeductionScopeItem(name, status))
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class ExactMultiSkuSummary(MultiSkuProfitSummary):
+    exact_profit_cents_ratio: tuple[int, int] | None = None
+
+
+def profit_from_cents(numerator: int, denominator: int, currency: str) -> Money:
+    amount = safe_ratio(numerator, denominator * 100)
+    assert amount is not None
+    return Money.from_decimal(amount, currency)
+
+
+def _sum_profit_cents(bridges: Sequence[ProfitBridgeResult]) -> tuple[int, int]:
+    total_num, total_den = 0, 1
+    for bridge in bridges:
+        assert bridge.contribution_profit is not None
+        num, den = bridge.exact_profit_cents_ratio or (bridge.contribution_profit.cents, 1)
+        if den == 0:
+            raise ZeroDivisionError("贡献利润分母不能为零")
+        if den < 0:
+            num, den = -num, -den
+        # 按最小公倍数通分，每次累加后约分，保留精确分币数。
+        common = gcd(total_den, den)
+        total_num = total_num * (den // common) + num * (total_den // common)
+        total_den *= den // common
+        divisor = gcd(total_num, total_den)
+        total_num //= divisor
+        total_den //= divisor
+    return total_num, total_den
+
+
+def compute_multi_sku_contribution(
+    bridges: Sequence[ProfitBridgeResult],
+) -> MultiSkuProfitSummary:
+    if not bridges:
+        raise ValueError("at least one profit bridge required")
+
+    currencies = {b.currency for b in bridges}
+    versions = {b.caliber_version for b in bridges}
+    incomplete = tuple(
+        dict.fromkeys(
+            b.sku_key for b in bridges if b.net_sales is None or b.contribution_profit is None
+        )
+    )
+    reasons = []
+    if len(currencies) != 1:
+        reasons.append("跨币种不可合并")
+    if len(versions) != 1:
+        reasons.append("跨口径版本不可合并")
+
+    net = profit = rate = None
+    exact_ratio = None
+    if not reasons:
+        currency = bridges[0].currency
+        if all(b.net_sales is not None for b in bridges):
+            net = sum((b.net_sales for b in bridges), Money(0, currency))
+        if incomplete:
+            reasons.append("部分 SKU 缺少净销售、成本、费用或历史汇率，无法合计贡献利润")
+        elif net is not None:
+            exact_ratio = _sum_profit_cents(bridges)
+            profit = profit_from_cents(*exact_ratio, currency)
+            if net.cents <= 0:
+                reasons.append("合计净销售非正，无法计算贡献率")
+            else:
+                numerator, denominator = exact_ratio
+                rate = safe_ratio(numerator, denominator * net.cents)
+
+    return ExactMultiSkuSummary(
+        exact_profit_cents_ratio=exact_ratio,
+        sku_keys=tuple(dict.fromkeys(b.sku_key for b in bridges)),
+        currency=bridges[0].currency if len(currencies) == 1 else "",
+        caliber_version=bridges[0].caliber_version if len(versions) == 1 else "",
+        total_net_sales=net,
+        total_contribution_profit=profit,
+        contribution_rate=rate,
+        contribution_rate_display=format_percentage(rate, 2),
+        deduction_scope=_merged_scope(bridges),
+        missing_or_blocked_reason="；".join(reasons) or None,
+        incomplete_sku_keys=incomplete,
+    )
+
+
+def analyze_caliber_penetration(
+    records: Sequence[OrderEconomicRecord],
+    *,
+    missing_order_nos: Sequence[str] = (),
+    bridges: Sequence[ProfitBridgeResult] | None = None,
+    report_caliber_name: str = "线上报表贡献利润口径",
+    management_caliber_name: str = "管理/课堂贡献利润口径",
+) -> CaliberPenetrationReport:
+    orders = dict.fromkeys(r.order_no for r in records)
+    orders.update(dict.fromkeys(missing_order_nos))
+    missing = set(missing_order_nos)
+    has_cost = has_settlement = bool(records) and not missing
+    if bridges is None:
+        bridges = tuple(compute_profit_bridge(record) for record in records)
+    for record, bridge in zip(records, bridges, strict=True):
+        if (record.order_no, record.sku_key) != (bridge.order_no, bridge.sku_key):
+            raise ValueError("利润桥与订单明细不匹配")
+        if bridge.cogs_usd is None:
+            has_cost = False
+        if record.settlement_amount is None:
+            has_settlement = False
+        if record.settlement_amount is None or bridge.contribution_profit is None:
+            missing.add(record.order_no)
+
+    backfill = tuple(order for order in orders if order in missing)
+    warning = None
+    if backfill:
+        warning = "缺失经济明细，需补齐后再核算。禁止将缺失成本按 0 计算并视为完整利润。"
+    elif not orders:
+        warning = "无订单明细，无法确认完整利润。"
+
+    included, unknown = DeductionStatus.INCLUDED, DeductionStatus.UNKNOWN
+    return CaliberPenetrationReport(
+        report_caliber_name=report_caliber_name,
+        management_caliber_name=management_caliber_name,
+        caliber_differences=(
+            f"{report_caliber_name} = 净结算 − 按历史汇率折算的售出成本。",
+            f"线上报表可能未扣广告、头程与管理费，与{management_caliber_name}不可直接对比。",
+        ),
+        total_orders=len(orders),
+        complete_orders=len(orders) - len(backfill),
+        missing_detail_count=len(backfill),
+        orders_requiring_backfill=backfill,
+        deduction_scope=(
+            DeductionScopeItem("settlement_amount", included if has_settlement else unknown),
+            DeductionScopeItem("cogs_usd", included if has_cost else unknown),
+            DeductionScopeItem("ad_fee", unknown, note="净结算可能未扣广告费"),
+            DeductionScopeItem("first_leg_freight", unknown, note="净结算可能未扣头程"),
+            DeductionScopeItem("management_fee", unknown, note="净结算可能未扣管理费"),
+        ),
+        complete_profit_available=bool(orders) and not backfill,
+        warning=warning,
     )

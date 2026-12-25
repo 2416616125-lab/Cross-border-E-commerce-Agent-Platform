@@ -404,3 +404,108 @@ def test_concurrent_search(client: TestClient, headers: dict[str, str]) -> None:
             error = client.post(SEARCH, headers=headers, json={"query": "退货"})
             assert error.status_code == 422 and "private-marker" not in error.text
     assert request() == 200
+
+
+def test_profit_multi_sku(client: TestClient) -> None:
+    path = "/api/v1/profit/multi-sku"
+    assert client.post(path, json={"order_nos": []}).status_code == 422
+    response = client.post(path, json={"order_nos": ["P1", "P2"]})
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["sku_keys"] == ["SKU-1"]
+    assert summary["currency"] == "USD" and summary["caliber_version"] == "v1"
+    assert summary["total_net_sales"] == "1700.00"
+    assert summary["total_contribution_profit"] == "584.62"
+    assert isinstance(summary["contribution_rate"], str)
+    assert summary["contribution_rate_display"] == "34.39%"
+    assert summary["deduction_scope"] and summary["missing_or_blocked_reason"] is None
+    assert summary["incomplete_sku_keys"] == []
+
+    blocked = client.post(path, json={"order_nos": ["P1", "P4"]}).json()
+    assert blocked["incomplete_sku_keys"] == ["SKU-1"]
+    assert blocked["total_contribution_profit"] is blocked["contribution_rate"] is None
+    assert blocked["missing_or_blocked_reason"]
+
+
+def test_profit_sensitivity(client: TestClient) -> None:
+    path = "/api/v1/profit/sensitivity"
+    response = client.post(path, json={})
+    assert response.status_code == 200
+    rows = response.json()
+    assert len(rows) == len({row["owner_action"] for row in rows}) == 3
+    assert {row["factor"] for row in rows} == {"refund", "ad_fee", "cogs"}
+    for row in rows:
+        refund = row["factor"] == "refund"
+        assert row["delta"] == "50.00" and row["profit_delta"] == "-50.00"
+        assert row["baseline_profit"] == "300.00" and row["adjusted_profit"] == "250.00"
+        assert row["baseline_net_sales"] == "850.00"
+        assert row["adjusted_net_sales"] == ("800.00" if refund else "850.00")
+        assert row["baseline_rate_display"] == "35.29%"
+        assert row["adjusted_rate_display"] == ("31.25%" if refund else "29.41%")
+        assert row["cost_auto_reversed"] is False
+        assert row["owner_action"] and row["deduction_scope"]
+        assert all(
+            item["amount"] is None or isinstance(item["amount"], str)
+            for item in row["deduction_scope"]
+        )
+    assert client.post(path, json={"delta": 50.0}).status_code == 422
+    custom = client.post(path, json={"order_no": "P1", "delta": "0.01"}).json()
+    assert custom[0]["adjusted_profit"] == "299.99"
+
+
+def test_profit_dispute(client: TestClient) -> None:
+    path = "/api/v1/profit/dispute"
+    body = {
+        "transaction_id": "T1",
+        "fee_type": "仓储",
+        "region": "US",
+        "transaction_date": "2026-01-05",
+        "product_spec": "20cm 1kg",
+        "expected_amount": "10.00",
+        "actual_amount": "12.00",
+        "currency": "USD",
+        "attachments": ["bill"],
+        "owner": "财务",
+    }
+    for field in ("expected_amount", "actual_amount"):
+        assert client.post(path, json={**body, field: 10.5}).status_code == 422
+    for payload in (body, {**body, "fee_schedule_version": "old"}):
+        response = client.post(path, json=payload)
+        assert response.status_code == 200
+        pending = response.json()
+        assert pending["status"] == "pending_verification"
+        assert pending["platform_overcharge_concluded"] is False
+        assert pending["difference"] == "2.00" and pending["reason"]
+        if payload.get("fee_schedule_version") == "old":
+            assert pending["fee_schedule_version"] == "old"
+            assert "失效" in pending["reason"]
+
+    valid = {**body, "fee_schedule_version": "v1"}
+    for change, verified in (
+        ({}, True),
+        ({"region": "CA"}, False),
+        ({}, True),
+        ({"fee_type": "广告"}, False),
+        ({"product_spec": "2kg"}, False),
+        ({"fee_schedule_version": "unknown"}, False),
+        ({"transaction_date": "2025-12-31"}, False),
+        ({"transaction_date": "2026-01-01"}, True),
+    ):
+        payload = {**valid, **change}
+        response = client.post(path, json=payload)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["status"] == ("dispute_ready" if verified else "pending_verification")
+        assert result["platform_overcharge_concluded"] is verified
+        assert result["difference"] == "2.00" and result["currency"] == "USD"
+        assert result["fee_schedule_version"] == payload["fee_schedule_version"]
+        assert result["reason"]
+    forged = {**valid, "region": "CA", "fee_schedule_verified": True}
+    assert client.post(path, json=forged).status_code == 422
+
+    ready = client.post(path, json=valid).json()
+    assert ready["status"] == "dispute_ready"
+    assert ready["platform_overcharge_concluded"] is True
+    assert ready["fee_schedule_version"] == "v1"
+    assert ready["difference"] == "2.00"
+    assert all(ready[key] == value for key, value in body.items())
