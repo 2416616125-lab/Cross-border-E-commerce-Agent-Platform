@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     erp_demo_as_of: date | None = None
     erp_demo_sku: str | None = None
     data_lab_base_url: str | None = None
+    searchapi_api_key: SecretStr | None = None
+    serpapi_api_key: SecretStr | None = None
+    supplier_catalog_path: Path | None = None
+
     data_lab_api_key: SecretStr | None = None
 
     database_url: SecretStr | None = None

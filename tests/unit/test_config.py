@@ -88,10 +88,16 @@ def test_invalid_settings(field, value):
 def test_safe_summary():
     fields = [key for key in Settings.model_fields if key.endswith(("_api_key", "_app_secret"))]
     values = dict.fromkeys(fields, "private-marker")
-    settings = Settings(_env_file=None, openai_base_url="private-marker", **values)
-    assert len(fields) == 7
+    settings = Settings(
+        _env_file=None,
+        openai_base_url="private-marker",
+        supplier_catalog_path="private-marker.csv",
+        **values,
+    )
+    assert len(fields) == 9
     assert all(isinstance(getattr(settings, field), SecretStr) for field in fields)
     summary = settings.safe_summary()
+    assert not set(summary).intersection(fields + ["supplier_catalog_path"])
     assert summary["default_currency"] == "USD"
     assert "private-marker" not in str(summary)
 
