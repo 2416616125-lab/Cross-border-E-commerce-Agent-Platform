@@ -6,13 +6,20 @@ from unittest import TestCase
 from jun_commerce.domain.ads_operations import (
     AdDimension,
     AdTrafficFact,
+    BusinessModel,
+    BusinessModelConstraints,
     DrilldownFilter,
+    ExperimentDesignInput,
     FunnelDiagnosticStage,
     aggregate_single_group,
     diagnose_funnel,
     drilldown_anomaly,
     filter_dimension_facts,
+    recommend_by_business_model,
+    validate_and_build_experiment,
 )
+from jun_commerce.domain.shared.control_plane import Role
+from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.repositories.ads_operations_memory import (
     InMemoryAdTrafficRepository,
 )
@@ -205,3 +212,100 @@ class TestDiagnosis(TestCase):
                     self.assertIs(direction.is_causal_conclusion, False)
                     with self.assertRaises(ValueError):
                         replace(direction, is_causal_conclusion=True)
+
+
+def _design():
+    return ExperimentDesignInput(
+        experiment_id="exp1",
+        store_id="store",
+        campaign_id="campaign",
+        target_object="sku",
+        start_date=DAY,
+        end_date=DAY,
+        traffic_or_audience_condition="新客",
+        current_baseline="竞价 20 分",
+        primary_variables=(" ", " 竞价 "),
+        change_description="降至 18 分",
+        primary_metric="转化率",
+        guardrail_metrics=("订单量",),
+        budget_cap=Money(10000, "CNY"),
+        currency="CNY",
+        attribution_window_days=7,
+        stop_line="订单量下降",
+        owner="运营主管",
+        rollback_action="恢复 20 分",
+        requested_by_role=Role.ADS_OPERATOR,
+    )
+
+
+class TestBusinessModels(TestCase):
+    def test_distinct_objectives_and_constraints(self):
+        metrics = aggregate_single_group([replace(FACT, clicks=20)], observation_cutoff=CUTOFF)
+        limits = BusinessModelConstraints(Decimal("0.25"), 2, 15, Decimal("0.4"))
+        decisions = [
+            recommend_by_business_model(model, metrics, constraints=limits)
+            for model in BusinessModel
+        ]
+        for field in ("objective_summary", "goal_difference_explanation", "decision_framework"):
+            self.assertEqual(len({getattr(d, field) for d in decisions}), 3)
+        for decision in decisions:
+            self.assertIs(decision.uses_uniform_acos_threshold, False)
+            with self.assertRaises(ValueError):
+                replace(decision, uses_uniform_acos_threshold=True)
+        trial, boutique, brand = decisions
+        self.assertIn("小额试投", trial.objective_summary)
+        self.assertIn("预算上限", "".join(trial.cautions))
+        self.assertIn("断货", "".join(boutique.cautions))
+        self.assertIn("0.25", "".join(boutique.cautions))
+        self.assertIn("控制流量", "".join(boutique.recommended_actions))
+        self.assertIn("非品牌词", brand.objective_summary)
+        self.assertIn("0.4", "".join(brand.recommended_actions))
+
+    def test_invalid_constraints(self):
+        for changes in (
+            {"brand_search_share": Decimal("NaN")},
+            {"pre_ad_contribution_margin": Decimal("-1")},
+            {"inventory_cover_days": -1},
+            {"restock_eta_days": True},
+        ):
+            with self.subTest(changes=changes), self.assertRaises((TypeError, ValueError)):
+                BusinessModelConstraints(**changes)
+
+
+class TestExperiment(TestCase):
+    def test_acc_036(self):
+        item = validate_and_build_experiment(_design())
+        self.assertEqual(item.primary_variable, "竞价")
+        self.assertEqual(item.observation_window_days, 1)
+        self.assertEqual(item.stop_line, "订单量下降")
+        self.assertEqual(item.rollback_action, "恢复 20 分")
+        self.assertIn("大促、断货", item.interference_notes[-1])
+        notes = ("大促", "断货")
+        extended = validate_and_build_experiment(
+            replace(_design(), end_date=CUTOFF, interference_notes=notes)
+        )
+        self.assertEqual(extended.observation_window_days, 19)
+        self.assertEqual(extended.interference_notes, notes + item.interference_notes)
+
+    def test_exactly_one_variable(self):
+        for values in ((), (" ",), ("竞价", "预算")):
+            with self.assertRaisesRegex(ValueError, "single primary variable required"):
+                validate_and_build_experiment(replace(_design(), primary_variables=values))
+
+    def test_invalid_design(self):
+        for changes in (
+            {"stop_line": " "},
+            {"rollback_action": ""},
+            {"owner": ""},
+            {"budget_cap": None},
+            {"budget_cap": Money(0, "CNY")},
+            {"budget_cap": Money(1, "USD")},
+            {"currency": None},
+            {"attribution_window_days": None},
+            {"attribution_window_days": 0},
+            {"start_date": CUTOFF},
+            {"guardrail_metrics": ()},
+            {"guardrail_metrics": ("x", " ")},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_and_build_experiment(replace(_design(), **changes))

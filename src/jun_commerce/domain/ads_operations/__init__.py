@@ -16,19 +16,35 @@ from .models import (
 )
 from .p1_operations import (
     AdDimension,
+    BusinessModel,
+    BusinessModelConstraints,
+    BusinessModelDecision,
     DiagnosticDirection,
     DimensionBreakdownRow,
     DrilldownFilter,
     DrilldownResult,
+    ExperimentDesignInput,
     FunnelDiagnosis,
     FunnelDiagnosticStage,
+    SingleVariableExperiment,
+    build_experiment_control_plane_intent,
     diagnose_funnel,
     drilldown_anomaly,
     filter_dimension_facts,
+    recommend_by_business_model,
+    validate_and_build_experiment,
 )
 from .ports import AdTrafficRepository
 
 __all__ = [
+    "BusinessModel",
+    "BusinessModelConstraints",
+    "BusinessModelDecision",
+    "ExperimentDesignInput",
+    "SingleVariableExperiment",
+    "recommend_by_business_model",
+    "validate_and_build_experiment",
+    "build_experiment_control_plane_intent",
     "AdAdjustmentProposal",
     "AdAdjustmentType",
     "AdDimension",

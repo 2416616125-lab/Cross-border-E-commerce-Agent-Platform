@@ -7,6 +7,7 @@ from jun_commerce.application import AdsOperationsService
 from jun_commerce.domain.ads_operations import (
     AdAdjustmentType,
     AdTrafficFact,
+    ExperimentDesignInput,
     aggregate_single_group,
     group_and_aggregate_funnel,
 )
@@ -20,6 +21,7 @@ from jun_commerce.domain.shared.control_plane import (
     PolicyVersion,
     Role,
 )
+from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
 from jun_commerce.infrastructure.repositories import (
     InMemoryAdTrafficRepository,
@@ -178,4 +180,75 @@ def test_service_public_methods_exclude_external_writes():
         for name in dir(AdsOperationsService)
         if not name.startswith("_") and callable(getattr(AdsOperationsService, name))
     }
-    assert methods == {"analyze_funnel", "evaluate_search_term_guard", "propose_adjustment"}
+    assert methods == {
+        "analyze_funnel",
+        "evaluate_search_term_guard",
+        "propose_adjustment",
+        "design_experiment",
+        "read_dimension_facts",
+        "drilldown_anomaly",
+        "diagnose_funnel",
+        "recommend_by_business_model",
+    }
+
+
+def _design():
+    return ExperimentDesignInput(
+        experiment_id="exp1",
+        store_id="store",
+        campaign_id="campaign",
+        target_object="sku",
+        start_date=CUTOFF,
+        end_date=CUTOFF,
+        traffic_or_audience_condition="新客",
+        current_baseline="竞价 20 分",
+        primary_variables=(" ", " 竞价 "),
+        change_description="降至 18 分",
+        primary_metric="转化率",
+        guardrail_metrics=("订单量",),
+        budget_cap=Money(10000, "CNY"),
+        currency="CNY",
+        attribution_window_days=7,
+        stop_line="订单量下降",
+        owner="运营主管",
+        rollback_action="恢复 20 分",
+        requested_by_role=Role.ADS_OPERATOR,
+    )
+
+
+@pytest.mark.parametrize("role", [Role.VIEWER, Role.BUYER])
+def test_experiment_permissions(role):
+    service, plane = _service()
+    with pytest.raises(PermissionDenied):
+        service.design_experiment(replace(_design(), requested_by_role=role), idempotency_key="exp")
+    assert len(plane.ledger) == 0
+
+
+def test_approved_experiment_remains_manual():
+    service, plane = _service()
+    result = service.design_experiment(_design(), idempotency_key="exp")
+    for changes in ({"approval_required": False}, {"execution_mode": "auto_execute"}):
+        with pytest.raises(ValueError):
+            replace(result.experiment, **changes)
+    with pytest.raises(ValueError):
+        replace(result, executed_externally=True)
+    plane.approve_request(result.approval_id, Role.APPROVER_MANAGER)
+    replay = service.design_experiment(_design(), idempotency_key="exp")
+    assert replay.approval_state is ApprovalState.APPROVED
+    assert replay.executed_externally is False
+    assert replay.approval_id == result.approval_id
+    assert len(plane.ledger) == 1
+
+
+def test_invalid_experiment_never_evaluated():
+    service, plane = _service()
+    for changes in ({"currency": None}, {"attribution_window_days": None}):
+        with pytest.raises(ValueError, match=StopReason.MISSING_ATTRIBUTION_OR_CURRENCY.value):
+            service.design_experiment(replace(_design(), **changes), idempotency_key="exp")
+    with pytest.raises(ValueError, match="single primary variable required"):
+        service.design_experiment(
+            replace(_design(), primary_variables=("竞价", "预算")), idempotency_key="exp"
+        )
+    with pytest.raises(ValueError):
+        service.design_experiment(_design(), idempotency_key=" ")
+    assert len(plane.ledger) == 0

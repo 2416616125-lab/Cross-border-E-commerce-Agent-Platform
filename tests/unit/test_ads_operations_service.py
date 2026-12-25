@@ -1,11 +1,20 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from threading import Barrier
 
 import pytest
 
 from jun_commerce.application import AdProposalSubmission, AdsOperationsService
-from jun_commerce.domain.ads_operations import AdAdjustmentType, AdGroupKey, AdTrafficFact
+from jun_commerce.domain.ads_operations import (
+    AdAdjustmentType,
+    AdDimension,
+    AdGroupKey,
+    AdTrafficFact,
+    BusinessModel,
+    ExperimentDesignInput,
+)
 from jun_commerce.domain.shared.control_plane import (
     ActionType,
     ApprovalState,
@@ -248,3 +257,121 @@ def test_offline_draft_forbids_external_execution():
     assert result.status_note == "仅生成待审批建议单，未执行外部广告修改"
     with pytest.raises(ValueError):
         replace(result, executed_externally=True)
+
+
+def _design():
+    return ExperimentDesignInput(
+        experiment_id="exp1",
+        store_id="store",
+        campaign_id="campaign",
+        target_object="sku",
+        start_date=DAY,
+        end_date=DAY,
+        traffic_or_audience_condition="新客",
+        current_baseline="竞价 20 分",
+        primary_variables=(" ", " 竞价 "),
+        change_description="降至 18 分",
+        primary_metric="转化率",
+        guardrail_metrics=("订单量",),
+        budget_cap=Money(10000, "CNY"),
+        currency="CNY",
+        attribution_window_days=7,
+        stop_line="订单量下降",
+        owner="运营主管",
+        rollback_action="恢复 20 分",
+        requested_by_role=Role.ADS_OPERATOR,
+    )
+
+
+def test_dimension_to_business_decision():
+    row = replace(ROW, search_term="shoes")
+    service = AdsOperationsService(
+        InMemoryAdTrafficRepository(
+            [row, replace(row, fact_id="b", currency="CNY"), replace(row, fact_id="c", sku="other")]
+        )
+    )
+    scope = dict(
+        dimension=AdDimension.SEARCH_TERMS,
+        campaign_id="campaign",
+        sku="sku",
+        start_date=DAY,
+        end_date=DAY,
+        currency="USD",
+        attribution_window_days=7,
+    )
+    assert service.read_dimension_facts("store", **scope) == (row,)
+    result = service.drilldown_anomaly(
+        "store", observation_cutoff=CUTOFF, min_clicks_for_conclusion=250, **scope
+    )
+    (metrics,) = result.overall.groups
+    assert metrics.fact_count == 1
+    assert result.breakdown_rows[0].dimension_value == "shoes"
+    assert service.diagnose_funnel(metrics).low_sample_or_immature
+    assert (
+        "测款"
+        in service.recommend_by_business_model(
+            BusinessModel.DROPSHIPPING, metrics
+        ).objective_summary
+    )
+
+
+def test_experiment_replay_and_conflicts():
+    plane = make_plane()
+    first, second = [AdsOperationsService(InMemoryAdTrafficRepository(), plane) for _ in range(2)]
+    original = first.design_experiment(_design(), idempotency_key="ad-key")
+    assert original.approval_state is ApprovalState.PENDING
+    assert original.policy_outcome is PolicyOutcome.APPROVAL
+    assert not original.executed_externally and not original.idempotent_replay
+    assert plane.get_approval(original.approval_id).intent_id == "exp1"
+    for changes in (
+        {"budget_cap": Money(2, "CNY")},
+        {"primary_variables": ("预算",)},
+        {"target_object": "other"},
+        {"currency": "USD", "budget_cap": Money(10000, "USD")},
+    ):
+        with pytest.raises(ValueError, match="idempotency_conflict"):
+            second.design_experiment(replace(_design(), **changes), idempotency_key="ad-key")
+    with pytest.raises(ValueError, match="idempotency_conflict"):
+        submit(second)
+    for service in (first, second):
+        replay = service.design_experiment(_design(), idempotency_key="ad-key")
+        assert replay == replace(original, idempotent_replay=True)
+    assert len(plane.ledger) == len(plane._approvals) == 1
+    other = AdsOperationsService(first.traffic_repo, make_plane())
+    proposal = submit(other)
+    assert submit(other) == proposal
+    with pytest.raises(ValueError, match="idempotency_conflict"):
+        other.design_experiment(_design(), idempotency_key="ad-key")
+    assert len(other.control_plane.ledger) == 1
+
+
+def test_failed_evaluation_can_retry():
+    plane = make_plane()
+    service = AdsOperationsService(InMemoryAdTrafficRepository(), plane)
+    design = replace(_design(), currency="USD", budget_cap=Money(100, "USD"))
+    with pytest.raises(CurrencyMismatchError):
+        service.design_experiment(design, idempotency_key="retry")
+    assert len(plane.ledger) == len(plane._approvals) == 0
+    result = service.design_experiment(
+        design, idempotency_key="retry", fx_rate=ExchangeRate(Decimal("7"), DAY, "historical")
+    )
+    assert result.approval_state is ApprovalState.PENDING
+    assert not result.idempotent_replay
+    assert len(plane.ledger) == len(plane._approvals) == 1
+
+
+def test_concurrent_experiment():
+    plane = make_plane()
+    barrier = Barrier(8, timeout=5)
+
+    def worker():
+        service = AdsOperationsService(InMemoryAdTrafficRepository(), plane)
+        barrier.wait()
+        return service.design_experiment(_design(), idempotency_key="race")
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker) for _ in range(8)]
+        results = [f.result(timeout=10) for f in futures]
+    assert sum(not r.idempotent_replay for r in results) == 1
+    assert {r.approval_id for r in results} == {plane.ledger.query()[0].approval_id}
+    assert len(plane.ledger) == len(plane._approvals) == 1
