@@ -10,6 +10,7 @@ from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Mone
 
 from .models import (
     DeductionScopeItem,
+    DeductionStatus,
     DiscrepancyItem,
     DiscrepancyStatus,
     MultiSkuProfitSummary,
@@ -62,6 +63,11 @@ class ReportVersionSnapshot:
             raise ValueError("观察日早于业务日")
         if self.contribution_profit is not None and not isinstance(self.contribution_profit, Money):
             raise TypeError("expected Money")
+        currencies = {i.amount.currency for i in self.deduction_scope if i.amount is not None}
+        if self.contribution_profit is not None:
+            currencies.add(self.contribution_profit.currency)
+        if len(currencies) > 1:
+            raise CurrencyMismatchError("扣费范围与报表币种不一致")
 
 
 @dataclass(frozen=True)
@@ -100,11 +106,28 @@ def refresh_month_end_profit(
         raise ValueError("必须指定不同的新口径版本")
     if new_as_of < prior.as_of:
         raise ValueError("观察日不可倒流")
+    historical_ids: set[str] = set()
+    for item in prior.deduction_scope:
+        if item.item_name.startswith("adjustment:"):
+            key = item.item_name.split(":", 2)[1].strip()
+            if key in historical_ids:
+                raise ValueError(f"历史快照含重复调整编号: {key}")
+            historical_ids.add(key)
+
     entries = tuple(adjustments)
-    if len({a.adjustment_id.strip() for a in entries}) != len(entries):
-        raise ValueError("重复调整编号")
+    batch_ids: set[str] = set()
+    for adj in entries:
+        key = adj.adjustment_id.strip()
+        if ":" in key:
+            raise ValueError("调整编号不能包含分隔符冒号")
+        if key in historical_ids:
+            raise ValueError(f"调整编号已计入历史快照，禁止重复扣减: {adj.adjustment_id}")
+        if key in batch_ids:
+            raise ValueError("重复调整编号")
+        batch_ids.add(key)
     profit = prior.contribution_profit
     currencies = {a.amount_delta.currency for a in entries}
+    currencies.update(i.amount.currency for i in prior.deduction_scope if i.amount is not None)
     if profit is not None:
         currencies.add(profit.currency)
     if len(currencies) > 1:
@@ -124,7 +147,21 @@ def refresh_month_end_profit(
     if any(a.adjustment_type is MonthEndAdjustmentType.REFUND for a in entries):
         summary += "退款不自动冲回已核定净成本。"
     refreshed = replace(
-        prior, caliber_version=version, as_of=new_as_of, contribution_profit=profit, note=summary
+        prior,
+        caliber_version=version,
+        as_of=new_as_of,
+        contribution_profit=profit,
+        note=summary,
+        deduction_scope=prior.deduction_scope
+        + tuple(
+            DeductionScopeItem(
+                item_name=f"adjustment:{adj.adjustment_id}:{adj.adjustment_type.value}",
+                status=DeductionStatus.INCLUDED,
+                amount=adj.amount_delta,
+                note=adj.reason,
+            )
+            for adj in entries
+        ),
     )
     return MonthEndRefreshResult(prior, refreshed, entries, delta, summary)
 
@@ -183,6 +220,7 @@ def render_deterministic_financial_explanation(
     bridge: ProfitBridgeResult | MultiSkuProfitSummary,
     discrepancies: Sequence[DiscrepancyItem] = (),
     evidence_refs: Sequence[str] = (),
+    fx_rate: ExchangeRate | None = None,
 ) -> GroundedFinancialExplanation:
     sales: Money | None
     settlement: Money | None = getattr(bridge, "settlement_amount", None)
@@ -215,9 +253,16 @@ def render_deterministic_financial_explanation(
         ("扣费范围", table),
         ("差异条数", str(len(discrepancies))),
     ]
+    if isinstance(bridge, ProfitBridgeResult):
+        if bridge.stop_reason is not None:
+            fields.append(("停止原因", bridge.stop_reason.value))
+        if bridge.note:
+            fields.append(("原因", bridge.note))
+    elif bridge.missing_or_blocked_reason:
+        fields.append(("原因", bridge.missing_or_blocked_reason))
     hypotheses: tuple[str, ...] = ()
     if discrepancies:
-        top = rank_discrepancies(discrepancies)[0]
+        top = rank_discrepancies(discrepancies, fx_rate=fx_rate)[0]
         fields.extend(
             [
                 ("Top差异编号", _identifier(top)),

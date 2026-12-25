@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 
 from jun_commerce.domain.profit_reconciliation import (
@@ -207,13 +208,22 @@ class ProfitReconciliationService:
         evidence_refs: Sequence[str] = (),
         candidate_text: str | None = None,
     ) -> GroundedFinancialExplanation:
-        bridges = tuple(self._bridge(r) for r in self._order_records(order_nos))
-        bridge = bridges[0] if len(bridges) == 1 else compute_multi_sku_contribution(bridges)
+        records = self._order_records(order_nos)
         discrepancies: tuple[DiscrepancyItem, ...] = ()
+        fx_rate = None
         if period is not None and store_id is not None and as_of is not None:
-            discrepancies = self.reconcile_period(period, store_id, as_of=as_of).discrepancies
+            if any(record.store_id != store_id for record in records):
+                raise ValueError("所选订单与对账店铺不一致")
+            report = self.reconcile_period(period, store_id, as_of=as_of)
+            selected = {record.order_no for record in records}
+            discrepancies = tuple(
+                item for item in report.discrepancies if item.source_order_no in selected
+            )
+            fx_rate = report.fx_rate
+        bridges = tuple(self._bridge(r) for r in records)
+        bridge = bridges[0] if len(bridges) == 1 else compute_multi_sku_contribution(bridges)
         det = render_deterministic_financial_explanation(
-            bridge=bridge, discrepancies=discrepancies, evidence_refs=evidence_refs
+            bridge=bridge, discrepancies=discrepancies, evidence_refs=evidence_refs, fx_rate=fx_rate
         )
         from_llm = candidate_text is None
         if candidate_text is None:
@@ -252,10 +262,63 @@ class ProfitReconciliationService:
         report = self.reconcile_period(
             period, store_id, as_of=as_of, resolution_deadlines=resolution_deadlines
         )
-        return build_evidence_backed_hypotheses(
+        pack = build_evidence_backed_hypotheses(
             subject_id=f"{store_id}:{period}",
             as_of=as_of,
             discrepancies=report.discrepancies,
             fx_rate=report.fx_rate,
             finance_owner=finance_owner,
         )
+        if self.llm is None or not pack.hypotheses:
+            return pack
+
+        evidence = [
+            {
+                "discrepancy_id": h.discrepancy_id,
+                "impact_amount": asdict(h.impact_amount) if h.impact_amount is not None else None,
+                "difference": asdict(item.difference) if item.difference is not None else None,
+                "evidence_sources": item.evidence_sources,
+                "fee_rate_version": item.fee_rate_version,
+                "discrepancy_status": h.discrepancy_status.value,
+                "next_evidence": h.evidence_checklist,
+                "question": h.hypothesis,
+            }
+            for h, item in zip(pack.hypotheses, report.discrepancies, strict=True)
+        ]
+        messages = (
+            LLMMessage(
+                "system",
+                "仅依据所给差异证据按原顺序提出待财务确认的可检验假设和补证据清单，"
+                "禁止推断确定原因、修改数字或执行操作。仅返回 JSON 数组，格式为"
+                '[{"discrepancy_id":"原编号","hypothesis":"待验证假设","evidence_checklist":["证据"]}]',
+            ),
+            LLMMessage("user", json.dumps(evidence, ensure_ascii=False)),
+        )
+        try:
+            content = self.llm.complete(messages, temperature=0.0).content
+        except Exception:
+            return pack
+        try:
+            rows = json.loads(content)
+        except (ValueError, TypeError, RecursionError):
+            return pack
+        if not isinstance(rows, list) or len(rows) != len(pack.hypotheses):
+            return pack
+
+        proposals = []
+        for row, baseline in zip(rows, pack.hypotheses, strict=True):
+            if not isinstance(row, dict) or row.get("discrepancy_id") != baseline.discrepancy_id:
+                return pack
+            hypothesis = row.get("hypothesis")
+            checklist = row.get("evidence_checklist")
+            if not isinstance(hypothesis, str) or not isinstance(checklist, list) or not checklist:
+                return pack
+            for field in (hypothesis, *checklist):
+                if not isinstance(field, str) or not field.strip():
+                    return pack
+                if sanitize_unverified_causal_claims(field)[1]:
+                    return pack
+            proposals.append(
+                replace(baseline, hypothesis=hypothesis, evidence_checklist=tuple(checklist))
+            )
+        return replace(pack, hypotheses=tuple(proposals))

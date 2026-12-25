@@ -1,6 +1,8 @@
+import json
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 
@@ -273,6 +275,61 @@ def test_untrusted_financial_drafts(attack: str, reason: str) -> None:
             flagged_causal_phrases=(attack,) if attack == "由于平台错误" else (),
         )
     assert len(llm.calls) == 1
+
+
+def test_mixed_store_selection_stops_before_llm() -> None:
+    order = load_profit_bridge_cases()["acc_028_classroom_baseline"].order
+    foreign = replace(order, order_no="foreign", store_id="S2")
+    llm = StubLLMAdapter(default_response="跨店汇总")
+    service = replace(
+        build_profit_service_from_golden(),
+        order_repo=InMemoryOrderEconomicsRepository([order, foreign]),
+        llm=llm,
+    )
+    with pytest.raises(ValueError, match="所选订单与对账店铺不一致"):
+        service.explain_financial_result(
+            order_nos=[order.order_no, foreign.order_no],
+            period="2026-01",
+            store_id=order.store_id,
+            as_of=order.as_of,
+        )
+    assert not llm.calls
+
+
+def test_invalid_model_hypotheses_fall_back_as_a_whole() -> None:
+    case = load_reconciliation_cases()["acc_041_missing_fee_rate_pending"]
+    batch = (case.period, case.store_id)
+    service = build_profit_service_from_golden()
+    pack = service.propose_discrepancy_hypotheses(*batch, as_of=case.as_of)
+    rows = [
+        {"discrepancy_id": key, "hypothesis": "是否跨期？", "evidence_checklist": ["结算日期"]}
+        for key in pack.ranked_discrepancy_ids
+    ]
+    invalid = [
+        "invalid JSON",
+        json.dumps(rows[0]),
+        json.dumps(rows[:-1]),
+        json.dumps(rows + rows[:1]),
+    ]
+    for changes in (
+        {"discrepancy_id": "forged"},
+        {"hypothesis": "由于平台错误，出现差异"},
+        {"hypothesis": " "},
+        {"hypothesis": 1},
+        {"evidence_checklist": ["流水", "平台多收费"]},
+        {"evidence_checklist": [" "]},
+        {"evidence_checklist": []},
+        {"evidence_checklist": "流水"},
+    ):
+        invalid.append(json.dumps([*rows[:-1], {**rows[-1], **changes}]))
+    for response in invalid:
+        llm = StubLLMAdapter(default_response=response)
+        modeled = replace(service, llm=llm)
+        assert modeled.propose_discrepancy_hypotheses(*batch, as_of=case.as_of) == pack
+        assert len(llm.calls) == 1
+    with patch.object(llm, "complete", side_effect=RuntimeError) as complete:
+        assert modeled.propose_discrepancy_hypotheses(*batch, as_of=case.as_of) == pack
+        complete.assert_called_once()
 
 
 def test_cannot_forge_refresh_or_hypothesis_permissions() -> None:

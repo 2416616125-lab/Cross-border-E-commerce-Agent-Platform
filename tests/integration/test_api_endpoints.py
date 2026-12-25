@@ -2,6 +2,7 @@ import json
 import logging
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -9,6 +10,7 @@ from threading import Barrier, Event
 from unittest.mock import patch
 
 import pytest
+from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -24,6 +26,9 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
 )
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.ads_operations_golden import load_ads_p1_cases
+from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
+    load_profit_p2_cases,
+)
 from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container
@@ -1079,3 +1084,86 @@ def test_explain_checkpoint_and_scenario(client: TestClient) -> None:
             assert len(plane._approvals) == approvals
             assert plane.ledger.query() == before
             create_po.assert_not_called()
+
+
+def test_profit_month_end_refresh(client: TestClient) -> None:
+    path = "/api/v1/profit/month-end-refresh"
+    case = load_profit_p2_cases().month_end_refresh_case
+    body = jsonable_encoder(
+        {
+            "prior": case.prior,
+            "adjustments": case.adjustments,
+            "new_caliber_version": case.new_caliber_version,
+            "new_as_of": case.new_as_of,
+        }
+    )
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["prior_snapshot"] == body["prior"]
+    assert result["adjustments"] == body["adjustments"]
+    assert result["profit_delta"] == asdict(case.expected_delta)
+    assert result["refreshed_snapshot"]["contribution_profit"] == asdict(case.expected_profit)
+    assert result["prior_snapshot_preserved"] is True and result["silent_overwrite"] is False
+    assert result["refund_auto_reversed_net_cost"] is False
+    assert client.post(path, json={**body, "silent_overwrite": True}).status_code == 422
+    assert client.post(path, json={**body, "new_as_of": "2026-01-30"}).status_code == 422
+    fee = next(i for i in body["prior"]["deduction_scope"] if i["item_name"] == "履约费")
+    fee["amount"]["currency"] = "CNY"
+    assert client.post(path, json=body).status_code == 422
+    fee["amount"]["currency"] = "USD"
+    amount = body["adjustments"][0]["amount_delta"]
+    amount["currency"] = "CNY"
+    assert client.post(path, json=body).status_code == 422
+    amount["currency"] = "USD"
+    amount["silent_overwrite"] = True
+    assert client.post(path, json=body).status_code == 422
+
+
+def test_profit_explain(client: TestClient) -> None:
+    path = "/api/v1/profit/explain"
+    case = load_profit_p2_cases().financial_explanation_case
+    body = jsonable_encoder(
+        {
+            "order_nos": [case.order_no],
+            "period": case.period,
+            "store_id": case.store_id,
+            "as_of": case.as_of,
+            "evidence_refs": case.evidence_refs,
+        }
+    )
+    baseline = client.post(path, json=body).json()
+    assert client.post(path, json={**body, "store_id": "S2"}).status_code == 422
+    assert case.top_fact in baseline["summary"] and case.profit_fact in baseline["summary"]
+    assert baseline["evidence_refs"] == body["evidence_refs"] and "_fields" not in baseline
+    body["candidate_text"] = case.causal_phrase + baseline["summary"]
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["used_fallback"] and not result["used_llm"]
+    assert result["fallback_reason"] == "unverified_causal_claim"
+    assert result["flagged_causal_phrases"] == [case.causal_phrase]
+    assert result["summary"] == baseline["summary"]
+    assert client.post(path, json={**body, "verified_facts": []}).status_code == 422
+
+
+def test_profit_hypotheses(client: TestClient) -> None:
+    path = "/api/v1/profit/hypotheses"
+    case = load_profit_p2_cases().evidence_hypotheses_case
+    body = {
+        "period": case.period,
+        "store_id": case.store_id,
+        "as_of": case.as_of.isoformat(),
+        "finance_owner": case.finance_owner,
+    }
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["subject_id"] == f"{case.store_id}:{case.period}"
+    assert result["as_of"] == body["as_of"]
+    assert result["ranked_discrepancy_ids"] == list(case.ranked_discrepancy_ids)
+    assert result["hypotheses"][0]["evidence_checklist"] == list(case.evidence_checklist)
+    assert result["finance_confirmation_required"] is True
+    for field in ("dispute_auto_filed", "ledger_modified", "refund_altered"):
+        assert result[field] is False
+        assert client.post(path, json={**body, field: True}).status_code == 422

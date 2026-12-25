@@ -28,6 +28,10 @@ from jun_commerce.domain.product_research.models import (
     PipelineStage,
 )
 from jun_commerce.domain.profit_reconciliation import FeeDisputeInput
+from jun_commerce.domain.profit_reconciliation.p2_governance import (
+    EvidenceBackedHypothesisPack,
+    MonthEndRefreshResult,
+)
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.control_plane import (
@@ -446,6 +450,24 @@ def create_app(
             )
             for r in c.control_plane.ledger.query()
         ]
+
+    @api.post("/api/v1/profit/month-end-refresh")
+    def month_end_refresh(body: s.MonthEndRefreshRequest) -> MonthEndRefreshResult:
+        return c.profit_service.refresh_month_end_report(
+            prior=body.prior.to_domain(),
+            adjustments=tuple(a.to_domain() for a in body.adjustments),
+            new_caliber_version=body.new_caliber_version,
+            new_as_of=body.new_as_of,
+        )
+
+    @api.post("/api/v1/profit/explain")
+    def explain_profit(body: s.FinancialExplanationRequest) -> s.FinancialExplanationResponse:
+        result = c.profit_service.explain_financial_result(**body.model_dump())
+        return s.FinancialExplanationResponse.model_validate(result)
+
+    @api.post("/api/v1/profit/hypotheses")
+    def profit_hypotheses(body: s.DiscrepancyHypothesesRequest) -> EvidenceBackedHypothesisPack:
+        return c.profit_service.propose_discrepancy_hypotheses(**body.model_dump())
 
     @api.post("/api/v1/profit/bridge")
     def bridge(body: s.ProfitBridgeRequest) -> s.ProfitBridgeResponse:

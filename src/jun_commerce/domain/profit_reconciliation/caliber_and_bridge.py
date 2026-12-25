@@ -52,6 +52,7 @@ def convert_cny_cost_to_usd(
 
 @dataclass(frozen=True)
 class SettlementProfitBridge(ProfitBridgeResult):
+    exact_cost_cents_ratio: tuple[int, int] | None = None
     settlement_amount: Money | None = None
 
 
@@ -135,6 +136,7 @@ def compute_profit_bridge(
         notes.append("净销售非正，无法计算贡献率")
 
     return SettlementProfitBridge(
+        exact_cost_cents_ratio=cost_ratio,
         settlement_amount=record.settlement_amount,
         order_no=record.order_no,
         sku_key=record.sku_key,
@@ -341,13 +343,11 @@ def profit_from_cents(numerator: int, denominator: int, currency: str) -> Money:
     return Money.from_decimal(amount, currency)
 
 
-def _sum_profit_cents(bridges: Sequence[ProfitBridgeResult]) -> tuple[int, int]:
+def _sum_cents(ratios: Sequence[tuple[int, int]]) -> tuple[int, int]:
     total_num, total_den = 0, 1
-    for bridge in bridges:
-        assert bridge.contribution_profit is not None
-        num, den = bridge.exact_profit_cents_ratio or (bridge.contribution_profit.cents, 1)
+    for num, den in ratios:
         if den == 0:
-            raise ZeroDivisionError("贡献利润分母不能为零")
+            raise ZeroDivisionError("金额分母不能为零")
         if den < 0:
             num, den = -num, -den
         # 按最小公倍数通分，每次累加后约分，保留精确分币数。
@@ -396,13 +396,27 @@ def compute_multi_sku_contribution(
         settlement = _complete_total(
             [getattr(b, "settlement_amount", None) for b in bridges], currency
         )
-        cost = _complete_total([b.cogs_usd for b in bridges], currency)
+        cost_ratios = [
+            getattr(b, "exact_cost_cents_ratio", None) or (b.cogs_usd.cents, 1)
+            for b in bridges
+            if b.cogs_usd is not None and b.cogs_usd.currency == currency
+        ]
+        if len(cost_ratios) == len(bridges):
+            num, den = _sum_cents(cost_ratios)
+            cents = (2 * abs(num) + den) // (2 * den)
+            cost = Money(cents if num >= 0 else -cents, currency)
         if all(b.net_sales is not None for b in bridges):
             net = sum((b.net_sales for b in bridges), Money(0, currency))
         if incomplete:
             reasons.append("部分 SKU 缺少净销售、成本、费用或历史汇率，无法合计贡献利润")
         elif net is not None:
-            exact_ratio = _sum_profit_cents(bridges)
+            exact_ratio = _sum_cents(
+                [
+                    b.exact_profit_cents_ratio or (b.contribution_profit.cents, 1)
+                    for b in bridges
+                    if b.contribution_profit is not None
+                ]
+            )
             profit = profit_from_cents(*exact_ratio, currency)
             if net.cents <= 0:
                 reasons.append("合计净销售非正，无法计算贡献率")

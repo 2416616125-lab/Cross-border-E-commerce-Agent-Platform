@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 from unittest import TestCase
 from unittest.mock import patch
 
 from jun_commerce.application import ProfitReconciliationService
 from jun_commerce.domain.profit_reconciliation import (
+    DeductionScopeItem,
+    DeductionStatus,
     DiscrepancyItem,
     DiscrepancyStatus,
     EvidenceCompleteness,
@@ -22,12 +26,13 @@ from jun_commerce.domain.profit_reconciliation import (
     sanitize_unverified_causal_claims,
     verify_financial_explanation_grounding,
 )
-from jun_commerce.domain.shared import CurrencyMismatchError, Money
+from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money
 from jun_commerce.infrastructure.llm import StubLLMAdapter
 from jun_commerce.infrastructure.repositories import (
     InMemoryExchangeRateRepository,
     InMemoryOrderEconomicsRepository,
     InMemorySettlementRepository,
+    build_profit_service_from_golden,
     load_reconciliation_cases,
 )
 
@@ -59,6 +64,9 @@ PRIOR = ReportVersionSnapshot(
     "v1", DAY, DAY, "O1", BRIDGE.contribution_profit, BRIDGE.deduction_scope.items
 )
 REFUND = MonthEndAdjustment("R", MonthEndAdjustmentType.REFUND, usd(-123), "退款", END)
+REFUND_ITEM = DeductionScopeItem(
+    "adjustment:R:refund", DeductionStatus.INCLUDED, usd(-123), note="退款"
+)
 ITEM = DiscrepancyItem(
     source_order_no="O1",
     source_record_ids=("A",),
@@ -80,6 +88,39 @@ ITEM = DiscrepancyItem(
 
 
 class TestMonthEnd(TestCase):
+    def test_cross_version_adjustment_replay(self):
+        refund = replace(REFUND, adjustment_id="R1", amount_delta=usd(-2051))
+        fee = MonthEndAdjustment(
+            "F1", MonthEndAdjustmentType.FEE_ADJUSTMENT, usd(-350), "补扣", END
+        )
+        v2 = refresh_month_end_profit(
+            PRIOR, [refund, fee], new_caliber_version="v2", new_as_of=END
+        ).refreshed_snapshot
+        self.assertEqual(v2.contribution_profit, usd(27599))
+        for entries in ([refund, fee], [fee], [replace(refund, adjustment_id=" R1 ")]):
+            with self.assertRaisesRegex(ValueError, "调整编号已计入历史快照"):
+                refresh_month_end_profit(v2, entries, new_caliber_version="v3", new_as_of=END)
+        duplicate = replace(v2, deduction_scope=v2.deduction_scope + (v2.deduction_scope[-1],))
+        with self.assertRaisesRegex(ValueError, "历史快照含重复调整编号"):
+            refresh_month_end_profit(duplicate, [], new_caliber_version="v3", new_as_of=END)
+        with self.assertRaisesRegex(ValueError, "分隔符"):
+            refresh_month_end_profit(
+                v2, [replace(fee, adjustment_id="F2:x")], new_caliber_version="v3", new_as_of=END
+            )
+        v3 = refresh_month_end_profit(
+            v2, [replace(fee, adjustment_id="F2")], new_caliber_version="v3", new_as_of=END
+        ).refreshed_snapshot
+        self.assertEqual(v3.contribution_profit, usd(27249))
+        self.assertEqual(v3.deduction_scope[:-1], v2.deduction_scope)
+        self.assertEqual(
+            [i.item_name for i in v3.deduction_scope if i.item_name.startswith("adjustment:")],
+            [
+                "adjustment:R1:refund",
+                "adjustment:F1:fee_adjustment",
+                "adjustment:F2:fee_adjustment",
+            ],
+        )
+
     def test_signed_adjustments_preserve_snapshot_and_cost(self):
         fee = MonthEndAdjustment("F", MonthEndAdjustmentType.FEE_ADJUSTMENT, usd(20), "返费", END)
         result = refresh_month_end_profit(
@@ -89,7 +130,14 @@ class TestMonthEnd(TestCase):
         self.assertEqual(PRIOR.contribution_profit, usd(30000))
         self.assertEqual(result.refreshed_snapshot.contribution_profit, usd(29897))
         self.assertEqual(result.profit_delta, usd(-103))
-        self.assertEqual(result.refreshed_snapshot.deduction_scope, PRIOR.deduction_scope)
+        self.assertEqual(result.prior_snapshot.deduction_scope, BRIDGE.deduction_scope.items)
+        fee_item = DeductionScopeItem(
+            "adjustment:F:fee_adjustment", DeductionStatus.INCLUDED, usd(20), note="返费"
+        )
+        self.assertEqual(
+            result.refreshed_snapshot.deduction_scope,
+            PRIOR.deduction_scope + (REFUND_ITEM, fee_item),
+        )
         for text in ("v1", "v2", str(DAY), str(END), "退款不自动冲回已核定净成本"):
             self.assertIn(text, result.change_summary)
         for key in (
@@ -118,6 +166,26 @@ class TestMonthEnd(TestCase):
                 new_as_of=END,
             )
 
+    def test_snapshot_currency_with_and_without_profit(self):
+        scope = tuple(
+            replace(item, amount=Money(8000, "CNY"))
+            if item.item_name == "fulfillment_fee"
+            else item
+            for item in PRIOR.deduction_scope
+        )
+        for profit in (PRIOR.contribution_profit, None):
+            with self.assertRaises(CurrencyMismatchError):
+                replace(PRIOR, contribution_profit=profit, deduction_scope=scope)
+        with self.assertRaises(CurrencyMismatchError):
+            replace(PRIOR, deduction_scope=(scope[4],))
+        with self.assertRaises(CurrencyMismatchError):
+            refresh_month_end_profit(
+                replace(PRIOR, contribution_profit=None),
+                [replace(REFUND, amount_delta=Money(-123, "CNY"))],
+                new_caliber_version="v2",
+                new_as_of=END,
+            )
+
     def test_unknown_profit(self):
         missing = compute_profit_bridge(replace(ORDER, cogs_usd=None))
         prior = replace(
@@ -126,7 +194,9 @@ class TestMonthEnd(TestCase):
         result = refresh_month_end_profit(prior, [REFUND], new_caliber_version="v2", new_as_of=END)
         self.assertIsNone(result.profit_delta)
         self.assertIsNone(result.refreshed_snapshot.contribution_profit)
-        self.assertEqual(result.refreshed_snapshot.deduction_scope, prior.deduction_scope)
+        self.assertEqual(
+            result.refreshed_snapshot.deduction_scope, prior.deduction_scope + (REFUND_ITEM,)
+        )
 
 
 class TestFinancialExplanation(TestCase):
@@ -252,8 +322,36 @@ class TestProfitGovernanceService(TestCase):
                 caliber_version="v2",
                 as_of=END,
                 contribution_profit=usd(29877),
+                deduction_scope=PRIOR.deduction_scope + (REFUND_ITEM,),
                 note=result.change_summary,
             ),
+        )
+
+    def test_missing_fx_explained(self):
+        result = build_profit_service_from_golden().explain_financial_result(order_nos=["P3"])
+        self.assertIn("停止原因：missing_fx", result.summary)
+        self.assertIn("missing_fx", result.verified_facts)
+        self.assertIn("fx_source", result.summary)
+        self.assertTrue(any("fx_date" in fact for fact in result.verified_facts))
+
+    def test_exact_multi_sku_cost(self):
+        first = replace(
+            ORDER,
+            cogs_usd=None,
+            cogs_cny=Money(140000, "CNY"),
+            fx_rate=ExchangeRate(Decimal("6.5"), DAY, "historical"),
+        )
+        second = replace(first, order_no="O2", sku_key="K2")
+        service = replace(
+            self.service, order_repo=InMemoryOrderEconomicsRepository([first, second])
+        )
+        result = service.explain_financial_result(order_nos=["O1", "O2"])
+        self.assertIn("售出成本：430.77 USD", result.summary)
+        self.assertIn("贡献利润：569.23 USD", result.summary)
+        summary = service.compute_multi_sku_profit(["O1", "O2"])
+        self.assertEqual(
+            summary.total_net_sales - summary.cogs_usd - usd(24000) - usd(16000) - usd(30000),
+            summary.total_contribution_profit,
         )
 
     def test_single_and_multi_line_baselines(self):
@@ -305,10 +403,12 @@ class TestProfitGovernanceService(TestCase):
                 amount=usd(amount),
                 currency="USD",
             )
-            for key, amount in (("small", 100), ("large", 500))
+            for key, amount in (("O1", 100), ("large", 500))
         ]
         service = replace(
-            self.service, settlement_repo=InMemorySettlementRepository({batch: lines})
+            self.service,
+            order_repo=InMemoryOrderEconomicsRepository([replace(ORDER, store_id=case.store_id)]),
+            settlement_repo=InMemorySettlementRepository({batch: lines}),
         )
         report = service.reconcile_period(*batch, as_of=case.as_of)
         result = service.explain_financial_result(
@@ -317,7 +417,7 @@ class TestProfitGovernanceService(TestCase):
         self.assertEqual(
             result,
             render_deterministic_financial_explanation(
-                bridge=BRIDGE, discrepancies=report.discrepancies
+                bridge=BRIDGE, discrepancies=[report.discrepancies[1]]
             ),
         )
         pack = service.propose_discrepancy_hypotheses(
@@ -328,3 +428,34 @@ class TestProfitGovernanceService(TestCase):
         for hypothesis, item in zip(pack.hypotheses, report.discrepancies, strict=True):
             self.assertIn(item.next_evidence, hypothesis.evidence_checklist)
             self.assertEqual(hypothesis.finance_owner, "复核员")
+
+        rows = [
+            {
+                "discrepancy_id": key,
+                "hypothesis": f"待验证：{key} 的结算流水是否跨期？",
+                "evidence_checklist": ["核对结算日期", "补充下期流水"],
+            }
+            for key in pack.ranked_discrepancy_ids
+        ]
+        llm = StubLLMAdapter(responses=[json.dumps(rows), json.dumps(rows[::-1])])
+        modeled = replace(service, llm=llm)
+        result = modeled.propose_discrepancy_hypotheses(
+            *batch, as_of=case.as_of, finance_owner="复核员"
+        )
+        expected = tuple(
+            replace(
+                h, hypothesis=row["hypothesis"], evidence_checklist=tuple(row["evidence_checklist"])
+            )
+            for h, row in zip(pack.hypotheses, rows, strict=True)
+        )
+        self.assertEqual(result, replace(pack, hypotheses=expected))
+        self.assertEqual(llm.calls[0].temperature, 0.0)
+        evidence = json.loads(llm.calls[0].messages[-1].content)
+        self.assertEqual(tuple(e["discrepancy_id"] for e in evidence), pack.ranked_discrepancy_ids)
+        self.assertEqual([e["impact_amount"]["cents"] for e in evidence], [500, 100])
+        self.assertEqual(
+            modeled.propose_discrepancy_hypotheses(
+                *batch, as_of=case.as_of, finance_owner="复核员"
+            ),
+            pack,
+        )

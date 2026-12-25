@@ -10,7 +10,9 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictBool,
+    StrictInt,
     StringConstraints,
+    model_validator,
 )
 
 from jun_commerce.domain.ads_operations import (
@@ -21,6 +23,12 @@ from jun_commerce.domain.ads_operations import (
     FunnelDiagnosis,
 )
 from jun_commerce.domain.product_research.models import Marketplace
+from jun_commerce.domain.profit_reconciliation.models import DeductionScopeItem, DeductionStatus
+from jun_commerce.domain.profit_reconciliation.p2_governance import (
+    MonthEndAdjustment,
+    MonthEndAdjustmentType,
+    ReportVersionSnapshot,
+)
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
 from jun_commerce.domain.shared.control_plane import (
@@ -576,3 +584,108 @@ class ExplainScenarioRequest(RequestModel):
     sku: Text | None = None
     as_of: date | None = None
     idempotency_key: Text | None = None
+
+
+class ReportMoney(RequestModel):
+    cents: StrictInt
+    currency: Text
+
+    def to_domain(self) -> Money:
+        return Money(self.cents, self.currency)
+
+
+class ReportDeduction(RequestModel):
+    item_name: Text
+    status: DeductionStatus
+    amount: ReportMoney | None = None
+    source: str = ""
+    note: str = ""
+
+    def to_domain(self) -> DeductionScopeItem:
+        return DeductionScopeItem(
+            self.item_name,
+            self.status,
+            self.amount.to_domain() if self.amount else None,
+            self.source,
+            self.note,
+        )
+
+
+class ReportSnapshotRequest(RequestModel):
+    caliber_version: Text
+    business_date: date
+    as_of: date
+    scope_id: Text
+    contribution_profit: ReportMoney | None
+    deduction_scope: list[ReportDeduction] = Field(min_length=1)
+    note: str = ""
+
+    def to_domain(self) -> ReportVersionSnapshot:
+        return ReportVersionSnapshot(
+            self.caliber_version,
+            self.business_date,
+            self.as_of,
+            self.scope_id,
+            self.contribution_profit.to_domain() if self.contribution_profit else None,
+            tuple(item.to_domain() for item in self.deduction_scope),
+            self.note,
+        )
+
+
+class ReportAdjustmentRequest(RequestModel):
+    adjustment_id: Text
+    adjustment_type: MonthEndAdjustmentType
+    amount_delta: ReportMoney
+    reason: Text
+    effective_date: date
+
+    def to_domain(self) -> MonthEndAdjustment:
+        return MonthEndAdjustment(
+            self.adjustment_id,
+            self.adjustment_type,
+            self.amount_delta.to_domain(),
+            self.reason,
+            self.effective_date,
+        )
+
+
+class MonthEndRefreshRequest(RequestModel):
+    prior: ReportSnapshotRequest
+    adjustments: list[ReportAdjustmentRequest]
+    new_caliber_version: Text
+    new_as_of: date
+
+
+class FinancialExplanationRequest(RequestModel):
+    order_nos: list[Text] = Field(min_length=1)
+    period: Text | None = None
+    store_id: Text | None = None
+    as_of: date | None = None
+    evidence_refs: list[Text] = Field(default_factory=list)
+    candidate_text: str | None = None
+
+    @model_validator(mode="after")
+    def check_period(self) -> "FinancialExplanationRequest":
+        if (self.period, self.store_id, self.as_of).count(None) not in (0, 3):
+            raise ValueError("对账期间、店铺和观察日须一并提供")
+        return self
+
+
+class FinancialExplanationResponse(Projection):
+    subject_id: str
+    summary: str
+    verified_facts: tuple[str, ...]
+    unverified_hypotheses: tuple[str, ...]
+    flagged_causal_phrases: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    used_llm: bool
+    used_fallback: bool
+    fallback_reason: str | None
+
+
+class DiscrepancyHypothesesRequest(RequestModel):
+    period: Text
+    store_id: Text
+    as_of: date
+    resolution_deadlines: dict[Text, date] | None = None
+    finance_owner: Text = "财务负责人"
