@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     cs_sft_lora_adapter_path: Path | None = None
 
     erp_mode: Literal["stub", "http"] = "stub"
+    research_data_mode: Literal["golden", "http"] = "golden"
     erp_base_url: str | None = None
     erp_app_id: str | None = None
     erp_app_secret: SecretStr | None = None
@@ -89,6 +90,7 @@ class Settings(BaseSettings):
                 "deepseek_model",
                 "openai_model",
                 "erp_mode",
+                "research_data_mode",
                 "erp_safety_days",
                 "erp_budget_cny",
                 "erp_demo_as_of",

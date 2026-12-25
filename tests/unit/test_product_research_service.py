@@ -36,7 +36,10 @@ from jun_commerce.domain.shared.ports import LLMResponse
 from jun_commerce.infrastructure.llm import StubLLMAdapter
 from jun_commerce.infrastructure.scrapers import (
     InMemoryResearchDataProvider,
+    ResearchTTLCache,
     is_anti_bot_html,
+    load_golden_research_provider,
+    load_golden_research_scenarios,
     marketplace_currency,
     parse_amazon_crawler_record,
     parse_amazon_price,
@@ -1359,3 +1362,72 @@ class ParserTests(TestCase):
             setter("lamp", US, [], updated_at=offset)
             self.assertIs(getter("lamp", US)[2].tzinfo, UTC)
             self.assertEqual(getter("lamp", US)[2], NOW)
+
+
+class ResearchPipelineTests(TestCase):
+    def setUp(self):
+        self.provider = p = load_golden_research_provider()
+        self.service = ProductResearchService(p, p, p, p, cache=ResearchTTLCache())
+        self.scenarios = load_golden_research_scenarios().scenarios
+
+    def run_case(self, case):
+        params = {"timeframe": case.timeframe}
+        if case.profit:
+            params["fee_schedule_version"] = case.profit.version
+        return self.service.run_full_pipeline(
+            case.keyword,
+            case.marketplace,
+            additional_params=params,
+            profit_input=case.profit.inputs if case.profit else None,
+        )
+
+    def test_acc_002_006_all_stages_and_cache(self):
+        p = self.provider
+        p.fetch_market_listings = Mock(wraps=p.fetch_market_listings)
+        p.fetch_reviews = Mock(wraps=p.fetch_reviews)
+        run = self.run_case(self.scenarios[0])
+        results = run.stage_results
+        self.assertEqual(tuple(results), PIPELINE_STAGE_ORDER)
+        self.assertTrue(all(isinstance(r, ToolResult) and not r.error for r in results.values()))
+        self.assertTrue(results[PipelineStage.CATEGORY].data.nodes)
+        asins = results[PipelineStage.COMPETITOR].data.asins
+        p.fetch_reviews.assert_called_once_with(asins, US, 100)
+        review = results[PipelineStage.REVIEW].data["analysis"]
+        self.assertEqual((review.asins, review.total_reviews), (asins, 5))
+        self.assertTrue(results[PipelineStage.KEYWORD].data.keywords)
+        offers = results[PipelineStage.SUPPLIER].data.offers
+        self.assertEqual([o.unit_price.cents for o in offers], [520, 630, 850])
+        score = results[PipelineStage.SCORE].data
+        expected = sum(score.dimension_scores[k] * weight for k, weight in score.weights.items())
+        self.assertEqual(score.total_score, expected.quantize(Decimal(".01")))
+        self.assertTrue(score.grade and score.recommended_action)
+        again = self.run_case(self.scenarios[0])
+        self.assertTrue(all(r.cached for r in again.stage_results.values()))
+        p.fetch_market_listings.assert_called_once()
+        self.assertEqual(self.service.cache_stats()["hits"], 9)
+        self.assertEqual(self.service.clear_cache(), 9)
+
+    def test_acc_002_007_cached_stops(self):
+        for case, count in zip(self.scenarios[1:], (2, 7, 7), strict=True):
+            for _ in range(2):
+                self.assertEqual(self.run_case(case).executed_stages, PIPELINE_STAGE_ORDER[:count])
+
+    def test_single_tools_and_keyword_fallback(self):
+        self.provider.errors["keyword"] = TimeoutError()
+        for query in (
+            "category",
+            "review asins=B0GOLD0000",
+            "keyword lamp",
+            "supplier ergonomic wireless mouse",
+            "score lamp demand=80 trend=80 competition=80 profit=80 supply_chain=80",
+        ):
+            result = self.service.handle_query(query).tool_result
+            self.assertIsNotNone(result, query)
+            self.assertTrue(self.service.handle_query(query).tool_result.cached)
+            if result.tool_name == "keyword":
+                self.assertTrue(result.data.used_fallback and result.data.keywords)
+                self.assertEqual(result.confidence, Confidence.LOW)
+            if result.tool_name == "score":
+                self.assertEqual(result.data.total_score, Decimal(80))
+                self.assertEqual(result.data.grade.value, "A")
+                self.assertEqual(result.data.recommended_action.value, "go")
