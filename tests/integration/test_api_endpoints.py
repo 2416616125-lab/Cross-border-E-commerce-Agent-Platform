@@ -157,10 +157,13 @@ def test_single_tool_projection(client: TestClient) -> None:
 def test_private_inquiry_and_stateless_stub(headers: dict[str, str]) -> None:
     app = create_app()
     contacts = ("sample+case@example.test", "13800138000", "12345678901234567890")
+    contacts += ("１３８\u3000１２３４\u3000５６７８", "１３８－１２３４－５６７８")
     contacts += ("138－1234－5678", "010－88886666", "wx_case88", "幸福路88号")
     message = (
         "退货咨询 " + "，".join(contacts[:-2]) + "，微信：wx_case88，收货地址：上海市幸福路88号"
     )
+    message += "；微信号是：case_111，微信号为：case_222，QQ号是：54321"
+    contacts += ("case_111", "case_222", "54321", "１２３４")
     with TestClient(app) as client:
         for _ in range(3):
             assert client.post(CHAT, json={"query": TREND}).status_code == 200

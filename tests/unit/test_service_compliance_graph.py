@@ -86,23 +86,28 @@ def test_only_redacted_history_reaches_checkpoints() -> None:
         build_service_compliance_from_golden(), checkpointer=saver
     )
     messages = (
-        "咨询 138－1234－5678，微信：buyer_987",
+        "咨询 138－1234－5678，微信号是：buyer_987",
+        "１３８\u3000１２３４\u3000５６７８，微信号为：hidden_123",
         "test@example.org 收货地址：杭州市西湖区文一路9号",
     )
     for message in messages:
         state = runner.invoke(
             message,
-            session_id="multi",
+            session_id="session@example.org",
             api_key="key-cs-agent",
             as_of=load_golden_service_cases().as_of,
             draft_text="private-draft",
         )
     assert state.conversation_history == tuple(map(redact_pii, messages))
-    snapshots = list(saver.list({"configurable": {"thread_id": "multi"}}))
+    assert len(saver.storage) == 1
+    assert "session@example.org" not in repr(saver.storage.keys())
+    snapshots = list(saver.list(None))
     assert snapshots
     for private in (
         "138－1234",
         "buyer_987",
+        "１２３４",
+        "hidden_123",
         "example.org",
         "文一路",
         "private-draft",
@@ -115,6 +120,11 @@ def test_only_redacted_history_reaches_checkpoints() -> None:
 @pytest.mark.parametrize(
     "contact",
     [
+        "１３８－１２３４－５６７８",
+        "１３８\u3000１２３４\u3000５６７８",
+        "微信号为：buyer_987",
+        "微信号是：buyer_987",
+        "QQ 号 是 ： 12345",
         "138-1234-5678",
         "+86 138 1234 5678",
         "010－88886666",
@@ -148,3 +158,27 @@ def test_single_hop_and_separate_threads() -> None:
         assert state.retrieval_trace and state.retrieval_trace.hop_count == 1
         assert state.handoff_reason == "no_applicable_rules"
     assert store.search.call_count == 2
+
+
+def test_demo_history_scoped_to_server_role_and_key() -> None:
+    resolver = Mock()
+    resolver.resolve_role.side_effect = {
+        "first": Role.CS_AGENT,
+        "second": Role.CS_AGENT,
+        "third": Role.ADMIN,
+    }.__getitem__
+    service = replace(build_service_compliance_from_golden(), api_key_resolver=resolver)
+    saver = MemorySaver()
+    runner = ServiceComplianceGraphRunner(service, checkpointer=saver)
+    for key in ("first", "second", "third"):
+        message = f"冒烟 {key}"
+        state = runner.invoke(
+            message,
+            session_id="demo",
+            api_key=key,
+            claimed_role="admin",
+            as_of=load_golden_service_cases().as_of,
+        )
+        assert state.conversation_history == (message,)
+    assert len(saver.storage) == 3
+    assert {key.split(":")[0] for key in saver.storage} == {Role.CS_AGENT.value, Role.ADMIN.value}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from datetime import date
+from hashlib import sha256
 from typing import Annotated
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -194,6 +195,10 @@ class ServiceComplianceGraphRunner:
         conversation_history: tuple[str, ...] = (),
         limit: int = 5,
     ) -> ServiceWorkflowState:
+        actor_role = self._service.api_key_resolver.resolve_role(api_key)
+        fingerprint = sha256(api_key.encode()).hexdigest()
+        digest = sha256(f"{fingerprint}:{session_id}".encode()).hexdigest()
+        thread_id = f"{actor_role.value}:{digest}"
         turn = _Turn(
             ServiceWorkflowState(session_id, (), raw_message, as_of, region, category, order_no),
             api_key,
@@ -211,7 +216,7 @@ class ServiceComplianceGraphRunner:
             _Checkpoint(
                 redacted_history=(*history, redact_pii(raw_message)), stop=False, retry=False
             ),
-            config={"configurable": {"thread_id": session_id}},
+            config={"configurable": {"thread_id": thread_id}},
             context=turn,
         )
         return turn.state
