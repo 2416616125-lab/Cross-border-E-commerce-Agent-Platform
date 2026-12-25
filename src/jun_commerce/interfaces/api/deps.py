@@ -32,8 +32,10 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
 from jun_commerce.infrastructure.llm.openai_compatible import build_llm_adapter
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.ads_operations_golden import (
+    build_ads_p1_service_from_golden,
     build_ads_service_from_golden,
     load_ad_traffic_cases,
+    load_ads_p1_cases,
 )
 from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
     build_profit_service_from_golden,
@@ -199,6 +201,15 @@ def build_default_container(
         )
         for name, data in load_ad_traffic_cases().items()
     }
+    p1 = load_ads_p1_cases()
+    for name, p1_case in p1.scenarios().items():
+        if name in ads:
+            raise ValueError("Duplicate ads scenario")
+        ads[name] = AdsScenario(
+            build_ads_p1_service_from_golden(name, plane, cases=p1),
+            p1_case.store_id,
+            p1_case.observation_cutoff,
+        )
     knowledge = load_golden_service_cases()
     erp = (
         build_erp_adapter(

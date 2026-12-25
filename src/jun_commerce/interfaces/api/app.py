@@ -15,6 +15,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from jun_commerce.application import ServiceComplianceGraphRunner
+from jun_commerce.application.ads_operations_service import ExperimentSubmission
+from jun_commerce.domain.ads_operations import (
+    BusinessModelConstraints,
+    BusinessModelDecision,
+    DrilldownResult,
+    FunnelAggregationResult,
+)
 from jun_commerce.domain.product_research.models import (
     PIPELINE_STAGE_ORDER,
     PipelineRunResult,
@@ -37,6 +44,7 @@ from jun_commerce.logging import redact_pii
 from . import schemas as s
 from .deps import (
     DEFAULT_ADS_CASE,
+    AdsScenario,
     AppContainer,
     ConcurrencyLimitExceeded,
     SupplyScenario,
@@ -223,7 +231,7 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    def supply_role(key: str | None) -> Role:
+    def authenticated_role(key: str | None) -> Role:
         if not key:
             raise PermissionDenied("Missing credential")
         return c.api_key_resolver.resolve_role(key)
@@ -242,7 +250,7 @@ def create_app(
     def start_run(
         body: s.SupplyChainReplenishRequest, key: KeyHeader = None
     ) -> s.SupplyChainRunResponse:
-        role = supply_role(key)
+        role = authenticated_role(key)
         case = supply_scenario(body)
         checkpoint = case.service.run_end_to_end(
             case.sku,
@@ -257,7 +265,7 @@ def create_app(
         run_id: str, body: s.SupplyChainResumeRequest | None = None, key: KeyHeader = None
     ) -> s.SupplyChainRunResponse:
         checkpoint = c.supply_chain_service.resume_run(
-            run_id, actor_role=supply_role(key), as_of=body.as_of if body else None
+            run_id, actor_role=authenticated_role(key), as_of=body.as_of if body else None
         )
         return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
 
@@ -265,7 +273,7 @@ def create_app(
     def decide_approval(
         approval_id: str, body: s.ApprovalDecisionRequest, key: KeyHeader = None
     ) -> s.ApprovalDecisionResponse:
-        role = supply_role(key)
+        role = authenticated_role(key)
         RBACGuard.require(role, body.decision)
         service = c.supply_chain_service
         try:
@@ -302,7 +310,7 @@ def create_app(
     def replenish(
         body: s.SupplyChainReplenishRequest, key: KeyHeader = None
     ) -> s.SupplyChainReplenishResponse:
-        actor_role = supply_role(key)
+        actor_role = authenticated_role(key)
         case = supply_scenario(body)
         service = (
             c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
@@ -400,6 +408,73 @@ def create_app(
             campaign_id=body.campaign_id,
         )
         return s.AdsFunnelResponse.model_validate(result)
+
+    def ads_scenario(name: str) -> AdsScenario:
+        case = c.ads_cases.get(name)
+        if case is None:
+            raise ValueError("Unknown ads scenario")
+        return case
+
+    @api.post("/api/v1/ads/drilldown")
+    def drilldown(body: s.AdsDrilldownRequest) -> DrilldownResult:
+        case = ads_scenario(body.case_id)
+        return case.service.drilldown_anomaly(
+            body.store_id or case.store_id,
+            campaign_id=body.campaign_id,
+            dimension=body.dimension,
+            observation_cutoff=body.observation_cutoff or case.cutoff,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            sku=body.sku,
+            attribution_window_days=body.attribution_window_days,
+            currency=body.currency,
+        )
+
+    def ads_metrics(body: s.AdsFunnelRequest) -> tuple[AdsScenario, FunnelAggregationResult]:
+        case = ads_scenario(body.case_id or DEFAULT_ADS_CASE)
+        if body.start_date and body.end_date and body.start_date > body.end_date:
+            raise ValueError("Invalid date range")
+        return case, case.service.analyze_funnel(
+            body.store_id or case.store_id,
+            observation_cutoff=body.observation_cutoff or case.cutoff,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            campaign_id=body.campaign_id,
+        )
+
+    @api.post("/api/v1/ads/diagnose")
+    def diagnose(body: s.AdsFunnelRequest) -> s.AdsDiagnosisResponse:
+        case, result = ads_metrics(body)
+        return s.AdsDiagnosisResponse(
+            groups=[case.service.diagnose_funnel(group) for group in result.groups],
+            blocked_records=[s.BlockedRecord.model_validate(r) for r in result.blocked_records],
+            is_partial=result.is_partial,
+        )
+
+    @api.post("/api/v1/ads/mode-decision")
+    def mode_decision(body: s.AdsModeRequest) -> BusinessModelDecision:
+        case, result = ads_metrics(body)
+        if result.is_partial or len(result.groups) != 1:
+            raise ValueError("Expected one complete currency and attribution group")
+        return case.service.recommend_by_business_model(
+            body.business_model,
+            result.groups[0],
+            constraints=BusinessModelConstraints(
+                body.pre_ad_contribution_margin,
+                body.inventory_cover_days,
+                body.restock_eta_days,
+                body.brand_search_share,
+            ),
+        )
+
+    @api.post("/api/v1/ads/experiments")
+    def experiment(body: s.AdsExperimentRequest, key: KeyHeader = None) -> ExperimentSubmission:
+        role = authenticated_role(key)
+        if role not in (Role.ADS_OPERATOR, Role.PLANNER, Role.ADMIN):
+            raise PermissionDenied("ad_adjustment")
+        return c.ads_service.design_experiment(
+            body.design(role), idempotency_key=body.idempotency_key
+        )
 
     @api.post("/api/v1/service/inquiry")
     def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:

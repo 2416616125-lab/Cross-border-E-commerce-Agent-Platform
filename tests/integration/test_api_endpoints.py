@@ -21,6 +21,7 @@ from jun_commerce.infrastructure.erp import ERPStubAdapter
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
+from jun_commerce.infrastructure.repositories.ads_operations_golden import load_ads_p1_cases
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container
 
@@ -509,3 +510,160 @@ def test_profit_dispute(client: TestClient) -> None:
     assert ready["fee_schedule_version"] == "v1"
     assert ready["difference"] == "2.00"
     assert all(ready[key] == value for key, value in body.items())
+
+
+ADS = "/api/v1/ads/"
+
+
+def test_ads_drilldown(client: TestClient):
+    path = ADS + "drilldown"
+    assert client.post(path, json={"dimension": "keywords"}).status_code == 422
+    for dimension, values in (
+        ("keywords", {None, "desk lamp"}),
+        ("search-terms", {"led desk lamp", "reading light"}),
+        ("placement", {"top", "detail"}),
+    ):
+        body = {
+            "campaign_id": "campaign-A",
+            "dimension": dimension,
+            "store_id": "store-A",
+            "observation_cutoff": "2026-01-20",
+            "sku": "SKU-A",
+            "currency": "USD",
+            "attribution_window_days": 7,
+        }
+        response = client.post(path, json=body)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["applied_filter"]["sku"] == "SKU-A"
+        assert "campaign-A" in result["filter_preservation_note"]
+        assert {r["dimension_value"] for r in result["breakdown_rows"]} == values
+        assert result["skipped_missing_dimension_count"] == (0 if dimension == "keywords" else 1)
+        assert result["overall"]["groups"][0]["fact_count"] == (3 if dimension == "keywords" else 2)
+
+
+def test_ads_diagnose(client: TestClient):
+    path = ADS + "diagnose"
+    result = client.post(path, json={"case_id": "no_conversion"}).json()
+    (group,) = result["groups"]
+    assert "conversion_low" in {d["stage"] for d in group["directions"]}
+    for d in group["directions"]:
+        assert d["next_data_checklist"] and d["is_causal_conclusion"] is False
+    result = client.post(path, json={"case_id": "drilldown_anomaly_case"}).json()
+    assert result["is_partial"] and len(result["blocked_records"]) == 2
+    assert len(result["groups"]) == 3
+
+
+def test_ads_mode_decision(client: TestClient):
+    decisions = []
+    for model, goal in (
+        ("dropshipping", "小额试投"),
+        ("boutique", "贡献利润"),
+        ("brand", "非品牌词"),
+    ):
+        body = {
+            "business_model": model,
+            "case_id": "immature",
+            "pre_ad_contribution_margin": "0.28",
+            "inventory_cover_days": 4,
+            "restock_eta_days": 12,
+            "brand_search_share": "0.37",
+        }
+        result = client.post(ADS + "mode-decision", json=body).json()
+        assert result["uses_uniform_acos_threshold"] is False
+        assert goal in result["objective_summary"]
+        decisions.append(result)
+    assert len({d["goal_difference_explanation"] for d in decisions}) == 3
+    assert len({tuple(d["recommended_actions"]) for d in decisions}) == 3
+    assert "0.28" in "".join(decisions[1]["cautions"])
+    assert "断货" in "".join(decisions[1]["cautions"])
+
+
+def _experiment_body():
+    case = load_ads_p1_cases().acc_036_single_variable_experiment
+    data = case.model_dump(mode="json")
+    design = data["design"]
+    design.pop("requested_by_role")
+    return {**design, "idempotency_key": case.idempotency_key}
+
+
+def test_ads_experiment_auth_and_validation(client: TestClient):
+    path = ADS + "experiments"
+    body = _experiment_body()
+    for key in (None, "invalid", "viewer-key", "buyer-key"):
+        headers = {"X-API-Key": key} if key else {}
+        assert client.post(path, json=body, headers=headers).status_code == 403
+    for invalid in (
+        {"requested_by_role": "admin"},
+        {"executed_externally": True},
+        {"approval_required": False},
+        {"primary_variables": ["竞价", "预算"]},
+        {"budget_cap": {"cents": True, "currency": "CNY"}},
+        {"budget_cap": {**body["budget_cap"], "approval_required": False}},
+    ):
+        assert client.post(path, json={**body, **invalid}, headers=PLANNER).status_code == 422
+    assert len(client.app.state.container.control_plane.ledger) == 0
+
+
+def test_ads_experiment_replay_and_conflict(client: TestClient):
+    path = ADS + "experiments"
+    body = _experiment_body()
+    created = client.post(path, json=body, headers=PLANNER).json()
+    assert created["approval_state"] == "pending" and created["policy_outcome"] == "approval"
+    assert created["approval_id"] and created["idempotent_replay"] is False
+    assert created["executed_externally"] is False
+    item = created["experiment"]
+    assert item["budget_cap"] == body["budget_cap"] and item["approval_required"]
+    assert item["primary_variable"] == "竞价" and item["requested_by_role"] == "planner"
+    replay = client.post(path, json=body, headers=PLANNER).json()
+    assert replay["approval_id"] == created["approval_id"] and replay["idempotent_replay"]
+    assert replay["executed_externally"] is False
+    changed = {**body, "budget_cap": {"cents": 10100, "currency": "CNY"}}
+    assert client.post(path, json=changed, headers=PLANNER).status_code == 422
+    case = load_ads_p1_cases().acc_036_single_variable_experiment
+    container = client.app.state.container
+    service = container.ads_cases["drilldown_anomaly_case"].service
+    direct = service.design_experiment(case.design, idempotency_key=case.idempotency_key)
+    assert direct.idempotent_replay and direct.approval_id == created["approval_id"]
+    assert len(container.control_plane.ledger) == 1
+
+
+@pytest.mark.parametrize("role", [Role.ADS_OPERATOR, Role.ADMIN])
+def test_ads_experiment_server_roles(client: TestClient, role: Role):
+    resolver = client.app.state.container.api_key_resolver
+    with patch.object(resolver, "resolve_role", return_value=role):
+        result = client.post(ADS + "experiments", json=_experiment_body(), headers=PLANNER)
+    assert result.status_code == 200
+    assert result.json()["experiment"]["requested_by_role"] == role.value
+
+
+def test_ads_mode_rejects_mixed_or_partial_funnels(client: TestClient):
+    for case_id in ("drilldown_anomaly_case", "acc_035_grouping_and_blocking"):
+        response = client.post(
+            ADS + "mode-decision", json={"business_model": "brand", "case_id": case_id}
+        )
+        assert response.status_code == 422
+
+
+def test_ads_experiment_retry_and_concurrent_replay(client: TestClient):
+    path = ADS + "experiments"
+    body = _experiment_body()
+    # 缺少历史汇率时必须停止，纠正币种后的同键请求仍可提交。
+    unsupported = {**body, "currency": "USD", "budget_cap": {"cents": 10000, "currency": "USD"}}
+    assert client.post(path, json=unsupported, headers=PLANNER).status_code == 422
+    plane = client.app.state.container.control_plane
+    assert len(plane.ledger) == 0
+    barrier = Barrier(2)
+
+    def submit():
+        barrier.wait(timeout=5)
+        response = client.post(path, json=body, headers=PLANNER)
+        assert response.status_code == 200
+        return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(submit) for _ in range(2)]
+        results = [f.result(timeout=10) for f in futures]
+    assert {r["idempotent_replay"] for r in results} == {True, False}
+    assert len({r["approval_id"] for r in results}) == len(plane.ledger) == 1
+    assert all(r["executed_externally"] is False for r in results)
