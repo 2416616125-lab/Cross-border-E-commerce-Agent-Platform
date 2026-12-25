@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 from jun_commerce.application import ServiceComplianceService
+from jun_commerce.domain import service_compliance as sc
 from jun_commerce.domain.service_compliance import (
     CitationClaim,
     KnowledgeRule,
@@ -335,3 +336,312 @@ class TestServiceCompliance(TestCase):
         self.assertTrue(low.low_sample_warning)
         self.assertFalse(low.quality_defect_concluded)
         self.assertEqual(app.calculate_return_rate("丙", 1, None).return_rate_display, "未知")
+
+
+class P1ServiceTests(TestCase):
+    def test_domain_methods(self) -> None:
+        app = service(RULE)
+        row = sc.ReturnDetailRecord("id", "sku", "A", "M", "B", "US", 1, "偏小")
+        report = app.analyze_return_root_cause(
+            (row,),
+            dimension=sc.ReturnSliceDimension.SIZE,
+            fulfilled_by_slice={"M": 50},
+            window_label="本月",
+        )
+        assert report.slices[0].return_rate.return_rate == Decimal("0.02")
+        doc = sc.RawKnowledgeDocument(
+            "id",
+            "手册",
+            "交易",
+            "支付",
+            "v1",
+            RuleStatus.PUBLISHED,
+            DAY,
+            DAY,
+            "US",
+            "3C",
+            (Role.CS_AGENT,),
+            "适用范围",
+            (RULE.text,),
+        )
+        assert RULE.text in app.chunk_knowledge_document(doc)[0].text
+        assert app.resolve_rule_conflicts((RULE,), as_of=DAY).resolved
+        case = sc.ApparelSizingCaseInput(
+            "sku", "A", "M", 50, 1, "v1", "40cm", "v2", False, True, ("偏小",), "本月"
+        )
+        assert app.evaluate_apparel_sizing(case).requires_ops_approval
+
+    def test_acc038(self) -> None:
+        facts = sc.OrderFactSnapshot("1", "耳机", DAY, "签收")
+        result = service(RULE, PRIVATE).generate_customer_draft(
+            "paid_cents",
+            order_facts=facts,
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            claimed_role="admin",
+        )
+        assert result.status is sc.DraftStatus.READY_TO_SEND and result.claims == (CLAIM,)
+        assert result.citation_results[0].passed and result.commitment_result.compliant
+        first = replace(RULE, text="退货必须审核")
+        other = replace(first, rule_id="b", text="退货无需审核")
+        blocked = service(first, other).generate_customer_draft(
+            "退货",
+            order_facts=facts,
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            limit=1,
+        )
+        assert blocked.handoff_reason == "rule_conflict"
+
+    def test_incomplete_catalog_before_all_downstream_calls(self) -> None:
+        store, rewriter, llm = Mock(), Mock(), Mock()
+        app = replace(
+            service(),
+            knowledge_store=store,
+            query_rewriter=rewriter,
+            llm=llm,
+            safety_catalog=StaticSafetyKeywordCatalog(("漏液",), (), ()),
+        )
+        for signal in ("过热", "发热", "FIRE", "漏液", "爆炸", "冒烟"):
+            result = app.generate_customer_draft(
+                signal,
+                order_facts=sc.OrderFactSnapshot("1", "充电器", DAY, "签收"),
+                api_key="staff",
+                as_of=DAY,
+            )
+            assert result.handoff_reason == "safety_escalation" and not result.claims
+            state = app.handle_customer_inquiry(
+                signal, session_id="repeat", api_key="staff", as_of=DAY
+            )
+            assert state.handoff_reason == "safety_escalation" and state.retrieval_trace is None
+        assert not store.mock_calls and not rewriter.mock_calls and not llm.mock_calls
+
+    def test_cross_section_deadlines_before_limit(self) -> None:
+        first = replace(RULE, title="退货期限", section="2.1", text="退货期限为7天")
+        second = replace(first, rule_id="second", section="2.2", text="退货期限为30天")
+        app = service(first, second)
+        trace = app.search_knowledge(
+            "退货", api_key="staff", as_of=DAY, region="US", category="3C", limit=1
+        )
+        assert len(trace.hits) == 1 and trace.rule_conflicts
+        for rule in (first, second):
+            assert rule.text in trace.rule_conflicts[0] and rule.section in trace.rule_conflicts[0]
+        draft = app.generate_customer_draft(
+            "退货",
+            order_facts=sc.OrderFactSnapshot("1", "耳机", DAY, "签收"),
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            limit=1,
+        )
+        assert draft.handoff_reason == "rule_conflict" and not draft.claims
+        report = app.run_compliance_precheck(
+            product_name="退货",
+            product_features=(),
+            requirement_specs=(),
+            submitted_materials=(),
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            limit=1,
+        )
+        assert report.status is sc.CompliancePrecheckStatus.CONFLICT_BLOCKED
+
+    def test_return_period_conflict_before_limit(self) -> None:
+        first = replace(RULE, title="退货期限", text="退货期限为7天")
+        second = replace(first, rule_id="second", text="退货期限为30天")
+        for version in ("v1", "unknown"):
+            app = service(first, replace(second, version=version))
+            draft = app.generate_customer_draft(
+                "退货期限",
+                order_facts=sc.OrderFactSnapshot("1", "耳机", DAY, "签收"),
+                api_key="staff",
+                as_of=DAY,
+                region="US",
+                category="3C",
+                limit=1,
+            )
+            assert draft.status is sc.DraftStatus.HANDOFF_REQUIRED
+            assert draft.handoff_reason == "rule_conflict"
+            report = app.run_compliance_precheck(
+                product_name="退货期限",
+                product_features=(),
+                requirement_specs=(),
+                submitted_materials=(),
+                api_key="staff",
+                as_of=DAY,
+                region="US",
+                category="3C",
+                limit=1,
+            )
+            assert report.status is sc.CompliancePrecheckStatus.CONFLICT_BLOCKED
+        trace = service(first, replace(second, title="换货期限")).search_knowledge(
+            "退货期限", api_key="staff", as_of=DAY, region="US", category="3C"
+        )
+        assert len(trace.hits) == 2 and not trace.rule_conflicts
+
+        latest = replace(second, version="v2")
+        app = service(first, latest)
+        trace = app.search_knowledge(
+            first.text, api_key="staff", as_of=DAY, region="US", category="3C", limit=1
+        )
+        assert not trace.rule_conflicts
+        assert trace.filtered_out_rule_ids.count(first.rule_id) == 1
+        assert [hit.rule for hit in trace.hits] == [latest]
+        draft = app.generate_customer_draft(
+            first.text,
+            order_facts=sc.OrderFactSnapshot("1", "耳机", DAY, "签收"),
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            limit=1,
+        )
+        assert draft.status is sc.DraftStatus.READY_TO_SEND
+        assert [claim.quoted_text for claim in draft.claims] == [latest.text]
+        assert latest.text in draft.draft_text and "7天" not in draft.draft_text
+
+    def test_unrelated_hit_is_insufficient(self) -> None:
+        result = service(RULE).run_compliance_precheck(
+            product_name="paid_cents",
+            product_features=("射频",),
+            region="US",
+            category="3C",
+            api_key="staff",
+            as_of=DAY,
+            requirement_specs=(sc.ComplianceRequirementSpec("FCC", ("US",), ("3C",)),),
+            submitted_materials=(sc.ComplianceMaterial("FCC", "报告"),),
+        )
+        assert result.status is sc.CompliancePrecheckStatus.INSUFFICIENT
+        assert "缺少匹配" in result.applicability_notes[0]
+
+    def test_acc039(self) -> None:
+        rule = replace(RULE, text="射频合规 FCC", title="合规")
+        spec = sc.ComplianceRequirementSpec("FCC", ("US",), ("3C",), ("射频",), source=rule.source)
+        for status in (RuleStatus.PUBLISHED, RuleStatus.DRAFT, RuleStatus.WITHDRAWN, None):
+            result = service(replace(rule, status=status)).run_compliance_precheck(
+                product_name="耳机",
+                product_features=("射频",),
+                region="US",
+                category="3C",
+                api_key="staff",
+                as_of=DAY,
+                requirement_specs=(spec,),
+                submitted_materials=(sc.ComplianceMaterial("FCC", "证据"),),
+            )
+            expected = (
+                sc.CompliancePrecheckStatus.PENDING_HUMAN_REVIEW
+                if status is RuleStatus.PUBLISHED
+                else sc.CompliancePrecheckStatus.INSUFFICIENT
+            )
+            assert result.status is expected and not result.certification_passed_declared
+
+
+class ReturnConstraintTests(TestCase):
+    def test_constraints_before_ranking(self) -> None:
+        from jun_commerce.infrastructure.repositories.service_compliance_golden import (
+            load_service_p1_cases,
+        )
+
+        cases = load_service_p1_cases()
+        self.check_pairs(cases.as_of, cases.rule_conflict_cases.constraint_rules)
+
+    def check_pairs(self, day: date, rules: tuple[KnowledgeRule, ...]) -> None:
+        by_id = {r.rule_id: r for r in rules}
+        for left, right, count in (
+            ("both", "swapped", 2),
+            ("cap", "cap20", 1),
+            ("apply", "ship", 0),
+            ("both", "apply", 0),
+            ("both", "late", 1),
+            ("apply", "hours", 0),
+            ("apply", "work", 1),
+            ("cap", "decimal", 0),
+        ):
+            for annotated in (False, True):
+                pair = (by_id[left], replace(by_id[right], section="2.2"))
+                if not annotated:
+                    pair = tuple(replace(r, constraints=()) for r in pair)
+                for ordered in (pair, pair[::-1]):
+                    app = service(*ordered)
+                    for limit in (1, 5):
+                        with self.subTest(
+                            left=left,
+                            right=right,
+                            annotated=annotated,
+                            limit=limit,
+                            first=ordered[0].rule_id,
+                        ):
+                            trace = app.search_knowledge(
+                                "退货",
+                                api_key="staff",
+                                as_of=day,
+                                region="US",
+                                category="electronics",
+                                limit=limit,
+                            )
+                            assert len(trace.hits) == min(limit, 2)
+                            assert len(trace.rule_conflicts) == count
+                            for problem in trace.rule_conflicts:
+                                for r in pair:
+                                    assert f"{r.source}/{r.section}/{r.version} {r.text}" in problem
+                            if count == 2:
+                                assert all(
+                                    any(action in msg for msg in trace.rule_conflicts)
+                                    for action in ("return_application", "return_shipment")
+                                )
+                            draft = app.generate_customer_draft(
+                                "退货",
+                                order_facts=sc.OrderFactSnapshot("1", "耳机", day, "签收"),
+                                api_key="staff",
+                                as_of=day,
+                                region="US",
+                                category="electronics",
+                                limit=limit,
+                            )
+                            if count:
+                                assert draft.handoff_reason == "rule_conflict" and not draft.claims
+                            else:
+                                assert draft.status is sc.DraftStatus.READY_TO_SEND and draft.claims
+                            report = app.run_compliance_precheck(
+                                product_name="退货",
+                                product_features=(),
+                                requirement_specs=(),
+                                submitted_materials=(),
+                                api_key="staff",
+                                as_of=day,
+                                region="US",
+                                category="electronics",
+                                limit=limit,
+                            )
+                            assert (
+                                report.status is sc.CompliancePrecheckStatus.CONFLICT_BLOCKED
+                            ) == bool(count)
+
+    def test_unmatched_new_version_still_retires_old_hit(self) -> None:
+        old = replace(RULE, rule_id="old", title="退货政策", text="旧标记 申请期限为7天")
+        new = replace(old, rule_id="new", version="v2", text="请在30天内申请退货")
+        for pair in ((old, new), (new, old)):
+            app = service(*pair)
+            for limit in (1, 5):
+                trace = app.search_knowledge(
+                    "旧标记", api_key="staff", as_of=DAY, region="US", category="3C", limit=limit
+                )
+                assert not trace.hits and old.rule_id in trace.filtered_out_rule_ids
+                draft = app.generate_customer_draft(
+                    "退货",
+                    order_facts=sc.OrderFactSnapshot("1", "耳机", DAY, "签收"),
+                    api_key="staff",
+                    as_of=DAY,
+                    region="US",
+                    category="3C",
+                    limit=limit,
+                )
+                assert [c.quoted_text for c in draft.claims] == [new.text]
+                assert old.text not in draft.draft_text

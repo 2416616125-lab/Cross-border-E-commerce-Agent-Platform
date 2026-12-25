@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from typing import Protocol, runtime_checkable
@@ -30,6 +31,7 @@ from jun_commerce.domain.service_compliance import (
     triage_three_c_complaint,
     verify_citation_support,
 )
+from jun_commerce.domain.service_compliance import p1_workflows as workflows
 from jun_commerce.domain.service_compliance.knowledge_and_guards import draft_matches_claims
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import StopReason
@@ -111,8 +113,9 @@ class ServiceComplianceService:
         region: str | None,
         category: str | None,
         limit: int,
+        query_type: type[SearchQuery] = SearchQuery,
     ) -> RetrievalTrace:
-        query = SearchQuery(
+        query = query_type(
             rewritten.raw_query,
             rewritten.semantic_query,
             rewritten.exact_identifiers,
@@ -181,7 +184,9 @@ class ServiceComplianceService:
         has_refund_receipt: bool = False,
     ) -> ServiceWorkflowState:
         trace = state.retrieval_trace
-        hits = trace.hits if trace else ()
+        hits = (
+            tuple(h for h in trace.hits if Role.CS_AGENT in h.rule.allowed_roles) if trace else ()
+        )
         rules = tuple(hit.rule for hit in hits)
         results = tuple(verify_citation_support(claim, hits) for claim in claims)
         boundary = check_commitment_boundary(
@@ -268,3 +273,115 @@ class ServiceComplianceService:
         return summarize_after_sales_four_numbers(records)
 
     calculate_return_rate = staticmethod(compute_return_rate)
+
+    analyze_return_root_cause = staticmethod(workflows.analyze_return_root_cause)
+    chunk_knowledge_document = staticmethod(workflows.chunk_knowledge_document)
+    resolve_rule_conflicts = staticmethod(workflows.resolve_rule_conflicts)
+    evaluate_apparel_sizing = staticmethod(workflows.evaluate_apparel_sizing_case)
+
+    def generate_customer_draft(
+        self,
+        raw_message: str,
+        *,
+        order_facts: workflows.OrderFactSnapshot,
+        api_key: str,
+        as_of: date,
+        region: str | None = None,
+        category: str | None = None,
+        model: str = "",
+        batch: str = "",
+        usage_context: str = "",
+        candidate_draft_text: str | None = None,
+        candidate_claims: Sequence[CitationClaim] = (),
+        claimed_role: str | None = None,
+        limit: int = 5,
+    ) -> workflows.CustomerDraftResult:
+        role = self.api_key_resolver.resolve_role(api_key)
+        state = self.node_isolate_and_safety(
+            ServiceWorkflowState(
+                "draft", (), raw_message, as_of, region, category, order_facts.order_no
+            ),
+            model=model,
+            batch=batch,
+            usage_context=usage_context,
+        )
+        if state.handoff_reason:
+            return workflows.customer_handoff(
+                order_facts,
+                raw_message,
+                state.handoff_reason,
+                "立即停止自动建议，升级产品安全负责人。",
+            )
+        trace = self._search(
+            self._rewrite(state.isolated_message),
+            role,
+            as_of,
+            region,
+            category,
+            limit,
+            workflows.CustomerDraftQuery,
+        )
+        if trace.rule_conflicts:
+            return workflows.customer_handoff(
+                order_facts, raw_message, "rule_conflict", "规则存在冲突，请转人工核查适用版本。"
+            )
+        return workflows.compose_grounded_customer_draft(
+            order_facts=order_facts,
+            hits=trace.hits,
+            raw_customer_message=raw_message,
+            as_of=as_of,
+            region=region,
+            category=category,
+            candidate_draft_text=candidate_draft_text,
+            candidate_claims=candidate_claims,
+        )
+
+    def run_compliance_precheck(
+        self,
+        *,
+        product_name: str,
+        product_features: Sequence[str],
+        region: str,
+        category: str,
+        api_key: str,
+        as_of: date,
+        requirement_specs: Sequence[workflows.ComplianceRequirementSpec],
+        submitted_materials: Sequence[workflows.ComplianceMaterial],
+        claimed_role: str | None = None,
+        limit: int = 5,
+    ) -> workflows.CompliancePrecheckReport:
+        query = " ".join(
+            (
+                "合规",
+                product_name,
+                *product_features,
+                *(s.requirement_name for s in requirement_specs),
+            )
+        )
+        trace = self.search_knowledge(
+            query, api_key=api_key, as_of=as_of, region=region, category=category, limit=limit
+        )
+        if trace.rule_conflicts:
+            return workflows.CompliancePrecheckReport(
+                product_name,
+                region,
+                category,
+                as_of,
+                workflows.CompliancePrecheckStatus.CONFLICT_BLOCKED,
+                trace.rule_conflicts,
+                (),
+                (),
+                (),
+                (),
+                summary="规则冲突，停止预审并转人工确认",
+            )
+        return workflows.run_compliance_precheck(
+            product_name=product_name,
+            product_features=product_features,
+            region=region,
+            category=category,
+            as_of=as_of,
+            requirement_specs=requirement_specs if trace.hits else (),
+            submitted_materials=submitted_materials,
+            applicable_rules=tuple(h.rule for h in trace.hits),
+        )

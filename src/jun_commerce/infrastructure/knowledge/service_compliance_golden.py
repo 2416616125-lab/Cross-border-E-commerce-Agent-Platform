@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
 from typing import NoReturn
@@ -15,6 +16,7 @@ from jun_commerce.domain.service_compliance import (
     RMAStage,
     RuleStatus,
 )
+from jun_commerce.domain.service_compliance.models import RuleConstraint
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money
@@ -120,9 +122,28 @@ def _date(value: object) -> date:
     return result
 
 
+def _constraint(raw: object) -> RuleConstraint:
+    row = _row(raw, "action constraint_type normalized_value unit evidence_quote")
+    try:
+        value = Decimal(_text(row["normalized_value"]))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid normalized value") from exc
+    return RuleConstraint(
+        _text(row["action"]),
+        _text(row["constraint_type"]),
+        value,
+        _text(row["unit"]),
+        _text(row["evidence_quote"]),
+    )
+
+
 def _rule(raw: object) -> KnowledgeRule:
+    fields = _row(raw).copy()
+    constraints = fields.pop("constraints", [])
+    if not isinstance(constraints, list):
+        raise ValueError("Expected constraints array")
     r = _row(
-        raw,
+        fields,
         "rule_id source section parent_section chunk_index title text version status "
         "effective_from effective_to region category allowed_roles needs_review "
         "date_expression_note sha256",
@@ -145,6 +166,7 @@ def _rule(raw: object) -> KnowledgeRule:
         category=_text(r["category"]),
         allowed_roles=frozenset(Role(_text(v)) for v in _array(r["allowed_roles"])),
         sha256=digest,
+        constraints=tuple(_constraint(c) for c in constraints),
         parent_section=_text(r["parent_section"]),
         chunk_index=_integer(r["chunk_index"]),
         needs_review=_flag(r["needs_review"]),

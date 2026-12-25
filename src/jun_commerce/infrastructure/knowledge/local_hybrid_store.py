@@ -21,8 +21,10 @@ from jun_commerce.domain.service_compliance import (
     extract_exact_identifiers,
     filter_applicable_rules,
     isolate_customer_message,
+    resolve_rule_conflicts,
     rewrite_query_deterministic,
 )
+from jun_commerce.domain.service_compliance.p1_workflows import CustomerDraftQuery
 from jun_commerce.domain.service_compliance.prompts import build_query_rewrite_system_prompt
 from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
@@ -213,10 +215,46 @@ class LocalHybridKnowledgeStore:
             region=query.region,
             category=query.category,
         )
-        conflicts = detect_unresolved_rule_conflicts(accepted)
+        # 仅命中旧版特有字词时，同主题未命中的有效规则也须参与裁决。
+        topics = {r.title.strip().casefold() for r in accepted}
+        related, _ = filter_applicable_rules(
+            [
+                r
+                for key, r in self._rules.items()
+                if key not in scores and r.title.strip().casefold() in topics
+            ],
+            as_of=query.as_of,
+            actor_role=actor_role,
+            region=query.region,
+            category=query.category,
+        )
+        resolution = resolve_rule_conflicts(
+            (*accepted, *related), as_of=query.as_of, region=query.region, category=query.category
+        )
+        accepted = tuple(r for r in resolution.applicable_rules if r.rule_id in scores)
+        eliminated = (
+            key for step in resolution.steps for key in step.eliminated_rule_ids if key in scores
+        )
+        rejected = tuple(dict.fromkeys((*rejected, *eliminated)))
+        conflicts = tuple(
+            dict.fromkeys(
+                (*detect_unresolved_rule_conflicts(accepted), *resolution.unresolved_conflicts)
+            )
+        )
         exact_set, semantic_set = set(exact), set(semantic)
         hits = []
+        # 单个汉字重叠（如退货与退款）不足以支持对客引用。
+        terms = {word for word in _tokens(query.semantic_query) if len(word) > 1}
         for rule in accepted:
+            if isinstance(query, CustomerDraftQuery):
+                if Role.CS_AGENT not in rule.allowed_roles:
+                    continue
+                if (
+                    terms
+                    and rule.rule_id not in exact_set
+                    and terms.isdisjoint(_tokens(_document(rule)))
+                ):
+                    continue
             key = rule.rule_id
             if key in exact_set:
                 match = (

@@ -3,7 +3,7 @@ import html
 import json
 import logging
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from datetime import date
 from decimal import Decimal
 from enum import Enum
@@ -28,6 +28,7 @@ from jun_commerce.domain.product_research.models import (
     PipelineStage,
 )
 from jun_commerce.domain.profit_reconciliation import FeeDisputeInput
+from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.control_plane import (
     InvalidStateTransitionError,
@@ -39,6 +40,8 @@ from jun_commerce.domain.shared.control_plane import (
 )
 from jun_commerce.domain.supply_chain import PurchaseOrderStateError
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
+from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
+from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
 from jun_commerce.logging import redact_pii
 
 from . import schemas as s
@@ -475,6 +478,93 @@ def create_app(
         return c.ads_service.design_experiment(
             body.design(role), idempotency_key=body.idempotency_key
         )
+
+    def service_credential(key: str | None) -> str:
+        if not key:
+            raise HTTPException(status_code=401, detail="Missing credential")
+        return authenticate(key)
+
+    @api.post("/api/v1/service/returns/root-cause")
+    def root_cause(body: s.RootCauseRequest, key: KeyHeader = None) -> p1.ReturnRootCauseReport:
+        service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            records = [
+                p1.ReturnDetailRecord(
+                    **row.model_dump(exclude={"review_text", "inspection_note"}),
+                    review_text=redact_pii(row.review_text),
+                    inspection_note=redact_pii(row.inspection_note),
+                )
+                for row in body.records
+            ]
+            return c.service_compliance_service.analyze_return_root_cause(
+                records,
+                dimension=body.dimension,
+                fulfilled_by_slice=body.fulfilled_by_slice,
+                window_label=body.window_label,
+                min_fulfilled_sample=body.min_fulfilled_sample,
+            )
+
+    @api.post("/api/v1/service/draft")
+    def customer_draft(
+        body: s.CustomerDraftRequest, key: KeyHeader = None
+    ) -> p1.CustomerDraftResult:
+        credential = service_credential(key)
+        facts = body.order_facts
+        with c.knowledge_limiter.acquire_slot():
+            return c.service_compliance_service.generate_customer_draft(
+                body.message,
+                api_key=credential,
+                as_of=body.as_of or c.knowledge_date,
+                region=body.region or c.region,
+                category=body.category or c.category,
+                model=body.model,
+                batch=body.batch,
+                usage_context=body.usage_context,
+                order_facts=p1.OrderFactSnapshot(
+                    redact_pii(facts.order_no),
+                    redact_pii(facts.item_summary),
+                    facts.purchased_on,
+                    redact_pii(facts.order_status),
+                    facts.has_refund_receipt,
+                ),
+            )
+
+    @api.post("/api/v1/service/apparel-sizing")
+    def apparel_sizing(
+        body: s.ApparelSizingRequest, key: KeyHeader = None
+    ) -> p1.ApparelSizingDecision:
+        service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            return c.service_compliance_service.evaluate_apparel_sizing(
+                p1.ApparelSizingCaseInput(**body.model_dump())
+            )
+
+    # 离线预审使用独立的合规索引，其他检索适配器沿用容器配置。
+    precheck = load_service_p1_cases().acc_039_compliance_precheck_case
+    compliance_service = c.service_compliance_service
+    if isinstance(compliance_service.knowledge_store, LocalHybridKnowledgeStore):
+        compliance_service = replace(
+            compliance_service, knowledge_store=LocalHybridKnowledgeStore(precheck.rules)
+        )
+
+    @api.post("/api/v1/service/compliance-precheck")
+    def compliance_precheck(
+        body: s.CompliancePrecheckRequest, key: KeyHeader = None
+    ) -> p1.CompliancePrecheckReport:
+        credential = service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            return compliance_service.run_compliance_precheck(
+                api_key=credential,
+                as_of=body.as_of or c.knowledge_date,
+                region=body.region,
+                category=body.category,
+                product_name=body.product_name,
+                product_features=body.product_features,
+                requirement_specs=precheck.requirement_specs,
+                submitted_materials=[
+                    p1.ComplianceMaterial(**m.model_dump()) for m in body.submitted_materials
+                ],
+            )
 
     @api.post("/api/v1/service/inquiry")
     def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:

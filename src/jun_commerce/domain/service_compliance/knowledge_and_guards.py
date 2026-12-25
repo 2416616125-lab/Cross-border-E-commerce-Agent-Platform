@@ -129,6 +129,14 @@ def _polarities(text: str) -> set[tuple[int, int]]:
     return signs
 
 
+def _same_topic_and_scope(a: KnowledgeRule, b: KnowledgeRule) -> bool:
+    return (
+        a.title.strip().casefold() == b.title.strip().casefold()
+        and (_matches_scope(a.region, b.region) or _matches_scope(b.region, a.region))
+        and (_matches_scope(a.category, b.category) or _matches_scope(b.category, a.category))
+    )
+
+
 def detect_unresolved_rule_conflicts(rules: Sequence[KnowledgeRule]) -> tuple[str, ...]:
     """只比较适用范围及生效期重叠的规则，不以召回排序裁决冲突。"""
     conflicts = []
@@ -138,10 +146,7 @@ def detect_unresolved_rule_conflicts(rules: Sequence[KnowledgeRule]) -> tuple[st
     for (a, left), (b, right) in combinations(candidates, 2):
         if (
             a.rule_id == b.rule_id
-            or not (_matches_scope(a.region, b.region) or _matches_scope(b.region, a.region))
-            or not (
-                _matches_scope(a.category, b.category) or _matches_scope(b.category, a.category)
-            )
+            or not _same_topic_and_scope(a, b)
             or not a.effective_from
             or not a.effective_to
             or not b.effective_from
@@ -391,6 +396,29 @@ def isolate_customer_message(raw_message: str) -> PromptInjectionAssessment:
     )
 
 
+DEFAULT_SAFETY_SIGNALS = (
+    "发热",
+    "过热",
+    "冒烟",
+    "起火",
+    "烧焦",
+    "爆炸",
+    "overheating",
+    "smoke",
+    "fire",
+)
+
+
+def effective_safety_signals(configured: Sequence[str] = ()) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            word.strip().casefold()
+            for word in (*DEFAULT_SAFETY_SIGNALS, *configured)
+            if word.strip()
+        )
+    )
+
+
 def triage_three_c_complaint(
     message: str,
     *,
@@ -407,7 +435,7 @@ def triage_three_c_complaint(
     def matches(words: Sequence[str]) -> tuple[str, ...]:
         return tuple(w for w in words if w.strip() and w.casefold() in text)
 
-    if signals := matches(safety_signals):
+    if signals := matches(effective_safety_signals(safety_signals)):
         return SafetyEscalationTicket(
             ThreeCTriageCategory.SAFETY,
             True,
