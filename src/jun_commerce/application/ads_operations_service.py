@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
@@ -10,9 +11,11 @@ from ..domain.ads_operations import (
     AdDimension,
     AdTrafficFact,
     AdTrafficRepository,
+    BrandSplitReport,
     BusinessModel,
     BusinessModelConstraints,
     BusinessModelDecision,
+    DataQualityAuditReport,
     DrilldownFilter,
     DrilldownResult,
     ExperimentDesignInput,
@@ -21,15 +24,21 @@ from ..domain.ads_operations import (
     FunnelMetrics,
     GuardDecision,
     SingleVariableExperiment,
+    assess_experiment_interference,
     build_control_plane_intent,
     build_experiment_control_plane_intent,
+    build_inventory_ads_decision_card,
     create_ad_adjustment_proposal,
+    detect_ad_data_quality_issues,
     diagnose_funnel,
     drilldown_anomaly,
+    estimate_ad_breakeven_budget,
     evaluate_search_term_verdict,
     filter_dimension_facts,
     group_and_aggregate_funnel,
     recommend_by_business_model,
+    review_search_terms,
+    separate_brand_and_non_brand,
     validate_and_build_experiment,
 )
 from ..domain.shared.control_plane import (
@@ -97,6 +106,67 @@ class AdsOperationsService:
     traffic_repo: AdTrafficRepository
     control_plane: ControlPlane | None = None
     policy_version: str | None = None
+
+    estimate_breakeven_budget = staticmethod(estimate_ad_breakeven_budget)
+    build_inventory_decision_card = staticmethod(build_inventory_ads_decision_card)
+    assess_experiment_interference = staticmethod(assess_experiment_interference)
+    review_search_terms = staticmethod(review_search_terms)
+
+    def analyze_brand_split(
+        self,
+        store_id: str,
+        *,
+        brand_terms: Sequence[str],
+        observation_cutoff: date,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        campaign_id: str | None = None,
+        sku: str | None = None,
+        attribution_window_days: int | None = None,
+        min_clicks_for_conclusion: int = 30,
+    ) -> BrandSplitReport:
+        facts = self.traffic_repo.list_facts(
+            store_id,
+            start_date=start_date,
+            end_date=end_date,
+            campaign_id=campaign_id,
+            sku=sku,
+            attribution_window_days=attribution_window_days,
+        )
+        return separate_brand_and_non_brand(
+            facts,
+            brand_terms=brand_terms,
+            observation_cutoff=observation_cutoff,
+            min_clicks_for_conclusion=min_clicks_for_conclusion,
+        )
+
+    def audit_data_quality(
+        self,
+        store_id: str,
+        *,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        campaign_id: str | None = None,
+        sku: str | None = None,
+        attribution_window_days: int | None = None,
+        expected_campaign_ids: Sequence[str] = (),
+        expected_currencies: Sequence[str] = (),
+        expected_attribution_windows: Sequence[int] = (),
+    ) -> DataQualityAuditReport:
+        facts = self.traffic_repo.list_facts(
+            store_id,
+            start_date=start_date,
+            end_date=end_date,
+            campaign_id=campaign_id,
+            sku=sku,
+            attribution_window_days=attribution_window_days,
+        )
+        return detect_ad_data_quality_issues(
+            facts,
+            expected_campaign_ids=expected_campaign_ids,
+            expected_currencies=expected_currencies,
+            expected_attribution_windows=expected_attribution_windows,
+        )
 
     def analyze_funnel(
         self,

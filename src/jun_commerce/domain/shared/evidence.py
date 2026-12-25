@@ -21,6 +21,7 @@ class StopReason(str, Enum):  # noqa: UP042
     MISSING_FX = "missing_fx"
     MISSING_FEE_RATE = "missing_fee_rate"
     MISSING_ATTRIBUTION_OR_CURRENCY = "missing_attribution_or_currency"
+    SALES_WITHOUT_SPEND_SYNC = "sales_without_spend_sync"
     RULE_CONFLICT = "rule_conflict"
     SAFETY_ESCALATION = "safety_escalation"
     PERMISSION_DENIED = "permission_denied"

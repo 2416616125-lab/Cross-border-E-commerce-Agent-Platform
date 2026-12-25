@@ -10,6 +10,12 @@ from jun_commerce.domain.ads_operations import (
     AdGroupKey,
     BusinessModel,
     DrilldownFilter,
+    assess_experiment_interference,
+    build_inventory_ads_decision_card,
+    detect_ad_data_quality_issues,
+    estimate_ad_breakeven_budget,
+    review_search_terms,
+    separate_brand_and_non_brand,
 )
 from jun_commerce.domain.shared.control_plane import (
     ApprovalState,
@@ -27,6 +33,7 @@ from jun_commerce.infrastructure.repositories import (
 from jun_commerce.infrastructure.repositories.ads_operations_golden import (
     build_ads_p1_service_from_golden,
     load_ads_p1_cases,
+    load_ads_p2_cases,
 )
 
 
@@ -276,3 +283,100 @@ def test_p1_rejects_corrupted_golden_data(monkeypatch, original, invalid):
     )
     with pytest.raises(ValueError):
         load_ads_p1_cases()
+
+
+def test_fr_063_breakeven():
+    case = load_ads_p2_cases().breakeven_case
+    result = estimate_ad_breakeven_budget(
+        pre_ad_contribution_margin=case.pre_ad_contribution_margin,
+        attributed_sales=case.attributed_sales,
+        profit_scope=case.profit_scope,
+    )
+    assert result.estimated_budget_cap == case.estimated_budget_cap == Money(30000, "USD")
+    assert result.breakeven_acos_display == case.breakeven_acos_display
+    assert result.is_universal_target_acos is case.is_universal_target_acos is False
+    assert result.profit_scope == case.profit_scope and result.caveats
+
+
+def test_fr_064_inventory_card():
+    case = load_ads_p2_cases().inventory_card_case
+    traffic, _, result = _analyze(case.case_id)
+    card = build_inventory_ads_decision_card(
+        sku=case.sku,
+        store_id=traffic.store_id,
+        available_inventory=case.available_inventory,
+        cover_days=case.cover_days,
+        restock_eta_days=case.restock_eta_days,
+        metrics=result.groups[0],
+    )
+    assert card.stockout_risk == case.stockout_risk
+    assert tuple(option.owner for option in card.options) == case.owners
+    assert len({option.action_name for option in card.options}) == 3
+    assert card.auto_budget_reduced is case.auto_budget_reduced is False
+
+
+def test_fr_067_interference():
+    for case in load_ads_p2_cases().experiment_interference_cases:
+        report = assess_experiment_interference(case.item)
+        assert report.severity == case.severity
+        assert report.interference_factors and report.observation_limits
+        assert (
+            not report.causal_attribution_reliable and not report.statistical_significance_claimed
+        )
+
+
+def test_fr_068_brand_split():
+    case = load_ads_p2_cases().brand_split_case
+    report = separate_brand_and_non_brand(
+        case.facts, brand_terms=case.brand_terms, observation_cutoff=case.observation_cutoff
+    )
+    (brand,) = report.brand_funnel.groups
+    (generic,) = report.non_brand_funnel.groups
+    assert brand.fact_count == generic.fact_count == 2
+    assert brand.acos_display == case.brand_acos_display != brand.naive_row_avg_acos_display
+    assert generic.acos_display == case.non_brand_acos_display != generic.naive_row_avg_acos_display
+    assert report.unclassified_fact_count == case.unclassified_fact_count
+    assert not report.same_acos_target_valid and not report.incremental_lift_claimed
+
+
+def test_fr_069_search_review():
+    case = load_ads_p2_cases().search_term_review_case
+    flagged = review_search_terms(case.search_terms, policy=case.policy)
+    assert tuple(item.status for item in flagged) == case.statuses
+    missing = review_search_terms(case.search_terms, policy=None)
+    assert len(missing) == len(flagged)
+    assert all(item.status == case.no_rule_status for item in missing)
+    for item in flagged + missing:
+        assert item.handoff_required and not item.legal_verdict_declared
+        assert item.auto_batch_negated is False
+
+
+def test_fr_070_quality():
+    for case in load_ads_p2_cases().data_quality_cases:
+        report = detect_ad_data_quality_issues(
+            case.facts,
+            expected_campaign_ids=case.expected_campaign_ids,
+            expected_currencies=case.expected_currencies,
+            expected_attribution_windows=case.expected_attribution_windows,
+        )
+        assert not report.ready_for_analysis and report.completeness_checklist
+        (alert,) = report.alerts
+        assert alert.issue_type == case.issue_type
+        assert alert.affected_ids == case.affected_ids
+
+
+@pytest.mark.parametrize(
+    ("filename", "loader", "marker"),
+    [
+        ("p1_cases.json", load_ads_p1_cases, "{"),
+        ("p2_cases.json", load_ads_p2_cases, "{"),
+        ("p2_cases.json", load_ads_p2_cases, '"profit_scope": {'),
+    ],
+)
+def test_ads_golden_rejects_extra_keys(monkeypatch, filename, loader, marker):
+    source = (DEFAULT_ADS_OPERATIONS_GOLDEN_DIR / filename).read_text(encoding="utf-8")
+    assert marker in source
+    invalid = source.replace(marker, marker + '"unknown": true,', 1)
+    monkeypatch.setattr(Path, "read_text", lambda self, encoding: invalid)
+    with pytest.raises(ValueError):
+        loader()

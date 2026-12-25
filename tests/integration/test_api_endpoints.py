@@ -14,6 +14,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
+from jun_commerce.application import AdsOperationsService
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.config import Settings
 from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER
@@ -25,7 +26,10 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
-from jun_commerce.infrastructure.repositories.ads_operations_golden import load_ads_p1_cases
+from jun_commerce.infrastructure.repositories.ads_operations_golden import (
+    load_ads_p1_cases,
+    load_ads_p2_cases,
+)
 from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
     load_profit_p2_cases,
 )
@@ -1167,3 +1171,123 @@ def test_profit_hypotheses(client: TestClient) -> None:
     for field in ("dispute_auto_filed", "ledger_modified", "refund_altered"):
         assert result[field] is False
         assert client.post(path, json={**body, field: True}).status_code == 422
+
+
+def test_ads_breakeven(client: TestClient):
+    body = {
+        "pre_ad_contribution_margin": "0.30",
+        "attributed_sales": {"cents": 100000, "currency": "USD"},
+        "profit_scope": {
+            "cogs_included": True,
+            "platform_fee_included": True,
+            "refund_included": False,
+            "attribution_note": "7 天归因",
+            "organic_overlap_note": "未剔除自然销售重叠",
+        },
+    }
+    path = ADS + "breakeven"
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["estimated_budget_cap"] == {"cents": 30000, "currency": "USD"}
+    assert result["breakeven_acos_display"] == "30.00%"
+    assert result["is_universal_target_acos"] is False
+    assert client.post(path, json={**body, "execute": True}).status_code == 422
+
+
+def test_ads_inventory_card(client: TestClient):
+    path = ADS + "inventory-card"
+    body = {
+        "case_id": "acc_033_classroom_funnel",
+        "sku": "sku-1",
+        "available_inventory": 50,
+        "cover_days": "5",
+        "restock_eta_days": 15,
+    }
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    card = response.json()
+    assert card["stockout_risk"] == "high" and card["auto_budget_reduced"] is False
+    assert len(card["options"]) == 3 and all(option["owner"] for option in card["options"])
+    assert client.post(path, json={**body, "auto_budget_reduced": True}).status_code == 422
+
+
+@pytest.mark.parametrize("include_synced", [False, True])
+def test_ads_inventory_card_blocks_unsynced_sales(client: TestClient, include_synced: bool):
+    from dataclasses import replace
+
+    (lag,) = (
+        fact
+        for case in load_ads_p2_cases().data_quality_cases
+        for fact in case.facts
+        if fact.fact_id == "lag"
+    )
+    facts = [lag]
+    if include_synced:
+        facts.insert(0, replace(lag, fact_id="synced", spend_cents=100))
+    body = {
+        "case_id": "acc_033_classroom_funnel",
+        "store_id": lag.store_id,
+        "sku": lag.sku,
+        "observation_cutoff": lag.business_date.isoformat(),
+        "available_inventory": 50,
+        "cover_days": "5",
+        "restock_eta_days": 15,
+    }
+    with patch.object(AdsOperationsService, "read_dimension_facts", return_value=facts):
+        response = client.post(ADS + "inventory-card", json=body)
+    assert response.status_code == 400
+    assert response.json()["detail"] == "sales_without_spend_sync"
+
+
+def test_ads_brand_split(client: TestClient):
+    path = ADS + "brand-split"
+    body = {"case_id": "drilldown_anomaly_case", "brand_terms": ["desk"]}
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["brand_funnel"]["groups"]
+    (generic,) = result["non_brand_funnel"]["groups"]
+    assert generic["fact_count"] == 1 and generic["spend"]["cents"] == 100
+    assert result["same_acos_target_valid"] is False
+    assert client.post(path, json={**body, "execute": True}).status_code == 422
+
+
+def test_ads_brand_split_blocks_unclassified_facts(client: TestClient):
+    response = client.post(
+        ADS + "brand-split",
+        json={"case_id": "acc_035_grouping_and_blocking", "brand_terms": ["desk"]},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert {row["fact_id"] for row in result["blocked_records"]} == {"no-window", "no-currency"}
+    assert "missing_attribution_or_currency" in {
+        alert["issue_type"] for alert in result["data_quality_alerts"]
+    }
+
+
+def test_ads_search_review(client: TestClient):
+    path = ADS + "search-term-review"
+    body = {"search_terms": ["reading light"]}
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    (item,) = response.json()
+    assert item["status"] == "handoff_no_applicable_rule"
+    assert item["handoff_required"] and not item["auto_batch_negated"]
+    assert client.post(path, json={**body, "auto_batch_negated": True}).status_code == 422
+
+
+def test_ads_data_quality(client: TestClient):
+    path = ADS + "data-quality"
+    body = {
+        "case_id": "acc_035_grouping_and_blocking",
+        "expected_campaign_ids": ["high-spend"],
+    }
+    response = client.post(path, json=body)
+    assert response.status_code == 200
+    report = response.json()
+    assert not report["ready_for_analysis"]
+    issues = {item["issue_type"]: item["affected_ids"] for item in report["alerts"]}
+    assert issues["missing_high_spend_campaign"] == ["high-spend"]
+    assert set(issues["missing_attribution_or_currency"]) == {"no-window", "no-currency"}
+    assert client.post(path, json={**body, "execute": True}).status_code == 422
