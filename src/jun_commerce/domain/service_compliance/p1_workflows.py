@@ -627,7 +627,9 @@ def resolve_rule_conflicts(
             elif conflicts := detect_unresolved_rule_conflicts(pair):
                 flag(conflicts[0], pair)
 
-    groups: dict[tuple[str, ...], list[KnowledgeRule]] = defaultdict(list)
+    facts = {r: _extract_constraints(r.text) for r in published}
+    values = {r: _values(tuple(fact for fact, _, _ in facts[r]) + r.constraints) for r in published}
+    groups: dict[tuple[tuple[str, ...], _Key | None], list[KnowledgeRule]] = defaultdict(list)
     for rule in published:
         group_key = (
             rule.title.strip().casefold(),
@@ -636,9 +638,11 @@ def resolve_rule_conflicts(
             rule.source,
             rule.section,
         )
-        groups[group_key].append(rule)
-    facts = {r: _extract_constraints(r.text) for r in published}
-    values = {r: _values(tuple(fact for fact, _, _ in facts[r]) + r.constraints) for r in published}
+        # 章节内按正文或共同约束项裁决，独立切片不争用同一个最高版本。
+        if not values[rule]:
+            groups[(*group_key, rule.text.strip()), None].append(rule)
+        for constraint in values[rule]:
+            groups[group_key, constraint].append(rule)
     for left in published:
         for claim in left.constraints:
             if not _supported(claim, left.text, facts[left]):
@@ -648,22 +652,22 @@ def resolve_rule_conflicts(
             if len(items) > 1:
                 flag(f"条款内部冲突 {action}/{kind}", (left,))
     superseded: set[KnowledgeRule] = set()
-    for group in groups.values():
-        if any(r in involved for r in group):
+    for (_, group_constraint), group in groups.items():
+        if len(group) < 2 or any(r in involved for r in group):
             continue
         versions = [_version(r.version) for r in group]
+        if group_constraint is not None and len(set(versions)) == 1 and versions[0]:
+            constraint = group_constraint
+            if len({r.text.strip() for r in group}) == len(group) and all(
+                values[r][constraint] == values[group[0]][constraint] for r in group
+            ):
+                continue
         highest = max(versions)
         if not all(versions) or versions.count(highest) != 1:
             flag("同条款缺少唯一明确的更高版本", group)
             continue
         latest = group[versions.index(highest)]
-        # 同章节也可能包含无关条款，仅替代正文相同或有共同约束项的旧版。
-        for old in group:
-            if old != latest and (
-                old.text.strip() == latest.text.strip()
-                or bool(values[old].keys() & values[latest].keys())
-            ):
-                superseded.add(old)
+        superseded.update(rule for rule in group if rule != latest)
 
     active = sorted((r for r in published if r not in superseded), key=_source)
     for i, left in enumerate(active):
