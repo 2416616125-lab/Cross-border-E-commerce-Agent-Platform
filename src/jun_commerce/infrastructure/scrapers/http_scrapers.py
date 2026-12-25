@@ -495,6 +495,33 @@ _CACHE_LOCK = Lock()
 _PRODUCT_LOCKS = tuple(Lock() for _ in range(64))
 
 
+def _has_content(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(_has_content(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_content(item) for item in value)
+    return isinstance(value, str) and value.strip().lower() not in {"", "false"}
+
+
+def _media_items(value: object) -> list[str | dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, (str, dict)) and _has_content(item)]
+
+
+def _has_a_plus(value: object) -> bool:
+    if isinstance(value, dict):
+        for flag in ("has_a_plus", "enabled", "is_enabled"):
+            if flag in value and value[flag] is not True:
+                return False
+        return value.get("has_a_plus") is True or _has_content(value)
+    if isinstance(value, list):
+        return any(
+            _has_content(item) if isinstance(item, str) else _has_a_plus(item) for item in value
+        )
+    return value is True
+
+
 def _listing(
     row: dict[str, Any], market: Marketplace, asin: str = ""
 ) -> MarketListingSample | None:
@@ -511,8 +538,8 @@ def _listing(
     data.setdefault("product_url", row.get("link") or row.get("商品链接"))
     if isinstance(data.get("brand"), dict):
         data["brand"] = data["brand"].get("name")
-    images = row.get("images") or []
-    first = images[0] if isinstance(images, list) and images else None
+    images = _media_items(row.get("images"))
+    first = images[0] if images else None
     data.setdefault(
         "image_url",
         row.get("thumbnail")
@@ -520,18 +547,21 @@ def _listing(
         or row.get("商品图片")
         or (first.get("link") if isinstance(first, dict) else first),
     )
-    for field, items in (
-        ("image_count", images),
-        (
-            "bullet_count",
-            row.get("bullet_points") or row.get("features") or row.get("about_this_item"),
-        ),
-    ):
-        if isinstance(items, list):
-            data.setdefault(field, len(items))
-    data.setdefault("has_video", bool(row.get("videos")))
-    data.setdefault("has_a_plus", bool(row.get("a_plus_content") or row.get("a_plus")))
-    ranks = row.get("best_sellers_rank") or row.get("best_seller_rank")
+    data.setdefault("image_count", len(images))
+    bullets = (
+        row.get("feature_bullets")
+        or row.get("feature_bullets_flat")
+        or row.get("bullet_points")
+        or row.get("features")
+        or row.get("about_this_item")
+    )
+    if isinstance(bullets, list):
+        data.setdefault("bullet_count", sum(1 for b in bullets if isinstance(b, str) and b.strip()))
+    data.setdefault("has_video", bool(_media_items(row.get("videos"))))
+    data.setdefault("has_a_plus", _has_a_plus(row.get("a_plus_content", row.get("a_plus"))))
+    ranks = (
+        row.get("bestsellers_rank") or row.get("best_sellers_rank") or row.get("best_seller_rank")
+    )
     if isinstance(ranks, list) and ranks:
         ranks = ranks[0]
     data.setdefault("bsr", ranks.get("rank") if isinstance(ranks, dict) else ranks)
@@ -553,6 +583,82 @@ def _review(row: dict[str, Any], market: Marketplace, asin: str) -> ReviewSample
     if rating and rating >= 1 and rating == int(rating) and isinstance(body, str) and body.strip():
         return ReviewSample(asin, rating, body, market)
     return None
+
+
+def _product_price(record: dict[str, Any], market: Marketplace) -> Money | None:
+    currency = marketplace_currency(market)
+    for offer in (record.get("buybox"), record.get("buybox_winner"), record):
+        if not isinstance(offer, dict):
+            continue
+        values = (
+            offer.get("extracted_price"),
+            offer.get("price"),
+            offer.get("amount") if offer is not record else None,
+        )
+        # extracted_price 可能不带币种，先核验报价及其价格对象。
+        for metadata in (offer, *values):
+            if (
+                isinstance(metadata, dict)
+                and "currency" in metadata
+                and str(metadata["currency"]).strip().upper() != currency
+            ):
+                return None
+        for value in values:
+            if isinstance(value, dict):
+                value = value.get("extracted_price", value.get("value", value.get("amount")))
+            price = parse_amazon_price(value, currency)
+            if price is not None:
+                return price
+    return None
+
+
+def _product_reviews(
+    payload: dict[str, Any], product: dict[str, Any], market: Marketplace, asin: str
+) -> list[ReviewSample]:
+    groups: list[Any] = []
+    for source in (payload, product):
+        results = source.get("review_results")
+        if isinstance(results, dict):
+            groups.extend([results.get("local"), results.get("global")])
+        else:
+            groups.append(results)
+        groups.extend([source.get("top_reviews"), source.get("reviews")])
+        if product is payload:
+            break
+    reviews = []
+    ids: set[str] = set()
+    anonymous: set[tuple[Decimal, str]] = set()
+    for items in groups:
+        if not isinstance(items, list):
+            continue
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            # SearchApi 的 asin 既可能标识商品，也可能标识评论。
+            row_asin = str(row.get("asin") or "").strip()
+            review_id = str(row.get("id") or row.get("review_id") or "").strip()
+            if row_asin and row_asin.upper() != asin:
+                if row_asin != row.get("id") and not re.fullmatch("R[A-Za-z0-9]+", row_asin):
+                    continue
+                review_id = review_id or row_asin
+            review = _review(row, market, asin)
+            if not review:
+                continue
+            if review_id:
+                if review_id in ids:
+                    continue
+                ids.add(review_id)
+            else:
+                key = (review.rating, review.text.strip())
+                if key in anonymous:
+                    continue
+                anonymous.add(key)
+            reviews.append(review)
+    return reviews
+
+
+def _unique_asins(asins: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(a.upper() for a in asins if re.fullmatch("[A-Za-z0-9]+", a)))
 
 
 def _trends_session(proxy: str | None) -> Transport:
@@ -686,27 +792,20 @@ class HttpResearchDataProvider:
     def _product(self, market: Marketplace, asin: str) -> _Product:
         domain = "amazon." + _SITES[market][0]
         payload = self._search("amazon_product", asin=asin, amazon_domain=domain)
-        product = payload.get("product", payload)
+        product = payload.get("product")
+        if not isinstance(product, dict) or not product:
+            product = payload.get("product_results", payload)
         if not isinstance(product, dict):
             raise _CollectionError("商品不匹配")
         record = {**payload, **product}
-        if str(record.get("asin", record.get("ASIN", asin))).upper() != asin:
-            raise _CollectionError("商品不匹配")
+        for source in (payload, product):
+            if str(source.get("asin", source.get("ASIN", asin))).upper() != asin:
+                raise _CollectionError("商品不匹配")
+        record["price"] = _product_price(record, market)
+        record.pop("extracted_price", None)
         record.setdefault("product_url", record.get("link") or f"https://www.{domain}/dp/{asin}")
         listing = _listing(record, market, asin)
-        reviews = []
-        for key in ("top_reviews", "reviews"):
-            items = payload.get(key)
-            if not isinstance(items, list):
-                items = product.get(key)
-            if isinstance(items, list):
-                for row in items:
-                    if isinstance(row, dict) and str(row.get("asin", asin)).upper() == asin:
-                        review = _review(row, market, asin)
-                        if review:
-                            reviews.append(review)
-            if reviews:
-                break
+        reviews = _product_reviews(payload, product, market, asin)
         return ([listing] if listing else [], reviews)
 
     @staticmethod
@@ -785,9 +884,7 @@ class HttpResearchDataProvider:
         if asins:
             sources = []
             stamps: list[datetime] = []
-            for asin in dict.fromkeys(asins):
-                if not re.fullmatch("[A-Za-z0-9]+", asin):
-                    continue
+            for asin in _unique_asins(asins):
                 product, paid, stamp = self._asin_rows(marketplace, asin, failures, reviews=False)
                 if product[0]:
                     stamps.append(stamp)
@@ -830,9 +927,7 @@ class HttpResearchDataProvider:
         failures: dict[str, str] = {}
         sources = []
         stamps: list[datetime] = []
-        for asin in dict.fromkeys(asins):
-            if not re.fullmatch("[A-Za-z0-9]+", asin):
-                continue
+        for asin in _unique_asins(asins):
             product, paid, stamp = self._asin_rows(marketplace, asin, failures, reviews=True)
             if product[1]:
                 stamps.append(stamp)

@@ -598,6 +598,147 @@ PRODUCT = """{"product":{"title":"Full","asin":"X2","brand":"Lamp","extracted_pr
 
 
 @patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
+def test_searchapi_product_results_share_reviews_with_detail_cache():
+    payload = """{
+        "product_results": {
+            "asin":"X2","title":"Desk lamp","brand":{"name":"Lamp"},
+            "buybox":{"price":"$22.05","extracted_price":22.05},
+            "bestsellers_rank":[{"rank":42}],"feature_bullets":["bright","compact"],
+            "images":[{"link":"front"},{"link":"back"}],"videos":["video"],
+            "a_plus_content":{"title":"Details"}
+        },
+        "review_results":{
+            "local":[{"asin":"R1H6N275QQFQWT","rating":5.0,"text":"Bright"},
+                     null,{"rating":4.5,"text":"Fractional"},{"rating":5}],
+            "global":[{"asin":"R1H6N275QQFQWT","rating":5,"text":"Translated"},
+                      {"rating":5,"text":" Bright "},{"rating":6,"text":"Invalid"},
+                      {"asin":"R2","rating":"4.0","body":"Compact"}]
+        }
+    }"""
+    transport = Mock(side_effect=[(200, "[]"), (200, payload)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    (item,), source, stamp = provider.fetch_competitors("", US, ["X2"])
+    assert (item.asin, item.price, item.brand, item.bsr) == ("X2", Money(2205, "USD"), "Lamp", 42)
+    assert (item.bullet_count, item.image_count, item.image_url) == (2, 2, "front")
+    assert item.has_video and item.has_a_plus
+    reviews, origin, updated = provider.fetch_reviews(["x2"], US)
+    assert [(r.asin, r.rating, r.text) for r in reviews] == [
+        ("X2", Decimal("5"), "Bright"),
+        ("X2", Decimal("5"), " Bright "),
+        ("X2", Decimal("4"), "Compact"),
+    ]
+    assert (origin, updated) == (source, stamp)
+    assert transport.call_count == 2
+
+
+def _searchapi_product(**fields):
+    payload = {"product": {"asin": "B000000001", "title": "Lamp"}, **fields}
+    provider = HttpResearchDataProvider(
+        transport=Mock(return_value=(200, json.dumps(payload))),
+        delay_seconds=0,
+        searchapi_api_key="test",
+    )
+    return provider._product(US, "B000000001")
+
+
+def test_product_reviews_deduplicate_ids_separately_from_anonymous_reviews():
+    _, reviews = _searchapi_product(
+        review_results={
+            "local": [
+                {"id": "R1", "rating": 5, "text": "OK"},
+                {"asin": "R2", "rating": 1, "text": "OK"},
+                {"rating": 5, "text": "OK"},
+            ],
+            "global": [
+                {"asin": "R1", "rating": 5, "text": "Translated"},
+                {"id": "R3", "rating": 5, "text": "OK"},
+                {"rating": 5, "text": " OK "},
+                {"rating": 1, "text": "OK"},
+            ],
+        }
+    )
+    assert [r.rating for r in reviews] == [5, 1, 5, 5, 1]
+    assert all(r.text == "OK" for r in reviews)
+
+
+def test_product_top_reviews_keep_body_aliases():
+    _, reviews = _searchapi_product(
+        top_reviews=[
+            {"rating": 5, "content": "good"},
+            {"rating": 4, "snippet": "nice"},
+            {"rating": 5, "review": "great"},
+        ]
+    )
+    assert [r.text for r in reviews] == ["good", "nice", "great"]
+
+
+def test_product_reviews_reject_unrelated_product_asins():
+    _, reviews = _searchapi_product(
+        review_results=[
+            {"asin": "B000000002", "rating": 1, "text": "Other"},
+            {"asin": "R1H6N275QQFQWT", "rating": 5, "text": "Review ID"},
+            {"asin": "B000000001", "rating": 4, "text": "Product ASIN"},
+            {"asin": "custom", "id": "custom", "rating": 3, "text": "Explicit ID"},
+        ]
+    )
+    assert [r.text for r in reviews] == ["Review ID", "Product ASIN", "Explicit ID"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"buybox": {"price": {"amount": 12, "currency": "EUR"}}},
+        {"buybox_winner": {"extracted_price": 12, "currency": "EUR"}, "price": 12},
+        {"price": {"amount": 12, "currency": "EUR"}, "extracted_price": 12},
+        {"price": 12, "currency": "EUR"},
+    ],
+)
+def test_product_rejects_foreign_currency(fields):
+    (item,), _ = _searchapi_product(**fields)
+    assert item.price is None
+
+
+@pytest.mark.parametrize("content", ["false", {"has_a_plus": False, "title": "Old"}, [None, {}]])
+def test_product_ignores_empty_listing_content(content):
+    (item,), _ = _searchapi_product(
+        feature_bullets=[None] * 5, images=[None] * 7, videos=[None], a_plus_content=content
+    )
+    assert (item.bullet_count, item.image_count) == (0, 0)
+    assert not item.has_video and not item.has_a_plus
+
+
+def test_product_counts_only_populated_listing_items():
+    (item,), _ = _searchapi_product(
+        price={"amount": 12, "currency": "USD"},
+        feature_bullets=[" ", {}, "Bright"],
+        images=[None, "", {}, {"link": " "}, {"link": "front"}, "back"],
+        videos=[{}, {"link": "clip"}],
+        a_plus_content=[{"title": "Details"}],
+    )
+    assert item.price == Money(1200, "USD")
+    assert (item.bullet_count, item.image_count, item.image_url) == (1, 2, "front")
+    assert item.has_video and item.has_a_plus
+
+
+@patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
+def test_product_batches_deduplicate_case_insensitive_asins():
+    payload = """{"product":{"asin":"X2","title":"Lamp","feature_bullets_flat":["a"]},
+        "buybox_winner":{"price":"$12.34"},
+        "review_results":[{"asin":"R1","rating":5,"text":"Bright"}]}"""
+    transport = Mock(side_effect=[(200, "[]"), (200, payload)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    reviews, _, _ = provider.fetch_reviews(["X2", "x2"], US)
+    assert [r.text for r in reviews] == ["Bright"]
+    (item,), _, _ = provider.fetch_competitors("", US, ["x2", "X2"])
+    assert (item.asin, item.price, item.bullet_count) == ("X2", Money(1234, "USD"), 1)
+    assert transport.call_count == 2
+
+
+@patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
 def test_reviews_upgrade_direct_product():
     transport = Mock(side_effect=[(200, '{"title":"Basic"}'), (200, "[]"), (200, PRODUCT)])
     provider = HttpResearchDataProvider(
