@@ -1,7 +1,7 @@
 import asyncio
+import html
 import json
 import logging
-import re
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import fields, is_dataclass
 from datetime import date
@@ -13,10 +13,11 @@ from fastapi import FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from jun_commerce.application import ServiceComplianceGraphRunner
 from jun_commerce.domain.product_research.models import PipelineRunResult, PipelineStage
 from jun_commerce.domain.shared.control_plane import PermissionDenied, PolicyOutcome
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
-from jun_commerce.logging import redact_sensitive_data
+from jun_commerce.logging import redact_pii
 
 from . import schemas as s
 from .deps import (
@@ -51,8 +52,7 @@ def _json_value(value: object) -> object:
 def _redact_isolated(message: str) -> str:
     start, end = "<untrusted_customer_text>", "</untrusted_customer_text>"
     content = message.removeprefix(start).removesuffix(end)
-    cleaned = redact_sensitive_data(None, "info", {"text": content})["text"]
-    masked = re.sub(r"[\w.%+-]+@[\w.-]+|\+?\d(?:[ .()\-]*\d){6,}", "[REDACTED]", cleaned)
+    masked = html.escape(redact_pii(html.unescape(content)))
     return f"{start}{masked}{end}"
 
 
@@ -113,6 +113,7 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
+    inquiry_graph = ServiceComplianceGraphRunner(c.service_compliance_service)
     api = FastAPI()
     api.state.container = c
 
@@ -263,17 +264,18 @@ def create_app(
     @api.post("/api/v1/service/inquiry")
     def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:
         credential = authenticate(key)
-        state = c.service_compliance_service.handle_customer_inquiry(
-            body.message,
-            session_id=body.session_id,
-            api_key=credential,
-            as_of=body.as_of or c.knowledge_date,
-            region=body.region or c.region,
-            category=body.category or c.category,
-            model=body.model,
-            batch=body.batch,
-            usage_context=body.usage_context,
-        )
+        with c.knowledge_limiter.acquire_slot():
+            state = inquiry_graph.invoke(
+                body.message,
+                session_id=body.session_id,
+                api_key=credential,
+                as_of=body.as_of or c.knowledge_date,
+                region=body.region or c.region,
+                category=body.category or c.category,
+                model=body.model,
+                batch=body.batch,
+                usage_context=body.usage_context,
+            )
         trace = state.retrieval_trace
         return s.ServiceInquiryResponse(
             isolated_message=_redact_isolated(state.isolated_message),

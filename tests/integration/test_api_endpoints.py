@@ -157,7 +157,10 @@ def test_single_tool_projection(client: TestClient) -> None:
 def test_private_inquiry_and_stateless_stub(headers: dict[str, str]) -> None:
     app = create_app()
     contacts = ("sample+case@example.test", "13800138000", "12345678901234567890")
-    message = "退货咨询 " + "，".join(contacts)
+    contacts += ("138－1234－5678", "010－88886666", "wx_case88", "幸福路88号")
+    message = (
+        "退货咨询 " + "，".join(contacts[:-2]) + "，微信：wx_case88，收货地址：上海市幸福路88号"
+    )
     with TestClient(app) as client:
         for _ in range(3):
             assert client.post(CHAT, json={"query": TREND}).status_code == 200
@@ -253,6 +256,8 @@ def test_concurrent_search(client: TestClient, headers: dict[str, str]) -> None:
             entered.wait()
             third = client.post(SEARCH, headers=headers, json={"query": "退货"})
             assert third.status_code == 429 and int(third.headers["Retry-After"]) >= 1
+            inquiry = client.post(INQUIRY, headers=headers, json={"message": "退货政策"})
+            assert inquiry.status_code == 429 and int(inquiry.headers["Retry-After"]) >= 1
         finally:
             release.set()
         assert [future.result() for future in futures] == [200, 200]

@@ -172,3 +172,24 @@ def get_logger(name: str) -> FilteringBoundLogger:
     if not structlog.is_configured():
         configure_logging()
     return cast(FilteringBoundLogger, structlog.get_logger().bind(logger=name))
+
+
+_CONTACT = re.compile(
+    r"(?:微信(?:号)?|vx|wechat|qq|whatsapp|telegram)\s*(?:账号|号|id)?\s*[:：=是]?\s*"
+    r"(?:[+＋]?\d(?:[ .()（）－-]*\d){6,}[\w.@-]*|@?[\w.+@-]+)"
+    r"|[\w.%+-]+@[\w.-]+"
+    r"|[+＋]?\d(?:[ .()（）－-]*\d){6,}",
+    re.IGNORECASE,
+)
+_ADDRESS = re.compile(
+    r"(?:(?:收货|配送|送货)?地址|(?:shipping\s+|delivery\s+)?address)\s*[:：=是]?[^\r\n;；。]+"
+    r"|[\u4e00-\u9fff]{2,16}[省市区县镇路街][\w －-]{1,60}[路街巷弄号室栋楼][^\r\n;；。]*"
+    r"|\b\d{1,6}\s+(?:[\w.'-]+\s+){1,6}(?:street|st|road|rd|avenue|ave|lane|ln|"
+    r"boulevard|blvd|drive|dr|way|court|ct)\b[^\r\n;；。]*",
+    re.IGNORECASE,
+)
+
+
+def redact_pii(text: str) -> str:
+    """Mask free-form contact details before logging or retaining customer text."""
+    return _clean_text(_CONTACT.sub(_MASK, _ADDRESS.sub(_MASK, text)))
