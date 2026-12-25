@@ -692,6 +692,66 @@ class ProductResearchP1Tests(TestCase):
         )
         self.assertEqual((missing.data.nodes, missing.confidence), ((), Confidence.LOW))
 
+    def test_unrated_review_validation(self) -> None:
+        sample = ReviewSample("x", None, "durable", US, sentiment="positive", aspect="Build")
+        for sentiment in (None, "neutral", "Positive"):
+            with self.assertRaises(ValueError):
+                replace(sample, sentiment=sentiment)
+        with self.assertRaises(ValueError):
+            replace(sample, rating=Decimal(4), sentiment="invalid")
+        with self.assertRaises(ValueError):
+            replace(sample, aspect="  ")
+        with self.assertRaises(ValueError):
+            replace(sample, rating=Decimal("4.5"))
+
+    def test_unrated_and_mixed_review_analysis(self) -> None:
+        rows = [
+            ReviewSample("x", None, "durable cheap", US, "positive"),
+            ReviewSample("x", None, "accurate noisy", US, "negative"),
+            ReviewSample("x", None, "lightweight but broken", US, "mixed"),
+        ]
+        result = compute_review_analysis(["x"], rows, source="summary", updated_at=self.stamp)
+        self.assertEqual(result.evidence, "基于买家摘要摘录匹配卖点与痛点（缺逐条星级）")
+        self.assertEqual(result.confidence, Confidence.MEDIUM)
+        data = result.data
+        self.assertEqual(data.total_reviews, 3)
+        self.assertEqual(dict(data.rating_distribution), dict.fromkeys(range(1, 6), 0))
+        self.assertIsNone(data.average_rating)
+        self.assertIsNone(data.positive_ratio)
+        self.assertIsNone(data.neutral_ratio)
+        self.assertIsNone(data.negative_ratio)
+        self.assertEqual(data.praise_points, ("durable", "lightweight"))
+        self.assertEqual(data.pain_points, ("noisy", "broken"))
+        self.assertEqual(
+            data.improvement_suggestions, ("更换静音开关并复测噪声", "加强出厂检查与跌落测试")
+        )
+        with self.assertRaises(ValueError):
+            replace(data, negative_ratio=Decimal(0))
+
+        rows.extend(
+            [
+                ReviewSample("x", Decimal(5), "accurate", US, "negative"),
+                ReviewSample("x", Decimal(3), "cheap", US),
+            ]
+        )
+        result = compute_review_analysis(["x"], rows, source="mixed", updated_at=self.stamp)
+        self.assertEqual(result.evidence, "按星级统计情感并结合无星级摘录匹配评论关键词")
+        self.assertEqual(result.confidence, Confidence.MEDIUM)
+        data = result.data
+        self.assertEqual(data.total_reviews, 5)
+        self.assertEqual(dict(data.rating_distribution), {1: 0, 2: 0, 3: 1, 4: 0, 5: 1})
+        self.assertEqual(data.average_rating, Decimal(4))
+        self.assertEqual(
+            (data.positive_ratio, data.neutral_ratio, data.negative_ratio),
+            (Decimal("0.5"), Decimal("0.5"), Decimal(0)),
+        )
+        self.assertEqual(data.praise_points, ("durable", "lightweight", "accurate"))
+        self.assertEqual(data.pain_points, ("noisy", "broken", "cheap"))
+        with self.assertRaises(ValueError):
+            replace(data, total_reviews=1)
+        with self.assertRaises(ValueError):
+            replace(data, average_rating=None)
+
     def test_reviews(self) -> None:
         rows, source, stamp = self.provider.fetch_reviews(self.ids, US)
         data = compute_review_analysis(self.ids, rows, source=source, updated_at=stamp).data

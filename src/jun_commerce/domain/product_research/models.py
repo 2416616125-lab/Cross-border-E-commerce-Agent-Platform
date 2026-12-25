@@ -699,15 +699,24 @@ class CategoryTreeAnalysis:
 @dataclass(frozen=True)
 class ReviewSample:
     asin: str
-    rating: Decimal
+    rating: Decimal | None
     text: str
     marketplace: Marketplace
+    sentiment: str | None = None
+    aspect: str | None = None
 
     def __post_init__(self) -> None:
         _required(self.asin, self.text)
-        _decimal(self.rating, 5)
-        if self.rating < 1 or self.rating != int(self.rating):
-            raise ValueError("whole stars from 1 to 5 required")
+        if self.rating is not None:
+            _decimal(self.rating, 5)
+            if self.rating < 1 or self.rating != int(self.rating):
+                raise ValueError("whole stars from 1 to 5 required")
+        elif self.sentiment is None:
+            raise ValueError("unrated reviews require sentiment")
+        if self.sentiment is not None and self.sentiment not in ("positive", "negative", "mixed"):
+            raise ValueError("invalid review sentiment")
+        if self.aspect is not None:
+            _required(self.aspect)
         if not isinstance(self.marketplace, Marketplace):
             raise TypeError("marketplace required")
 
@@ -738,7 +747,8 @@ class ReviewAnalysis:
         for star, count in counts.items():
             check_count(star, 1)
             check_count(count)
-        if set(counts) != set(range(1, 6)) or sum(counts.values()) != self.total_reviews:
+        rated_count = sum(counts.values())
+        if set(counts) != set(range(1, 6)) or rated_count > self.total_reviews:
             raise ValueError("invalid rating distribution")
         object.__setattr__(self, "rating_distribution", _Snapshot(tuple(counts.items())))
         for value in (
@@ -747,7 +757,7 @@ class ReviewAnalysis:
             self.negative_ratio,
             self.average_rating,
         ):
-            if (value is None) != (self.total_reviews == 0):
+            if (value is None) != (rated_count == 0):
                 raise ValueError("missing or unexpected review statistic")
         if self.average_rating is not None:
             _decimal(self.average_rating, 5)
