@@ -1,10 +1,13 @@
 from .caliber_and_bridge import (
+    analyze_caliber_penetration,
+    compute_multi_sku_contribution,
     compute_profit_bridge,
     convert_cny_cost_to_usd,
     meets_contribution_rate_threshold,
     summarize_four_calibers,
 )
 from .models import (
+    CaliberPenetrationReport,
     CaliberSummary,
     CaliberType,
     DeductionScopeItem,
@@ -15,6 +18,7 @@ from .models import (
     EvidenceCompleteness,
     FxMetadata,
     MatchRecord,
+    MultiSkuProfitSummary,
     OrderEconomicRecord,
     ProfitBridgeResult,
     ReconciliationKey,
@@ -30,6 +34,10 @@ from .ports import (
 from .reconciliation import build_discrepancy_table, match_reconciliation_lines, rank_discrepancies
 
 __all__ = [
+    "CaliberPenetrationReport",
+    "MultiSkuProfitSummary",
+    "analyze_caliber_penetration",
+    "compute_multi_sku_contribution",
     "build_discrepancy_table",
     "match_reconciliation_lines",
     "rank_discrepancies",

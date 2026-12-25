@@ -244,3 +244,12 @@ def test_mixed_currency_ranking_requires_dated_fx():
         rank_discrepancies([usd_item, replace(cny_item, impact_amount=Money(1, "EUR"))], fx_rate=fx)
     larger = replace(cny_item, impact_amount=Money(35001, "CNY"), source_order_no="Z")
     assert rank_discrepancies([usd_item, larger], fx_rate=fx)[0] == larger
+
+
+@pytest.mark.parametrize(
+    "field", ["record_id", "order_no", "transaction_type", "currency", "period"]
+)
+@pytest.mark.parametrize("value", ["", "   ", "\t\n", None, 123])
+def test_reconciliation_identifiers_required(field, value):
+    with pytest.raises(ValueError, match=field):
+        replace(line("valid", 100), **{field: value})
