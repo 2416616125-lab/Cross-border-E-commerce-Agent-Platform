@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -147,6 +147,9 @@ class PolicyRegistry:
     def __init__(self) -> None:
         self._versions: dict[str, PolicyVersion] = {}
         self._active: PolicyVersion | None = None
+
+    def list_versions(self) -> tuple[str, ...]:
+        return tuple(self._versions)
 
     def register(self, policy: PolicyVersion) -> None:
         if policy.version in self._versions:
@@ -316,6 +319,15 @@ def _aware(timestamp: datetime) -> datetime:
     return timestamp.replace(tzinfo=UTC) if timestamp.utcoffset() is None else timestamp
 
 
+@dataclass(frozen=True)
+class AuditDashboardReport:
+    total_count: int
+    records: tuple[ActionLedgerRecord, ...]
+    by_outcome: tuple[tuple[str, int], ...]
+    by_risk_level: tuple[tuple[str, int], ...]
+    by_policy_version: tuple[tuple[str, int], ...]
+
+
 class ActionLedger:
     def __init__(self) -> None:
         self._records: list[ActionLedgerRecord] = []
@@ -334,11 +346,14 @@ class ActionLedger:
         object_ref: str | None = None,
         start_at: datetime | None = None,
         end_at: datetime | None = None,
+        policy_version: str | None = None,
     ) -> list[ActionLedgerRecord]:
         if start_at is not None:
             start_at = _aware(start_at)
         if end_at is not None:
             end_at = _aware(end_at)
+        if start_at is not None and end_at is not None and start_at > end_at:
+            raise ValueError("start_at exceeds end_at")
         return [
             r
             for r in self._records
@@ -346,9 +361,35 @@ class ActionLedger:
             and (risk_level is None or r.risk_level == risk_level)
             and (outcome is None or r.outcome == outcome)
             and (object_ref is None or r.object_ref == object_ref)
+            and (policy_version is None or r.policy_version == policy_version)
             and (start_at is None or r.created_at is not None and _aware(r.created_at) >= start_at)
             and (end_at is None or r.created_at is not None and _aware(r.created_at) <= end_at)
         ]
+
+    def build_dashboard(
+        self,
+        action_type: ActionType | None = None,
+        risk_level: RiskLevel | None = None,
+        outcome: PolicyOutcome | None = None,
+        object_ref: str | None = None,
+        start_at: datetime | None = None,
+        end_at: datetime | None = None,
+        policy_version: str | None = None,
+    ) -> AuditDashboardReport:
+        records = tuple(
+            self.query(
+                action_type, risk_level, outcome, object_ref, start_at, end_at, policy_version
+            )
+        )
+        counts = self.summarize(records)
+        versions = Counter(record.policy_version for record in records)
+        return AuditDashboardReport(
+            len(records),
+            records,
+            tuple(sorted(counts["outcome"].items())),
+            tuple(sorted(counts["risk_level"].items())),
+            tuple(sorted(versions.items())),
+        )
 
     def summarize(
         self, records: Iterable[ActionLedgerRecord] | None = None
@@ -363,7 +404,7 @@ class ActionLedger:
 
 class RBACGuard:
     _allowed = {
-        Role.PLANNER: {"read", "run", "resume"},
+        Role.PLANNER: {"read", "run", "resume", "configure_policy"},
         Role.BUYER: {"read", "run"},
         Role.VIEWER: {"read"},
         Role.APPROVER_MANAGER: {"read", "approve", "reject"},
@@ -373,7 +414,7 @@ class RBACGuard:
         Role.ADS_OPERATOR: {"read", "run"},
         Role.CS_AGENT: {"read", "run"},
         Role.SAFETY_OFFICER: {"read"},
-        Role.ADMIN: {"read", "run", "resume"},
+        Role.ADMIN: {"read", "run", "resume", "configure_policy"},
     }
 
     @classmethod
@@ -423,9 +464,15 @@ _APPROVERS = {
 }
 
 
-def _assess(intent: ActionIntent, policy: PolicyVersion, risk: RiskLevel) -> PolicyReplayResult:
+def _assess(
+    intent: ActionIntent,
+    policy: PolicyVersion,
+    risk: RiskLevel,
+    *,
+    mode: AutonomyLevel | None = None,
+) -> PolicyReplayResult:
     RBACGuard.require(intent.actor_role, "read" if intent.action_type == ActionType.READ else "run")
-    outcome = _decide(intent, risk, policy.autonomy_level)
+    outcome = _decide(intent, risk, mode or policy.autonomy_level)
     chain: tuple[str, ...] = ()
     if outcome == PolicyOutcome.APPROVAL:
         chain = ("采购经理",)
@@ -435,7 +482,15 @@ def _assess(intent: ActionIntent, policy: PolicyVersion, risk: RiskLevel) -> Pol
 
 
 class ControlPlane:
-    __slots__ = ("_approvals", "_clock", "ledger", "_policies", "_state_lock", "_active")
+    __slots__ = (
+        "_approvals",
+        "_clock",
+        "ledger",
+        "_policies",
+        "_state_lock",
+        "_active",
+        "_autonomy_override",
+    )
 
     def __init__(
         self,
@@ -447,6 +502,7 @@ class ControlPlane:
         self._state_lock: StateLock = state_lock if state_lock is not None else _NoOpLock()
         self._active: dict[str, object] = {}
         self._policies = registry
+        self._autonomy_override: AutonomyLevel | None = None
         self.ledger = ledger if ledger is not None else ActionLedger()
         self._approvals: dict[str, ApprovalRequest] = {}
         self._clock = clock if clock is not None else lambda: datetime.now(UTC)
@@ -454,6 +510,51 @@ class ControlPlane:
     @property
     def policy_registry(self) -> PolicyRegistry:
         return self._policies
+
+    @property
+    def autonomy_level(self) -> AutonomyLevel:
+        return self.policy_snapshot()[1]
+
+    def policy_snapshot(self) -> tuple[PolicyVersion, AutonomyLevel]:
+        """Read the active version once so denials are stamped with the assessed policy."""
+        policy = self._policies.active
+        return policy, self._autonomy_override or policy.autonomy_level
+
+    def set_autonomy_level(self, level: AutonomyLevel, *, actor_role: Role) -> AutonomyLevel:
+        RBACGuard.require(actor_role, "configure_policy")
+        if not isinstance(level, AutonomyLevel):
+            raise TypeError("expected AutonomyLevel")
+        with self._state_lock:
+            self._autonomy_override = level
+        return level
+
+    def register_policy(
+        self, policy: PolicyVersion, *, actor_role: Role, activate: bool = False
+    ) -> PolicyVersion:
+        RBACGuard.require(actor_role, "configure_policy")
+        with self._state_lock:
+            self._policies.register(policy)
+            if activate:
+                self._policies.activate(policy.version)
+            return self._policies.active
+
+    def rollback_policy(self, version: str, *, actor_role: Role) -> PolicyVersion:
+        RBACGuard.require(actor_role, "configure_policy")
+        with self._state_lock:
+            self._policies.rollback(version)
+            return self._policies.active
+
+    def replay_across_versions(
+        self, intent: ActionIntent, versions: Sequence[str], *, fx: ExchangeRate | None = None
+    ) -> tuple[PolicyReplayResult, ...]:
+        if not versions:
+            raise PolicyNotFoundError("at least one policy version required")
+        policies = tuple(self._policies.get(version) for version in versions)
+        mode = self.autonomy_level
+        return tuple(
+            _assess(intent, policy, policy.assess_risk(intent.amount, fx=fx), mode=mode)
+            for policy in policies
+        )
 
     def get_approval(self, approval_id: str) -> ApprovalSnapshot:
         with self._state_lock:
@@ -481,7 +582,7 @@ class ControlPlane:
 
     def _require_approved_execution(self, actor_role: Role) -> None:
         RBACGuard.require(actor_role, "resume")
-        if self._policies.active.autonomy_level is AutonomyLevel.ASSISTED:
+        if self.autonomy_level is AutonomyLevel.ASSISTED:
             raise PermissionDenied("Assisted mode blocks approved execution")
 
     def execute_approved(self, approval_id: str, actor_role: Role) -> None:
@@ -526,10 +627,17 @@ class ControlPlane:
                 self._active.pop(approval_id)
 
     def replay(
-        self, intent: ActionIntent, policy_version: str, *, fx: ExchangeRate | None = None
+        self,
+        intent: ActionIntent,
+        policy_version: str | None = None,
+        *,
+        fx: ExchangeRate | None = None,
     ) -> PolicyReplayResult:
-        policy = self._policies.get(policy_version)
-        return _assess(intent, policy, policy.assess_risk(intent.amount, fx=fx))
+        policy, mode = self.policy_snapshot()
+        if policy_version is not None and policy_version != policy.version:
+            policy = self._policies.get(policy_version)
+            mode = policy.autonomy_level
+        return _assess(intent, policy, policy.assess_risk(intent.amount, fx=fx), mode=mode)
 
     def evaluate(
         self,
@@ -538,7 +646,7 @@ class ControlPlane:
         fx: ExchangeRate | None = None,
         now: datetime | None = None,
     ) -> ControlPlaneDecision:
-        policy = self._policies.active
+        policy, mode = self.policy_snapshot()
         risk = policy.assess_risk(intent.amount, fx)
         timestamp = _aware(self._clock() if now is None else now)
         seq = len(self.ledger) + 1
@@ -559,7 +667,7 @@ class ControlPlane:
             )
 
         try:
-            result = _assess(intent, policy, risk)
+            result = _assess(intent, policy, risk, mode=mode)
         except PermissionDenied:
             record(PolicyOutcome.DENY)
             raise

@@ -1,0 +1,54 @@
+{
+  "acc_018_policy_replay": {
+    "amount": "500.00",
+    "currency": "CNY",
+    "object_ref": "sku-A",
+    "action_type": "draft",
+    "reversibility": true,
+    "autonomy_level": "autonomous",
+    "policies": [
+      {"version": "v1", "low_threshold": "1000", "high_threshold": "5000", "risk_level": "low", "outcome": "auto"},
+      {"version": "v2", "low_threshold": "100", "high_threshold": "5000", "risk_level": "medium", "outcome": "approval"}
+    ]
+  },
+  "acc_019_audit_dashboard": {
+    "records": [
+      {"record_id": "a", "action_type": "draft", "object_ref": "sku-A", "risk_level": "low", "outcome": "auto", "policy_version": "v1", "created_at": "2026-09-16T00:00:00Z"},
+      {"record_id": "b", "action_type": "purchase_order", "object_ref": "sku-B", "risk_level": "medium", "outcome": "approval", "policy_version": "v2", "created_at": "2026-09-17T00:00:00Z"},
+      {"record_id": "c", "action_type": "payment", "object_ref": "sku-B", "risk_level": "high", "outcome": "deny", "policy_version": "v2", "created_at": "2026-09-18T00:00:00Z"},
+      {"record_id": "legacy", "action_type": "draft", "object_ref": "sku-A", "risk_level": "low", "outcome": "auto", "policy_version": "v1"}
+    ],
+    "queries": [
+      {
+        "filters": {},
+        "ids": ["a", "b", "c", "legacy"],
+        "by_outcome": {"auto": 2, "approval": 1, "deny": 1},
+        "by_risk_level": {"low": 2, "medium": 1, "high": 1},
+        "by_policy_version": {"v1": 2, "v2": 2}
+      },
+      {
+        "filters": {"start_at": "2026-09-16T00:00:00Z", "end_at": "2026-09-17T00:00:00Z"},
+        "ids": ["a", "b"],
+        "by_outcome": {"auto": 1, "approval": 1},
+        "by_risk_level": {"low": 1, "medium": 1},
+        "by_policy_version": {"v1": 1, "v2": 1}
+      },
+      {
+        "filters": {"action_type": "draft", "risk_level": "low", "outcome": "auto", "object_ref": "sku-A", "policy_version": "v1", "start_at": "2026-09-16T00:00:00Z"},
+        "ids": ["a"],
+        "by_outcome": {"auto": 1},
+        "by_risk_level": {"low": 1},
+        "by_policy_version": {"v1": 1}
+      }
+    ]
+  },
+  "autonomy_matrix_cases": [
+    {"level": "assisted", "payment": "deny", "irreversible_po": "deny"},
+    {"level": "semi_auto", "payment": "deny", "irreversible_po": "approval"},
+    {"level": "autonomous", "payment": "deny", "irreversible_po": "approval"}
+  ],
+  "explanation_cases": [
+    {"case_id": "srs_main_230_to_240", "facts": ["store-A_T恤_白_M", "2026-09-16", "ok", "230", "240", "4800.00", "CNY"]},
+    {"case_id": "missing_sales_empty", "facts": ["store-A_T恤_白_M", "2026-09-16", "stop", "missing_sales"]}
+  ]
+}

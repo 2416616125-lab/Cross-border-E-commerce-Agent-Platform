@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -23,7 +23,14 @@ from jun_commerce.domain.ads_operations import (
 from jun_commerce.domain.product_research.models import Marketplace
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
-from jun_commerce.domain.shared.control_plane import Role
+from jun_commerce.domain.shared.control_plane import (
+    ActionLedgerRecord,
+    ActionType,
+    AutonomyLevel,
+    PolicyOutcome,
+    RiskLevel,
+    Role,
+)
 from jun_commerce.domain.shared.tools import ToolDescriptor
 from jun_commerce.domain.supply_chain.models import ArrivalTracking, CheckpointStatus
 
@@ -501,3 +508,71 @@ class CompliancePrecheckRequest(RequestModel):
     category: Text
     as_of: date | None = None
     submitted_materials: tuple[SubmittedMaterial, ...] = ()
+
+
+def _autonomy_input(value: object) -> object:
+    if isinstance(value, str):
+        return "semi_auto" if value.lower() == "supervised" else value.lower()
+    return value
+
+
+AutonomyInput = Annotated[AutonomyLevel, BeforeValidator(_autonomy_input)]
+PolicyThreshold = Annotated[Decimal, Field(gt=0, allow_inf_nan=False), BeforeValidator(_rate_input)]
+
+
+class AutonomyRequest(RequestModel):
+    autonomy_level: AutonomyInput
+
+
+class PolicyRegistration(RequestModel):
+    low_threshold: PolicyThreshold
+    high_threshold: PolicyThreshold
+    currency: Text = "CNY"
+    autonomy_level: AutonomyInput = AutonomyLevel.SEMI_AUTO
+
+
+class PolicyRollbackRequest(RequestModel):
+    version: Text
+    register: PolicyRegistration | None = None
+
+
+class PolicyReplayRequest(RequestModel):
+    action_type: ActionType
+    object_ref: Text
+    amount: Annotated[
+        Decimal,
+        Field(ge=0, max_digits=20, decimal_places=2, allow_inf_nan=False),
+        BeforeValidator(_rate_input),
+    ]
+    currency: Text
+    reversibility: StrictBool
+    versions: list[Text] = Field(min_length=1)
+
+
+class AuditDashboardRequest(RequestModel):
+    action_type: ActionType | None = None
+    risk_level: RiskLevel | None = None
+    outcome: PolicyOutcome | None = None
+    object_ref: Text | None = None
+    policy_version: Text | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class AuditDashboardResponse(BaseModel):
+    total_count: int
+    records: tuple[ActionLedgerRecord, ...]
+    by_outcome: dict[str, int]
+    by_risk_level: dict[str, int]
+    by_policy_version: dict[str, int]
+
+
+class ExplainRunRequest(RequestModel):
+    run_id: Text
+
+
+class ExplainScenarioRequest(RequestModel):
+    case_id: Text | None = None
+    sku: Text | None = None
+    as_of: date | None = None
+    idempotency_key: Text | None = None

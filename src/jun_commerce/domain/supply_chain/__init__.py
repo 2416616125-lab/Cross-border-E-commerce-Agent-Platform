@@ -1,3 +1,10 @@
+from .explanation import (
+    DecisionExplanation,
+    PurchasePlan,
+    RunCheckpoint,
+    render_deterministic_explanation,
+    verify_explanation_grounding,
+)
 from .models import ArrivalTracking, CheckpointStatus, WorkflowCheckpoint
 from .ports import (
     CheckpointRepository,
@@ -27,6 +34,11 @@ from .supplier_scoring import (
 )
 
 __all__ = [
+    "DecisionExplanation",
+    "PurchasePlan",
+    "RunCheckpoint",
+    "render_deterministic_explanation",
+    "verify_explanation_grounding",
     "ArrivalTracking",
     "CheckpointRepository",
     "CheckpointStatus",

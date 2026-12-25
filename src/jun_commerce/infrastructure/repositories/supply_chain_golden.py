@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Never
+
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from jun_commerce.application import SupplyChainService
 from jun_commerce.domain.shared import (
@@ -22,6 +24,7 @@ from jun_commerce.domain.shared import (
     Role,
     StopReason,
 )
+from jun_commerce.domain.shared.control_plane import ActionType, RiskLevel
 from jun_commerce.domain.supply_chain import (
     ERPReceiptStatus,
     PurchaseOrderStatus,
@@ -362,3 +365,98 @@ class InMemorySupplierCatalogRepository:
 
     def list_candidates(self, sku_key: str) -> tuple[SupplierCandidate, ...]:
         return self._catalog.get(sku_key, ())
+
+
+class _P2Model(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid", strict=True, str_min_length=1, str_strip_whitespace=True
+    )
+
+
+class _ReplayPolicy(_P2Model):
+    version: str
+    low_threshold: str = Field(pattern=r"^[0-9]+(\.[0-9]+)?$")
+    high_threshold: str = Field(pattern=r"^[0-9]+(\.[0-9]+)?$")
+    risk_level: RiskLevel
+    outcome: PolicyOutcome
+
+    def policy(self, currency: str) -> PolicyVersion:
+        return PolicyVersion(
+            self.version,
+            Decimal(self.low_threshold),
+            Decimal(self.high_threshold),
+            currency=currency,
+        )
+
+
+class _ReplayCase(_P2Model):
+    amount: str = Field(pattern=r"^[0-9]+(\.[0-9]{1,2})?$")
+    currency: str
+    object_ref: str
+    action_type: ActionType
+    reversibility: bool
+    autonomy_level: AutonomyLevel
+    policies: tuple[_ReplayPolicy, _ReplayPolicy]
+
+
+class _AuditRecord(_P2Model):
+    record_id: str
+    action_type: ActionType
+    object_ref: str
+    risk_level: RiskLevel
+    outcome: PolicyOutcome
+    policy_version: str
+    created_at: datetime | None = None
+
+
+class _AuditFilters(_P2Model):
+    action_type: ActionType | None = None
+    object_ref: str | None = None
+    risk_level: RiskLevel | None = None
+    outcome: PolicyOutcome | None = None
+    policy_version: str | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class _AuditQuery(_P2Model):
+    filters: _AuditFilters
+    ids: tuple[str, ...]
+    by_outcome: dict[str, PositiveInt]
+    by_risk_level: dict[str, PositiveInt]
+    by_policy_version: dict[str, PositiveInt]
+
+
+class _AuditCase(_P2Model):
+    records: tuple[_AuditRecord, ...] = Field(min_length=2)
+    queries: tuple[_AuditQuery, ...] = Field(min_length=2)
+
+
+class _AutonomyCase(_P2Model):
+    level: AutonomyLevel
+    payment: PolicyOutcome
+    irreversible_po: PolicyOutcome
+
+
+class _ExplanationCase(_P2Model):
+    case_id: str
+    facts: tuple[str, ...] = Field(min_length=1)
+
+
+class SupplyChainP2Cases(_P2Model):
+    acc_018_policy_replay: _ReplayCase
+    acc_019_audit_dashboard: _AuditCase
+    autonomy_matrix_cases: tuple[_AutonomyCase, _AutonomyCase, _AutonomyCase]
+    explanation_cases: tuple[_ExplanationCase, ...] = Field(min_length=2)
+
+
+def load_supply_chain_p2_cases(path: Path = DEFAULT_DIR) -> SupplyChainP2Cases:
+    source = path / "p2_cases.json" if path.is_dir() else path
+    cases = SupplyChainP2Cases.model_validate_json(source.read_bytes())
+    replay = cases.acc_018_policy_replay
+    _money(replay.amount, replay.currency)
+    if len({row.policy(replay.currency).version for row in replay.policies}) != 2:
+        raise ValueError("Expected two distinct policy versions")
+    if {case.level for case in cases.autonomy_matrix_cases} != set(AutonomyLevel):
+        raise ValueError("Incomplete autonomy matrix")
+    return cases
