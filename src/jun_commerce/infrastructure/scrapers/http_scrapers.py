@@ -612,6 +612,64 @@ def _product_price(record: dict[str, Any], market: Marketplace) -> Money | None:
     return None
 
 
+def _clean_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _product_brand(record: dict[str, Any]) -> str | None:
+    brand = record.get("brand")
+    direct = _clean_text(brand.get("name") if isinstance(brand, dict) else brand)
+    if direct:
+        return direct
+    for field in ("attributes", "specifications"):
+        entries = record.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            value = _clean_text(entry.get("value"))
+            if value and any(_clean_text(entry.get(k)).lower() == "brand" for k in ("name", "key")):
+                return value
+    return None
+
+
+def _summary_reviews(summary: dict[str, Any], market: Marketplace, asin: str) -> list[ReviewSample]:
+    reviews = []
+    seen: set[tuple[str, str]] = set()
+    aspects = summary.get("aspects")
+    for aspect in aspects if isinstance(aspects, list) else []:
+        if not isinstance(aspect, dict):
+            continue
+        snippets = aspect.get("review_snippets")
+        if not isinstance(snippets, list):
+            continue
+        name = _clean_text(aspect.get("name")) or None
+        sentiment = _clean_text(aspect.get("sentiment")).lower()
+        if sentiment not in ("positive", "negative", "mixed"):
+            sentiment = "mixed"
+        for row in snippets:
+            if not isinstance(row, dict):
+                continue
+            text = (
+                _clean_text(row.get("snippet"))
+                or _clean_text(row.get("text"))
+                or _clean_text(row.get("body"))
+            )
+            if not text:
+                continue
+            path = re.split(r"[?#]", _clean_text(row.get("link")), maxsplit=1)[0]
+            review_id = path.rstrip("/").rsplit("/", 1)[-1]
+            key = ("id", review_id) if re.fullmatch("R[A-Za-z0-9]+", review_id) else ("text", text)
+            if key in seen:
+                continue
+            seen.add(key)
+            reviews.append(ReviewSample(asin, None, text, market, sentiment=sentiment, aspect=name))
+    if not reviews and (body := _clean_text(summary.get("summary"))):
+        reviews.append(ReviewSample(asin, None, body, market, sentiment="mixed", aspect="summary"))
+    return reviews
+
+
 def _product_reviews(
     payload: dict[str, Any], product: dict[str, Any], market: Marketplace, asin: str
 ) -> list[ReviewSample]:
@@ -642,7 +700,7 @@ def _product_reviews(
                     continue
                 review_id = review_id or row_asin
             review = _review(row, market, asin)
-            if not review:
+            if review is None or review.rating is None:
                 continue
             if review_id:
                 if review_id in ids:
@@ -654,6 +712,9 @@ def _product_reviews(
                     continue
                 anonymous.add(key)
             reviews.append(review)
+    summary = payload.get("ai_summary")
+    if not reviews and isinstance(summary, dict):
+        return _summary_reviews(summary, market, asin)
     return reviews
 
 
@@ -802,6 +863,7 @@ class HttpResearchDataProvider:
             if str(source.get("asin", source.get("ASIN", asin))).upper() != asin:
                 raise _CollectionError("商品不匹配")
         record["price"] = _product_price(record, market)
+        record["brand"] = _product_brand(record)
         record.pop("extracted_price", None)
         record.setdefault("product_url", record.get("link") or f"https://www.{domain}/dp/{asin}")
         listing = _listing(record, market, asin)

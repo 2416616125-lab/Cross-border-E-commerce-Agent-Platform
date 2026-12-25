@@ -489,24 +489,39 @@ def compute_review_analysis(
     praise: Counter[str] = Counter()
     pain: Counter[str] = Counter()
     for r in rows:
-        star = int(r.rating)
-        counts[star] += 1
+        if r.rating is not None:
+            star = int(r.rating)
+            counts[star] += 1
+            match_praise = star >= 4
+            match_pain = star <= 3
+        else:
+            match_praise = r.sentiment in ("positive", "mixed")
+            match_pain = r.sentiment in ("negative", "mixed")
         words = r.text.casefold()
         tokens = set(re.findall(r"[a-z]+", words))
-        if star >= 4:
+        if match_praise:
             praise.update(w for w in _PRAISE if matches(w, words, tokens))
-        if star <= 3:
+        if match_pain:
             pain.update(w for w in _FIXES if matches(w, words, tokens))
     n = len(rows)
+    rated_count = sum(counts.values())
+    if not n:
+        evidence = "无匹配评论数据"
+    elif not rated_count:
+        evidence = "基于买家摘要摘录匹配卖点与痛点（缺逐条星级）"
+    elif rated_count < n:
+        evidence = "按星级统计情感并结合无星级摘录匹配评论关键词"
+    else:
+        evidence = "按星级统计情感并匹配评论关键词"
     problems = tuple(k for k, _ in pain.most_common())
     data = ReviewAnalysis(
         targets,
         n,
-        safe_ratio(sum(k * v for k, v in counts.items()), n),
+        safe_ratio(sum(k * v for k, v in counts.items()), rated_count),
         counts,
-        safe_ratio(counts[4] + counts[5], n),
-        safe_ratio(counts[3], n),
-        safe_ratio(counts[1] + counts[2], n),
+        safe_ratio(counts[4] + counts[5], rated_count),
+        safe_ratio(counts[3], rated_count),
+        safe_ratio(counts[1] + counts[2], rated_count),
         tuple(k for k, _ in praise.most_common()),
         problems,
         tuple(_FIXES[k] for k in problems),
@@ -515,7 +530,7 @@ def compute_review_analysis(
         "review",
         data,
         source,
-        "按星级统计情感并匹配评论关键词" if n else "无匹配评论数据",
+        evidence,
         Confidence.MEDIUM if n else Confidence.LOW,
         updated_at,
     )

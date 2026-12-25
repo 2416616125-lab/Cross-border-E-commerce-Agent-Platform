@@ -11,7 +11,10 @@ import pytest
 
 from jun_commerce.application import ProductResearchService
 from jun_commerce.config import Settings
-from jun_commerce.domain.product_research.calculators import compute_trend_analysis
+from jun_commerce.domain.product_research.calculators import (
+    compute_review_analysis,
+    compute_trend_analysis,
+)
 from jun_commerce.domain.product_research.models import (
     Marketplace,
     PipelineStage,
@@ -641,6 +644,88 @@ def _searchapi_product(**fields):
         searchapi_api_key="test",
     )
     return provider._product(US, "B000000001")
+
+
+@patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
+def test_searchapi_summary_reviews_share_product_cache():
+    link = "https://www.amazon.com/gp/customer-reviews/R2VVMAWRHI6OGF"
+    payload = {
+        "product": {
+            "asin": "B000000001",
+            "title": "Wireless mouse",
+            "attributes": [{"name": "Brand", "value": "Razer"}],
+            "reviews": 2609,
+            "rating": 4.6,
+        },
+        "ai_summary": {
+            "summary": "Ignored when snippets exist",
+            "aspects": [
+                {
+                    "name": "Build",
+                    "sentiment": "Positive",
+                    "review_snippets": [
+                        {"snippet": "Durable", "link": link},
+                    ],
+                },
+                {
+                    "name": "Noise",
+                    "sentiment": "NEGATIVE",
+                    "review_snippets": [
+                        {"snippet": "Duplicate", "link": link + "/?ref=review"},
+                        {"text": "Noisy"},
+                        {"body": " Noisy "},
+                    ],
+                },
+                {"sentiment": "unknown", "review_snippets": [{"body": "Lightweight but cheap"}]},
+            ],
+        },
+    }
+    transport = Mock(side_effect=[(200, "[]"), (200, json.dumps(payload))])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    (item,), source, stamp = provider.fetch_competitors("", US, ["B000000001"])
+    assert (item.brand, item.review_count) == ("Razer", 2609)
+    rows, origin, updated = provider.fetch_reviews(["b000000001"], US)
+    assert transport.call_count == 2
+    assert (origin, updated) == (source, stamp)
+    assert [(r.rating, r.text, r.sentiment, r.aspect) for r in rows] == [
+        (None, "Durable", "positive", "Build"),
+        (None, "Noisy", "negative", "Noise"),
+        (None, "Lightweight but cheap", "mixed", None),
+    ]
+    data = compute_review_analysis([item.asin], rows, source=origin, updated_at=updated).data
+    assert data.total_reviews == 3 and data.average_rating is None
+    assert sum(data.rating_distribution.values()) == 0
+    assert data.pain_points == ("noisy", "cheap")
+    assert data.praise_points == ("durable", "lightweight")
+
+
+def test_searchapi_summary_and_brand_fallback_order():
+    product = {
+        "asin": "B000000001",
+        "title": "Mouse",
+        "brand": " ",
+        "specifications": [{"key": "bRaNd", "value": "Razer"}],
+    }
+    summary = {"aspects": [{"review_snippets": [{"snippet": " "}]}], "summary": "Good but noisy"}
+    (item,), (row,) = _searchapi_product(
+        product=product, ai_summary=summary, reviews=[{"rating": 0}]
+    )
+    assert item.brand == "Razer"
+    assert (row.rating, row.text, row.sentiment, row.aspect) == (
+        None,
+        "Good but noisy",
+        "mixed",
+        "summary",
+    )
+    (item,), (row,) = _searchapi_product(
+        product={**product, "brand": "Original"},
+        ai_summary=summary,
+        review_results={"local": [{"rating": 4, "text": "Good"}]},
+    )
+    assert item.brand == "Original"
+    assert (row.rating, row.text) == (Decimal(4), "Good")
 
 
 def test_product_reviews_deduplicate_ids_separately_from_anonymous_reviews():
