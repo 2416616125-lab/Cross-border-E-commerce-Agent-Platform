@@ -8,9 +8,20 @@ from .models import (
     ReplenishmentDraft,
     ReplenishmentRule,
     SalesWindow,
+    WorkflowCheckpoint,
 )
 from .purchase_order import ERPReceipt, PurchaseOrder
 from .supplier_scoring import SupplierCandidate
+
+
+class CheckpointRepository(Protocol):
+    def get(self, run_id: str) -> WorkflowCheckpoint | None: ...
+
+    def get_by_idempotency_key(self, idempotency_key: str) -> WorkflowCheckpoint | None: ...
+
+    def save(self, checkpoint: WorkflowCheckpoint) -> None: ...
+
+    def list_all(self) -> tuple[WorkflowCheckpoint, ...]: ...
 
 
 class SalesRepository(Protocol):

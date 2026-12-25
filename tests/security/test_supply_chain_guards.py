@@ -29,6 +29,7 @@ from jun_commerce.domain.supply_chain import (
     PurchaseOrderConflictError,
     PurchaseOrderStateError,
     PurchaseOrderStatus,
+    SupplierCandidate,
     transition_purchase_order,
 )
 from jun_commerce.domain.supply_chain.models import (
@@ -77,6 +78,36 @@ def make_service(mode=AutonomyLevel.AUTONOMOUS):
         ControlPlane(registry),
         registry,
     )
+
+
+@pytest.mark.parametrize("role", [role for role in Role if role not in (Role.PLANNER, Role.BUYER)])
+def test_acc_017_run_denied_before_draft_or_checkpoint(role):
+    svc = make_service()
+    with pytest.raises(PermissionDenied):
+        svc.run_end_to_end(**(RUN | {"actor_role": role}))
+    assert svc.draft_repo.get_by_idempotency_key("draft") is None
+    assert svc.po_repo.get_by_idempotency_key("draft") is None
+    assert not svc.list_checkpoints()
+    svc.erp_port.create_purchase_order.assert_not_called()
+
+
+def test_acc_017_buyer_can_start_only_planner_can_resume_after_approval():
+    svc = make_service()
+    pending = svc.run_end_to_end(
+        **RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")]
+    )
+    assert pending.po_id and pending.initiator_role is Role.BUYER
+    with pytest.raises(PermissionDenied):
+        svc.resume_run(pending.run_id, actor_role=Role.PLANNER)
+    svc.approve_purchase_order(pending.po_id, Role.APPROVER_MANAGER)
+    for role in Role:
+        if role is not Role.PLANNER:
+            with pytest.raises(PermissionDenied):
+                svc.resume_run(pending.run_id, actor_role=role)
+    with pytest.raises(PermissionDenied):
+        svc.run_end_to_end(**(RUN | {"actor_role": Role.VIEWER}))
+    assert svc.list_checkpoints() == (pending,)
+    svc.erp_port.create_purchase_order.assert_not_called()
 
 
 def test_viewer_denied_and_audited():

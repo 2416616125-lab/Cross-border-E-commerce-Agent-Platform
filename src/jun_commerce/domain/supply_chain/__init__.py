@@ -1,4 +1,11 @@
-from .ports import ERPPort, PurchaseOrderRepository, SupplierCatalogRepository, SupplierRepository
+from .models import ArrivalTracking, CheckpointStatus, WorkflowCheckpoint
+from .ports import (
+    CheckpointRepository,
+    ERPPort,
+    PurchaseOrderRepository,
+    SupplierCatalogRepository,
+    SupplierRepository,
+)
 from .purchase_order import (
     ERPReceipt,
     ERPReceiptStatus,
@@ -20,6 +27,9 @@ from .supplier_scoring import (
 )
 
 __all__ = [
+    "ArrivalTracking",
+    "CheckpointRepository",
+    "CheckpointStatus",
     "ERPPort",
     "ERPReceipt",
     "ERPReceiptStatus",
@@ -35,6 +45,7 @@ __all__ = [
     "SupplierRepository",
     "SupplierScoreBreakdown",
     "SupplierSelectionResult",
+    "WorkflowCheckpoint",
     "build_purchase_order_intent",
     "evaluate_replenishment",
     "mark_erp_submission_attempted",

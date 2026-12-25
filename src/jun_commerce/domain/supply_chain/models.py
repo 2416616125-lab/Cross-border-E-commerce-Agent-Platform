@@ -1,13 +1,60 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 
-from jun_commerce.domain.shared.control_plane import ControlPlaneDecision
+from jun_commerce.domain.shared.control_plane import ControlPlaneDecision, Role
 from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
+
+
+class CheckpointStatus(str, Enum):  # noqa: UP042
+    PENDING_APPROVAL = "pending_approval"
+    COMPLETED = "completed"
+    STOPPED = "stopped"
+    REJECTED = "rejected"
+
+
+@dataclass(frozen=True)
+class ArrivalTracking:
+    po_id: str
+    erp_po_no: str
+    sku_key: str
+    supplier_id: str
+    quantity: int
+    order_date: date
+    lead_time_days: int
+    eta_date: date
+    status: str = "in_transit"
+
+    def __post_init__(self) -> None:
+        _require_ints(self.quantity, self.lead_time_days)
+        if self.quantity <= 0 or self.lead_time_days <= 0:
+            raise ValueError("Quantity and lead time must be positive")
+        if self.eta_date != self.order_date + timedelta(days=self.lead_time_days):
+            raise ValueError("ETA differs from order date plus lead time")
+
+
+@dataclass(frozen=True)
+class WorkflowCheckpoint:
+    run_id: str
+    sku_key: str
+    as_of: date
+    idempotency_key: str
+    status: CheckpointStatus
+    initiator_role: Role
+    suggested_qty: int | None = None
+    selected_supplier_id: str | None = None
+    supplier_rationale: str = ""
+    po_id: str | None = None
+    approval_id: str | None = None
+    erp_po_no: str | None = None
+    arrival_tracking: ArrivalTracking | None = None
+    stop_reason: StopReason | None = None
+    detail: str = ""
+    supplier_lead_time_days: int | None = None
 
 
 class ReplenishmentStatus(str, Enum):  # noqa: UP042
@@ -204,6 +251,19 @@ class ReplenishmentCalculation:
     net_gap: Decimal
     suggested_qty: int
     cargo_value: Money
+
+    def budget_stop_reason(
+        self, *limits: Money | None, unit_price: Money | None = None
+    ) -> StopReason | None:
+        amount = self.cargo_value if unit_price is None else unit_price.multiply(self.suggested_qty)
+        for limit in limits:
+            if limit is None:
+                continue
+            if amount.currency != limit.currency:
+                return StopReason.MISSING_FX
+            if amount > limit:
+                return StopReason.BUDGET_CONFLICT
+        return None
 
     def __post_init__(self) -> None:
         _require_ints(self.effective_in_transit, self.suggested_qty)
