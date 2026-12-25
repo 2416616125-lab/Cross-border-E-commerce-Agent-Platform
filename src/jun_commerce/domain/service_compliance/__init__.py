@@ -36,6 +36,21 @@ from .models import (
     ServiceWorkflowState,
     ThreeCTriageCategory,
 )
+from .p1_workflows import (
+    ConflictResolutionStep,
+    ConflictStepName,
+    KnowledgeChunk,
+    RawKnowledgeDocument,
+    ReturnDetailRecord,
+    ReturnRootCauseReport,
+    ReturnRootCauseSlice,
+    ReturnSliceDimension,
+    ReviewEvidenceChain,
+    RuleConflictResolution,
+    analyze_return_root_cause,
+    chunk_knowledge_document,
+    resolve_rule_conflicts,
+)
 from .ports import (
     ApiKeyRoleResolverPort,
     EmbeddingPort,
@@ -53,6 +68,19 @@ from .returns_and_rma import (
 )
 
 __all__ = [
+    "ConflictResolutionStep",
+    "ConflictStepName",
+    "KnowledgeChunk",
+    "RawKnowledgeDocument",
+    "ReturnDetailRecord",
+    "ReturnRootCauseReport",
+    "ReturnRootCauseSlice",
+    "ReturnSliceDimension",
+    "ReviewEvidenceChain",
+    "RuleConflictResolution",
+    "analyze_return_root_cause",
+    "chunk_knowledge_document",
+    "resolve_rule_conflicts",
     "build_service_intent_system_prompt",
     "build_query_rewrite_system_prompt",
     "AfterSalesFourNumbers",
