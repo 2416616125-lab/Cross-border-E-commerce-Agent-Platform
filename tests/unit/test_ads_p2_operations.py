@@ -23,6 +23,7 @@ from jun_commerce.domain.ads_operations import (
     review_search_terms,
     separate_brand_and_non_brand,
 )
+from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.repositories import InMemoryAdTrafficRepository
 
@@ -159,6 +160,20 @@ ROW = AdTrafficFact(
     "a", DAY, "shop", "brand", "s", "USD", 7, 100, 40, 1, 100, 200, keyword_text="Brand case"
 )
 GENERIC = replace(ROW, fact_id="b", search_term="case")
+LAG = replace(ROW, fact_id="lag", spend_cents=0, attributed_sales_cents=500)
+
+
+def test_inventory_card_blocks_unsynced_sales():
+    metrics = aggregate_single_group([LAG], observation_cutoff=DAY)
+    with pytest.raises(ValueError, match="^sales_without_spend_sync:"):
+        build_inventory_ads_decision_card(
+            sku=LAG.sku,
+            store_id=LAG.store_id,
+            available_inventory=50,
+            cover_days=Decimal("5"),
+            restock_eta_days=15,
+            metrics=metrics,
+        )
 
 
 def split(*rows):
@@ -181,6 +196,36 @@ def test_brand_weighting_and_search_priority():
     assert {"自然流量", "复购", "搜索结构"} <= set(report.incremental_evidence_needed)
 
 
+def test_brand_split_blocks_unsynced_sales_before_aggregation():
+    service = AdsOperationsService(InMemoryAdTrafficRepository([replace(ROW, spend_cents=0)]))
+    report = service.analyze_brand_split("shop", brand_terms=["brand"], observation_cutoff=DAY)
+    assert report.brand_funnel.groups == ()
+    (blocked,) = report.blocked_records
+    assert blocked.fact_id == ROW.fact_id
+    assert blocked.stop_reason is StopReason.SALES_WITHOUT_SPEND_SYNC
+    assert blocked.reason == "归因销售已更新但花费未同步，先核完整性再谈效果"
+    (alert,) = report.data_quality_alerts
+    assert alert.issue_type == DataQualityIssueType.SALES_WITHOUT_SPEND_SYNC
+    (lag_blocked,) = split(LAG).blocked_records
+    assert lag_blocked.stop_reason is StopReason.SALES_WITHOUT_SPEND_SYNC
+
+
+def test_split_counts_only_valid_unclassified_rows():
+    blank = replace(ROW, keyword_text=None)
+    report = split(
+        blank,
+        replace(blank, fact_id="late", business_date=date(2026, 1, 2)),
+        replace(blank, fact_id="both", currency=None, spend_cents=0),
+        replace(blank, fact_id="window", attribution_window_days=0),
+        replace(GENERIC, spend_cents=0),
+    )
+    assert report.unclassified_fact_count == 1
+    assert report.non_brand_funnel.groups == ()
+    assert [row.fact_id for row in report.blocked_records] == ["late", "both", "window", "b"]
+    assert "观察截点" in report.blocked_records[0].reason
+    assert "币种" in report.blocked_records[1].reason
+
+
 def test_split_preserves_grouping_and_blocks():
     report = split(
         ROW,
@@ -191,6 +236,7 @@ def test_split_preserves_grouping_and_blocks():
         replace(GENERIC, fact_id="f", attributed_sales_cents=0),
     )
     assert len(report.brand_funnel.groups) == 3
+    assert [row.fact_id for row in report.blocked_records] == ["e", "b"]
     assert report.brand_funnel.blocked_records[0].fact_id == "e"
     assert report.non_brand_funnel.blocked_records[0].fact_id == "b"
     assert report.non_brand_funnel.groups[0].acos is None

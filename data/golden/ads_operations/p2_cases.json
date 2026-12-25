@@ -1,0 +1,298 @@
+{
+  "breakeven_case": {
+    "pre_ad_contribution_margin": "0.30",
+    "attributed_sales": {
+      "cents": 100000,
+      "currency": "USD"
+    },
+    "profit_scope": {
+      "cogs_included": true,
+      "platform_fee_included": true,
+      "refund_included": false,
+      "attribution_note": "7 天归因",
+      "organic_overlap_note": "未剔除自然销售重叠"
+    },
+    "estimated_budget_cap": {
+      "cents": 30000,
+      "currency": "USD"
+    },
+    "breakeven_acos_display": "30.00%",
+    "is_universal_target_acos": false
+  },
+  "inventory_card_case": {
+    "case_id": "acc_033_classroom_funnel",
+    "sku": "sku-1",
+    "available_inventory": 50,
+    "cover_days": "5",
+    "restock_eta_days": 15,
+    "stockout_risk": "high",
+    "owners": [
+      "广告运营",
+      "商品运营",
+      "供应链计划"
+    ],
+    "auto_budget_reduced": false
+  },
+  "experiment_interference_cases": [
+    {
+      "item": {
+        "experiment_id": "exp-a",
+        "primary_variable": "竞价",
+        "concurrent_changes": [
+          "预算"
+        ]
+      },
+      "severity": "invalidated_multi_variable"
+    },
+    {
+      "item": {
+        "experiment_id": "exp-b",
+        "primary_variable": "竞价",
+        "promotions": [
+          "大促"
+        ],
+        "stockout_events": [
+          "缺货"
+        ]
+      },
+      "severity": "confounded_observe_with_caution"
+    }
+  ],
+  "brand_split_case": {
+    "observation_cutoff": "2026-01-20",
+    "facts": [
+      {
+        "fact_id": "b1",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 1000,
+        "attributed_sales_cents": 10000,
+        "search_term": "Luma lamp"
+      },
+      {
+        "fact_id": "b2",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2000,
+        "search_term": "luma desk"
+      },
+      {
+        "fact_id": "n1",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 2000,
+        "attributed_sales_cents": 10000,
+        "search_term": "desk lamp"
+      },
+      {
+        "fact_id": "n2",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 1000,
+        "attributed_sales_cents": 2000,
+        "search_term": "reading light"
+      },
+      {
+        "fact_id": "unknown",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 900,
+        "attributed_sales_cents": 1000,
+        "search_term": null
+      }
+    ],
+    "brand_terms": [
+      "luma"
+    ],
+    "brand_acos_display": "12.50%",
+    "non_brand_acos_display": "25.00%",
+    "unclassified_fact_count": 1
+  },
+  "search_term_review_case": {
+    "search_terms": [
+      "Rival lamp",
+      "包治近视",
+      "车载灯"
+    ],
+    "policy": {
+      "policy_version": "v1",
+      "competitor_trademarks": [
+        "Rival"
+      ],
+      "prohibited_phrases": [
+        "包治"
+      ],
+      "incompatible_attributes": [
+        "车载"
+      ]
+    },
+    "statuses": [
+      "flag_trademark_or_policy",
+      "flag_trademark_or_policy",
+      "fit_mismatch_review"
+    ],
+    "no_rule_status": "handoff_no_applicable_rule"
+  },
+  "data_quality_cases": [
+    {
+      "facts": [
+        {
+          "fact_id": "filtered-usd-7",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 40,
+          "attributed_orders": 4,
+          "spend_cents": 100,
+          "attributed_sales_cents": 500,
+          "search_term": null
+        }
+      ],
+      "expected_campaign_ids": [],
+      "issue_type": "unexpected_filter_drop",
+      "affected_ids": [
+        "CNY",
+        "14天"
+      ],
+      "expected_currencies": [
+        "USD",
+        "CNY"
+      ],
+      "expected_attribution_windows": [
+        7,
+        14
+      ]
+    },
+    {
+      "facts": [
+        {
+          "fact_id": "ok",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 40,
+          "attributed_orders": 4,
+          "spend_cents": 100,
+          "attributed_sales_cents": 500,
+          "search_term": null
+        }
+      ],
+      "expected_campaign_ids": [
+        "campaign-A",
+        "high-spend"
+      ],
+      "issue_type": "missing_high_spend_campaign",
+      "affected_ids": [
+        "high-spend"
+      ]
+    },
+    {
+      "facts": [
+        {
+          "fact_id": "lag",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 40,
+          "attributed_orders": 4,
+          "spend_cents": 0,
+          "attributed_sales_cents": 500,
+          "search_term": null
+        }
+      ],
+      "expected_campaign_ids": [],
+      "issue_type": "sales_without_spend_sync",
+      "affected_ids": [
+        "lag"
+      ]
+    },
+    {
+      "facts": [
+        {
+          "fact_id": "no-window",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": null,
+          "impressions": 2000,
+          "clicks": 40,
+          "attributed_orders": 4,
+          "spend_cents": 100,
+          "attributed_sales_cents": 500,
+          "search_term": null
+        },
+        {
+          "fact_id": "no-currency",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": null,
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 40,
+          "attributed_orders": 4,
+          "spend_cents": 100,
+          "attributed_sales_cents": 500,
+          "search_term": null
+        }
+      ],
+      "expected_campaign_ids": [],
+      "issue_type": "missing_attribution_or_currency",
+      "affected_ids": [
+        "no-window",
+        "no-currency"
+      ]
+    }
+  ]
+}

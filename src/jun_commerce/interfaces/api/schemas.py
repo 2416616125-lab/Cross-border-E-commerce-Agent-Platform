@@ -18,6 +18,7 @@ from pydantic import (
 from jun_commerce.domain.ads_operations import (
     AdAdjustmentType,
     AdDimension,
+    BrandSplitReport,
     BusinessModel,
     ExperimentDesignInput,
     FunnelDiagnosis,
@@ -350,6 +351,59 @@ def _rate_input(value: object) -> object:
 
 Rate = Annotated[Decimal, Field(ge=0, allow_inf_nan=False), BeforeValidator(_rate_input)]
 Days = Annotated[int, Field(strict=True, ge=0)]
+
+
+class AdsProfitScope(RequestModel):
+    cogs_included: StrictBool
+    platform_fee_included: StrictBool
+    refund_included: StrictBool
+    attribution_note: Text
+    organic_overlap_note: Text
+
+
+class AdsSales(RequestModel):
+    cents: int = Field(strict=True, ge=0)
+    currency: Text
+
+
+class AdsBreakevenRequest(RequestModel):
+    pre_ad_contribution_margin: Rate = Field(le=1)
+    attributed_sales: AdsSales
+    profit_scope: AdsProfitScope
+
+
+class AdsInventoryCardRequest(AdsFunnelRequest):
+    sku: Text
+    available_inventory: int = Field(strict=True, ge=0)
+    cover_days: Rate
+    restock_eta_days: Days
+    scale_up_requested: StrictBool = True
+
+
+BrandSplitResponse = BrandSplitReport
+
+
+class AdsBrandSplitRequest(AdsFunnelRequest):
+    brand_terms: tuple[Text, ...] = Field(min_length=1)
+
+
+class AdsReviewPolicy(RequestModel):
+    policy_version: Text
+    competitor_trademarks: tuple[Text, ...] = ()
+    prohibited_phrases: tuple[Text, ...] = ()
+    incompatible_attributes: tuple[Text, ...] = ()
+
+
+class AdsSearchReviewRequest(RequestModel):
+    search_terms: tuple[Text, ...] = Field(min_length=1)
+    policy: AdsReviewPolicy | None = None
+
+
+class AdsQualityRequest(RequestModel):
+    case_id: Text
+    expected_campaign_ids: tuple[Text, ...] = ()
+    expected_currencies: tuple[Text, ...] = ()
+    expected_attribution_windows: tuple[Annotated[int, Field(strict=True, gt=0)], ...] = ()
 
 
 class AdsModeRequest(AdsFunnelRequest):

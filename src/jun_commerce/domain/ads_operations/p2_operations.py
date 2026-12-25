@@ -4,14 +4,17 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 
+from ..shared.evidence import StopReason
 from ..shared.money import Money, format_percentage
 from .funnel_and_grouping import group_and_aggregate_funnel
 from .models import (
     AdTrafficFact,
+    BlockedAdRecord,
     FunnelAggregationResult,
     FunnelMetrics,
     _amount,
     _count,
+    _date,
     _required,
 )
 
@@ -161,6 +164,10 @@ def build_inventory_ads_decision_card(
     _nonnegative(cover_days)
     if metrics.group_key.store_id != store_id:
         raise ValueError("广告指标与库存店铺不一致")
+    if metrics.attributed_sales.cents > 0 and metrics.spend.cents == 0:
+        raise ValueError(
+            "sales_without_spend_sync: 归因销售已更新但花费未同步，先核数据完整性再生成联合决策卡"
+        )
     if type(scale_up_requested) is not bool:
         raise TypeError("expected boolean scale_up_requested")
 
@@ -300,6 +307,8 @@ class BrandSplitReport:
     incremental_evidence_needed: tuple[str, ...]
     same_acos_target_valid: bool = False
     incremental_lift_claimed: bool = False
+    blocked_records: tuple[BlockedAdRecord, ...] = ()
+    data_quality_alerts: tuple["DataQualityAlert", ...] = ()
 
     def __post_init__(self) -> None:
         if self.same_acos_target_valid is not False or self.incremental_lift_claimed is not False:
@@ -316,14 +325,40 @@ def separate_brand_and_non_brand(
     terms = _terms(brand_terms)
     if not terms:
         raise ValueError("brand_terms required")
-    _check_fact_ids(facts)
+    quality = detect_ad_data_quality_issues(facts)
+    _date(observation_cutoff)
+    affected = {alert.issue_type: set(alert.affected_ids) for alert in quality.alerts}
+    unsynced = affected.get(DataQualityIssueType.SALES_WITHOUT_SPEND_SYNC, set())
+    invalid = affected.get(DataQualityIssueType.MISSING_ATTRIBUTION_OR_CURRENCY, set())
+    blocked: dict[str, BlockedAdRecord] = {}
+    unclassified_invalid: list[AdTrafficFact] = []
     brand: list[AdTrafficFact] = []
     non_brand: list[AdTrafficFact] = []
     unclassified = 0
     for fact in facts:
+        missing = fact.fact_id in invalid
+        late = fact.business_date > observation_cutoff
+        if fact.fact_id in unsynced:
+            reasons = ["归因销售已更新但花费未同步，先核完整性再谈效果"]
+            if missing:
+                reasons.append("币种缺失或归因窗口缺失、无效")
+            if late:
+                reasons.append("业务日期晚于观察截点")
+            blocked[fact.fact_id] = BlockedAdRecord(
+                fact.fact_id,
+                fact.campaign_id,
+                StopReason.SALES_WITHOUT_SPEND_SYNC,
+                "；".join(reasons),
+                observation_cutoff,
+                "核对花费与归因销售同步时间，补齐数据后重新聚合",
+            )
+            continue
         text = fact.search_term or fact.keyword_text
         if not text:
-            unclassified += 1
+            if missing or late:
+                unclassified_invalid.append(fact)
+            else:
+                unclassified += 1
             continue
         normalized = text.lower()
         if any(term in normalized for term in terms):
@@ -338,14 +373,21 @@ def separate_brand_and_non_brand(
             min_clicks_for_conclusion=min_clicks_for_conclusion,
         )
 
+    brand_funnel = aggregate(brand)
+    non_brand_funnel = aggregate(non_brand)
+    for result in (brand_funnel, non_brand_funnel, aggregate(unclassified_invalid)):
+        blocked.update((record.fact_id, record) for record in result.blocked_records)
+
     return BrandSplitReport(
         terms,
-        aggregate(brand),
-        aggregate(non_brand),
+        brand_funnel,
+        non_brand_funnel,
         unclassified,
         "品牌词可能承接已有需求，低 ACOS 不能证明增量。",
         "非品牌词承担获客探索，应单独评估获客成本。",
         ("自然流量", "复购", "搜索结构"),
+        blocked_records=tuple(blocked[f.fact_id] for f in facts if f.fact_id in blocked),
+        data_quality_alerts=quality.alerts,
     )
 
 

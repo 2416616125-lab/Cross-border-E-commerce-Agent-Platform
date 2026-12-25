@@ -17,10 +17,19 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jun_commerce.application import ServiceComplianceGraphRunner
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
 from jun_commerce.domain.ads_operations import (
+    AdDimension,
+    BrandSplitReport,
+    BreakevenBudgetEstimate,
     BusinessModelConstraints,
     BusinessModelDecision,
+    DataQualityAuditReport,
     DrilldownResult,
     FunnelAggregationResult,
+    InventoryAdsDecisionCard,
+    ProfitScopeNote,
+    SearchTermReviewItem,
+    SearchTermReviewPolicy,
+    aggregate_single_group,
 )
 from jun_commerce.domain.product_research.models import (
     PIPELINE_STAGE_ORDER,
@@ -582,6 +591,69 @@ def create_app(
                 body.restock_eta_days,
                 body.brand_search_share,
             ),
+        )
+
+    @api.post("/api/v1/ads/breakeven")
+    def breakeven(body: s.AdsBreakevenRequest) -> BreakevenBudgetEstimate:
+        return c.ads_service.estimate_breakeven_budget(
+            pre_ad_contribution_margin=body.pre_ad_contribution_margin,
+            attributed_sales=Money(body.attributed_sales.cents, body.attributed_sales.currency),
+            profit_scope=ProfitScopeNote(**body.profit_scope.model_dump()),
+        )
+
+    @api.post("/api/v1/ads/inventory-card")
+    def inventory_card(body: s.AdsInventoryCardRequest) -> InventoryAdsDecisionCard:
+        case = ads_scenario(body.case_id or DEFAULT_ADS_CASE)
+        store = body.store_id or case.store_id
+        facts = case.service.read_dimension_facts(
+            store,
+            dimension=AdDimension.KEYWORDS,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            campaign_id=body.campaign_id,
+            sku=body.sku,
+        )
+        if any(fact.attributed_sales_cents > 0 and fact.spend_cents == 0 for fact in facts):
+            raise HTTPException(400, "sales_without_spend_sync")
+        return case.service.build_inventory_decision_card(
+            sku=body.sku,
+            store_id=store,
+            available_inventory=body.available_inventory,
+            cover_days=body.cover_days,
+            restock_eta_days=body.restock_eta_days,
+            scale_up_requested=body.scale_up_requested,
+            metrics=aggregate_single_group(
+                facts, observation_cutoff=body.observation_cutoff or case.cutoff
+            ),
+        )
+
+    @api.post("/api/v1/ads/brand-split")
+    def brand_split(body: s.AdsBrandSplitRequest) -> BrandSplitReport:
+        case = ads_scenario(body.case_id or "drilldown_anomaly_case")
+        if body.start_date and body.end_date and body.start_date > body.end_date:
+            raise ValueError("Invalid date range")
+        return case.service.analyze_brand_split(
+            body.store_id or case.store_id,
+            brand_terms=body.brand_terms,
+            observation_cutoff=body.observation_cutoff or case.cutoff,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            campaign_id=body.campaign_id,
+        )
+
+    @api.post("/api/v1/ads/search-term-review")
+    def search_term_review(body: s.AdsSearchReviewRequest) -> tuple[SearchTermReviewItem, ...]:
+        policy = SearchTermReviewPolicy(**body.policy.model_dump()) if body.policy else None
+        return c.ads_service.review_search_terms(body.search_terms, policy=policy)
+
+    @api.post("/api/v1/ads/data-quality")
+    def data_quality(body: s.AdsQualityRequest) -> DataQualityAuditReport:
+        case = ads_scenario(body.case_id)
+        return case.service.audit_data_quality(
+            case.store_id,
+            expected_campaign_ids=body.expected_campaign_ids,
+            expected_currencies=body.expected_currencies,
+            expected_attribution_windows=body.expected_attribution_windows,
         )
 
     @api.post("/api/v1/ads/experiments")

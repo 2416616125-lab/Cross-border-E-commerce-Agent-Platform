@@ -3,8 +3,9 @@
 import json
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
-from typing import NoReturn
+from typing import Literal, NoReturn
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -14,10 +15,18 @@ from jun_commerce.domain.ads_operations import (
     AdTrafficFact,
     BusinessModel,
     BusinessModelConstraints,
+    DataQualityIssueType,
     ExperimentDesignInput,
+    ExperimentInterferenceInput,
     FunnelDiagnosticStage,
+    InterferenceSeverity,
+    ProfitScopeNote,
+    SearchTermReviewPolicy,
+    SearchTermReviewStatus,
+    StockoutRiskLevel,
     validate_and_build_experiment,
 )
+from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.control_plane import ControlPlane
 from jun_commerce.domain.shared.evidence import StopReason
 
@@ -244,12 +253,25 @@ class GoldenAdsP1Cases(_GoldenModel):
         return {"drilldown_anomaly_case": self.drilldown_anomaly_case, **self.diagnosis_cases}
 
 
+def _check_keys(source: object, validated: object) -> None:
+    """部分版本的标准库 dataclass 不继承父模型的额外字段策略。"""
+    if isinstance(source, dict) and isinstance(validated, dict):
+        if source.keys() - validated.keys():
+            raise ValueError("Unknown golden field")
+        for key, value in source.items():
+            _check_keys(value, validated[key])
+    elif isinstance(source, list) and isinstance(validated, list):
+        for raw_item, item in zip(source, validated, strict=True):
+            _check_keys(raw_item, item)
+
+
 def load_ads_p1_cases(
     directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
 ) -> GoldenAdsP1Cases:
     raw = (directory / "p1_cases.json").read_text(encoding="utf-8")
-    json.loads(raw, parse_float=_reject, parse_constant=_reject, object_pairs_hook=_unique)
-    cases = GoldenAdsP1Cases.model_validate_json(raw, strict=True, extra="forbid")
+    data = json.loads(raw, parse_float=_reject, parse_constant=_reject, object_pairs_hook=_unique)
+    cases = GoldenAdsP1Cases.model_validate_json(raw, strict=True)
+    _check_keys(data, cases.model_dump(mode="json"))
     if (
         "drilldown_anomaly_case" in cases.diagnosis_cases
         or set(cases.business_model_cases) != set(BusinessModel)
@@ -269,3 +291,78 @@ def build_ads_p1_service_from_golden(
 ) -> AdsOperationsService:
     case = (cases or load_ads_p1_cases(directory)).scenarios()[case_id]
     return AdsOperationsService(InMemoryAdTrafficRepository(case.facts), control_plane)
+
+
+class GoldenBreakeven(_GoldenModel):
+    pre_ad_contribution_margin: Decimal = Field(ge=0, le=1)
+    attributed_sales: Money
+    profit_scope: ProfitScopeNote
+    estimated_budget_cap: Money
+    breakeven_acos_display: str
+    is_universal_target_acos: Literal[False]
+
+
+class GoldenInventoryCard(_GoldenModel):
+    case_id: str
+    sku: str
+    available_inventory: int = Field(ge=0)
+    cover_days: Decimal = Field(ge=0)
+    restock_eta_days: int = Field(ge=0)
+    stockout_risk: StockoutRiskLevel
+    owners: tuple[str, str, str]
+    auto_budget_reduced: Literal[False]
+
+
+class GoldenInterference(_GoldenModel):
+    item: ExperimentInterferenceInput
+    severity: InterferenceSeverity
+
+
+class GoldenBrandSplit(GoldenDimensionCase):
+    brand_terms: tuple[str, ...] = Field(min_length=1)
+    brand_acos_display: str
+    non_brand_acos_display: str
+    unclassified_fact_count: int = Field(ge=0)
+
+
+class GoldenSearchReview(_GoldenModel):
+    search_terms: tuple[str, ...] = Field(min_length=1)
+    policy: SearchTermReviewPolicy
+    statuses: tuple[SearchTermReviewStatus, ...]
+    no_rule_status: SearchTermReviewStatus
+
+
+class GoldenQualityCase(_GoldenModel):
+    facts: tuple[AdTrafficFact, ...] = Field(min_length=1)
+    expected_campaign_ids: tuple[str, ...]
+    expected_currencies: tuple[str, ...] = ()
+    expected_attribution_windows: tuple[int, ...] = ()
+    issue_type: DataQualityIssueType
+    affected_ids: tuple[str, ...] = Field(min_length=1)
+
+
+class GoldenAdsP2Cases(_GoldenModel):
+    breakeven_case: GoldenBreakeven
+    inventory_card_case: GoldenInventoryCard
+    experiment_interference_cases: tuple[GoldenInterference, ...]
+    brand_split_case: GoldenBrandSplit
+    search_term_review_case: GoldenSearchReview
+    data_quality_cases: tuple[GoldenQualityCase, ...]
+
+
+def load_ads_p2_cases(
+    directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
+) -> GoldenAdsP2Cases:
+    raw = (directory / "p2_cases.json").read_text(encoding="utf-8")
+    data = json.loads(raw, parse_float=_reject, parse_constant=_reject, object_pairs_hook=_unique)
+    cases = GoldenAdsP2Cases.model_validate_json(raw, strict=True)
+    _check_keys(data, cases.model_dump(mode="json"))
+    review = cases.search_term_review_case
+    if (
+        len(review.search_terms) != len(review.statuses)
+        or {case.severity for case in cases.experiment_interference_cases}
+        != set(InterferenceSeverity) - {InterferenceSeverity.NONE}
+        or {audit.issue_type for audit in cases.data_quality_cases} != set(DataQualityIssueType)
+    ):
+        raise ValueError("Incomplete P2 scenarios")
+    return cases
