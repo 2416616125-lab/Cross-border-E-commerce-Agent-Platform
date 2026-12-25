@@ -1,5 +1,7 @@
 from dataclasses import replace
 from datetime import date, timedelta
+from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 
@@ -8,6 +10,8 @@ from jun_commerce.domain.ads_operations import (
     AdAdjustmentType,
     AdTrafficFact,
     ExperimentDesignInput,
+    ExperimentInterferenceInput,
+    ProfitScopeNote,
     aggregate_single_group,
     group_and_aggregate_funnel,
 )
@@ -182,6 +186,12 @@ def test_service_public_methods_exclude_external_writes():
     }
     assert methods == {
         "analyze_funnel",
+        "estimate_breakeven_budget",
+        "build_inventory_decision_card",
+        "assess_experiment_interference",
+        "analyze_brand_split",
+        "review_search_terms",
+        "audit_data_quality",
         "evaluate_search_term_guard",
         "propose_adjustment",
         "design_experiment",
@@ -252,3 +262,41 @@ def test_invalid_experiment_never_evaluated():
     with pytest.raises(ValueError):
         service.design_experiment(_design(), idempotency_key=" ")
     assert len(plane.ledger) == 0
+
+
+def test_p2_read_only_and_forbidden_claims():
+    repo = Mock(spec_set=InMemoryAdTrafficRepository)
+    repo.list_facts.return_value = (replace(FACT, search_term="brand"),)
+    plane = Mock(spec_set=ControlPlane)
+    service = AdsOperationsService(repo, control_plane=plane, policy_version="ads-v1")
+    estimate = service.estimate_breakeven_budget(
+        pre_ad_contribution_margin=Decimal("0.25"),
+        attributed_sales=Money(2000, "USD"),
+        profit_scope=ProfitScopeNote(True, True, True, "七天", "自然成交可能重叠"),
+    )
+    split = service.analyze_brand_split("store", brand_terms=["brand"], observation_cutoff=CUTOFF)
+    card = service.build_inventory_decision_card(
+        sku="sku",
+        store_id="store",
+        available_inventory=1,
+        cover_days=Decimal("1"),
+        restock_eta_days=15,
+        metrics=split.brand_funnel.groups[0],
+    )
+    experiment = service.assess_experiment_interference(ExperimentInterferenceInput("test", "竞价"))
+    (item,) = service.review_search_terms(["brand"], policy=None)
+    assert service.audit_data_quality("store").ready_for_analysis
+    assert plane.mock_calls == []
+    assert [call[0] for call in repo.mock_calls] == ["list_facts", "list_facts"]
+    for result, field in (
+        (estimate, "is_universal_target_acos"),
+        (card, "auto_budget_reduced"),
+        (experiment, "statistical_significance_claimed"),
+        (split, "same_acos_target_valid"),
+        (split, "incremental_lift_claimed"),
+        (item, "legal_verdict_declared"),
+        (item, "auto_batch_negated"),
+    ):
+        assert getattr(result, field) is False
+        with pytest.raises(ValueError):
+            replace(result, **{field: True})

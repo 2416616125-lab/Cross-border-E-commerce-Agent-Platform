@@ -1,9 +1,19 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from enum import Enum
 
 from ..shared.money import Money, format_percentage
-from .models import FunnelMetrics, _amount, _count, _required
+from .funnel_and_grouping import group_and_aggregate_funnel
+from .models import (
+    AdTrafficFact,
+    FunnelAggregationResult,
+    FunnelMetrics,
+    _amount,
+    _count,
+    _required,
+)
 
 _SCOPE_WARNING = "口径尚未完整覆盖，真实决策需同口径补齐成本、费用、退款与增量评估"
 _ACOS_WARNING = "非平台通用目标 ACOS，退款、归因与非广告销售差异会改变判断"
@@ -267,4 +277,228 @@ def assess_experiment_interference(
         observation_limits=tuple(limits),
         causal_attribution_reliable=severity is InterferenceSeverity.NONE,
         recommendation=recommendation,
+    )
+
+
+def _check_fact_ids(facts: Sequence[AdTrafficFact]) -> None:
+    if len({fact.fact_id for fact in facts}) != len(facts):
+        raise ValueError("duplicate fact_id")
+
+
+def _terms(values: Sequence[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(value.strip().lower() for value in values if value.strip()))
+
+
+@dataclass(frozen=True)
+class BrandSplitReport:
+    brand_terms: tuple[str, ...]
+    brand_funnel: FunnelAggregationResult
+    non_brand_funnel: FunnelAggregationResult
+    unclassified_fact_count: int
+    brand_interpretation: str
+    non_brand_interpretation: str
+    incremental_evidence_needed: tuple[str, ...]
+    same_acos_target_valid: bool = False
+    incremental_lift_claimed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.same_acos_target_valid is not False or self.incremental_lift_claimed is not False:
+            raise ValueError("不得仅按词名统一 ACOS 目标或认定广告增量")
+
+
+def separate_brand_and_non_brand(
+    facts: Sequence[AdTrafficFact],
+    *,
+    brand_terms: Sequence[str],
+    observation_cutoff: date,
+    min_clicks_for_conclusion: int = 30,
+) -> BrandSplitReport:
+    terms = _terms(brand_terms)
+    if not terms:
+        raise ValueError("brand_terms required")
+    _check_fact_ids(facts)
+    brand: list[AdTrafficFact] = []
+    non_brand: list[AdTrafficFact] = []
+    unclassified = 0
+    for fact in facts:
+        text = fact.search_term or fact.keyword_text
+        if not text:
+            unclassified += 1
+            continue
+        normalized = text.lower()
+        if any(term in normalized for term in terms):
+            brand.append(fact)
+        else:
+            non_brand.append(fact)
+
+    def aggregate(rows: Sequence[AdTrafficFact]) -> FunnelAggregationResult:
+        return group_and_aggregate_funnel(
+            rows,
+            observation_cutoff=observation_cutoff,
+            min_clicks_for_conclusion=min_clicks_for_conclusion,
+        )
+
+    return BrandSplitReport(
+        terms,
+        aggregate(brand),
+        aggregate(non_brand),
+        unclassified,
+        "品牌词可能承接已有需求，低 ACOS 不能证明增量。",
+        "非品牌词承担获客探索，应单独评估获客成本。",
+        ("自然流量", "复购", "搜索结构"),
+    )
+
+
+class SearchTermReviewStatus(str, Enum):  # noqa: UP042
+    ALLOW_WITH_MONITOR = "allow_with_monitor"
+    FLAG_TRADEMARK_OR_POLICY = "flag_trademark_or_policy"
+    FIT_MISMATCH_REVIEW = "fit_mismatch_review"
+    HANDOFF_NO_APPLICABLE_RULE = "handoff_no_applicable_rule"
+
+
+@dataclass(frozen=True)
+class SearchTermReviewPolicy:
+    competitor_trademarks: tuple[str, ...] = ()
+    prohibited_phrases: tuple[str, ...] = ()
+    incompatible_attributes: tuple[str, ...] = ()
+    policy_version: str = ""
+
+
+@dataclass(frozen=True)
+class SearchTermReviewItem:
+    search_term: str
+    status: SearchTermReviewStatus
+    matched_signals: tuple[str, ...]
+    reason: str
+    handoff_required: bool
+    legal_verdict_declared: bool = False
+    auto_batch_negated: bool = False
+
+    def __post_init__(self) -> None:
+        if self.legal_verdict_declared is not False or self.auto_batch_negated is not False:
+            raise ValueError("禁止自动下法律结论或批量否定搜索词")
+
+
+def review_search_terms(
+    search_terms: Sequence[str], *, policy: SearchTermReviewPolicy | None
+) -> tuple[SearchTermReviewItem, ...]:
+    compliance: tuple[str, ...] = ()
+    attributes: tuple[str, ...] = ()
+    if policy and policy.policy_version.strip():
+        compliance = _terms(policy.competitor_trademarks + policy.prohibited_phrases)
+        attributes = _terms(policy.incompatible_attributes)
+    items = []
+    for term in search_terms:
+        _required(search_term=term)
+        text = term.lower()
+        flags = tuple(rule for rule in compliance if rule in text)
+        mismatch = tuple(rule for rule in attributes if rule in text)
+        if not (compliance or attributes):
+            status = SearchTermReviewStatus.HANDOFF_NO_APPLICABLE_RULE
+            reason = "无适用规则，转人工审核。"
+        elif flags:
+            status = SearchTermReviewStatus.FLAG_TRADEMARK_OR_POLICY
+            reason = "涉及竞品商标或禁限用表述，请合规或法务人工复核。"
+        elif mismatch:
+            status = SearchTermReviewStatus.FIT_MISMATCH_REVIEW
+            reason = "语言相似不代表业务合适，请运营核对商品适配。"
+        else:
+            status = SearchTermReviewStatus.ALLOW_WITH_MONITOR
+            reason = "未命中当前规则，继续监测。"
+        items.append(
+            SearchTermReviewItem(
+                term,
+                status,
+                flags + mismatch,
+                reason,
+                handoff_required=status != SearchTermReviewStatus.ALLOW_WITH_MONITOR,
+            )
+        )
+    return tuple(items)
+
+
+class DataQualityIssueType(str, Enum):  # noqa: UP042
+    MISSING_HIGH_SPEND_CAMPAIGN = "missing_high_spend_campaign"
+    SALES_WITHOUT_SPEND_SYNC = "sales_without_spend_sync"
+    MISSING_ATTRIBUTION_OR_CURRENCY = "missing_attribution_or_currency"
+    UNEXPECTED_FILTER_DROP = "unexpected_filter_drop"
+
+
+@dataclass(frozen=True)
+class DataQualityAlert:
+    issue_type: DataQualityIssueType
+    affected_ids: tuple[str, ...]
+    detail: str
+    verification_step: str
+
+
+@dataclass(frozen=True)
+class DataQualityAuditReport:
+    ready_for_analysis: bool
+    alerts: tuple[DataQualityAlert, ...]
+    completeness_checklist: tuple[str, ...]
+    summary: str
+
+
+def detect_ad_data_quality_issues(
+    facts: Sequence[AdTrafficFact],
+    *,
+    expected_campaign_ids: Sequence[str] = (),
+    expected_currencies: Sequence[str] = (),
+    expected_attribution_windows: Sequence[int] = (),
+) -> DataQualityAuditReport:
+    _check_fact_ids(facts)
+    missing_campaigns = set(expected_campaign_ids).difference(f.campaign_id for f in facts)
+    missing_currencies = {c.strip().upper() for c in expected_currencies}
+    missing_windows = set(expected_attribution_windows)
+    unsynced = []
+    invalid = []
+    for fact in facts:
+        if fact.attributed_sales_cents > 0 and fact.spend_cents == 0:
+            unsynced.append(fact.fact_id)
+        if (
+            fact.currency is None
+            or not fact.attribution_window_days
+            or fact.attribution_window_days < 0
+        ):
+            invalid.append(fact.fact_id)
+        if fact.currency is not None:
+            missing_currencies.discard(fact.currency)
+        if fact.attribution_window_days is not None:
+            missing_windows.discard(fact.attribution_window_days)
+
+    dropped = sorted(missing_currencies) + [f"{days}天" for days in sorted(missing_windows)]
+    checks = (
+        DataQualityAlert(
+            DataQualityIssueType.MISSING_HIGH_SPEND_CAMPAIGN,
+            tuple(sorted(missing_campaigns)),
+            "预期活动缺失，可能漏采高花费活动",
+            "对照源报表核查活动清单及高花费活动覆盖",
+        ),
+        DataQualityAlert(
+            DataQualityIssueType.SALES_WITHOUT_SPEND_SYNC,
+            tuple(unsynced),
+            "归因销售为正但花费为零",
+            "核对花费与归因销售同步时间",
+        ),
+        DataQualityAlert(
+            DataQualityIssueType.MISSING_ATTRIBUTION_OR_CURRENCY,
+            tuple(invalid),
+            "币种缺失或归因窗口无效",
+            "逐行核实币种及有效归因窗口",
+        ),
+        DataQualityAlert(
+            DataQualityIssueType.UNEXPECTED_FILTER_DROP,
+            tuple(dropped),
+            "预期币种或归因窗口缺失",
+            "对比筛选前后的币种和归因窗口覆盖",
+        ),
+    )
+    alerts = tuple(check for check in checks if check.affected_ids)
+    ready = bool(facts) and not alerts
+    return DataQualityAuditReport(
+        ready,
+        alerts,
+        tuple(check.verification_step for check in checks),
+        "当前检查通过，可按同口径分析。" if ready else "先核对数据完整性，再评估算法效果。",
     )

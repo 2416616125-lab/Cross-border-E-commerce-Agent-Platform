@@ -3,18 +3,28 @@ from datetime import date
 from decimal import Decimal
 from unittest import TestCase
 
+import pytest
+
+from jun_commerce.application import AdsOperationsService
 from jun_commerce.domain.ads_operations import (
     AdTrafficFact,
+    DataQualityIssueType,
     ExperimentInterferenceInput,
     InterferenceSeverity,
     ProfitScopeNote,
+    SearchTermReviewPolicy,
+    SearchTermReviewStatus,
     StockoutRiskLevel,
     aggregate_single_group,
     assess_experiment_interference,
     build_inventory_ads_decision_card,
+    detect_ad_data_quality_issues,
     estimate_ad_breakeven_budget,
+    review_search_terms,
+    separate_brand_and_non_brand,
 )
 from jun_commerce.domain.shared.money import Money
+from jun_commerce.infrastructure.repositories import InMemoryAdTrafficRepository
 
 SCOPE = ProfitScopeNote(True, True, True, "点击后七天", "自然成交可能重叠")
 EXPERIMENT = ExperimentInterferenceInput("e1", "竞价")
@@ -142,3 +152,166 @@ class TestInterference(TestCase):
         self.assertIn("不要求短期证明统计显著性", "".join(report.observation_limits))
         with self.assertRaises(ValueError):
             replace(report, statistical_significance_claimed=True)
+
+
+DAY = date(2026, 1, 1)
+ROW = AdTrafficFact(
+    "a", DAY, "shop", "brand", "s", "USD", 7, 100, 40, 1, 100, 200, keyword_text="Brand case"
+)
+GENERIC = replace(ROW, fact_id="b", search_term="case")
+
+
+def split(*rows):
+    return separate_brand_and_non_brand(rows, brand_terms=(" BRAND ", ""), observation_cutoff=DAY)
+
+
+def test_brand_weighting_and_search_priority():
+    report = split(
+        ROW,
+        replace(ROW, fact_id="c", spend_cents=150, attributed_sales_cents=800),
+        GENERIC,
+        replace(GENERIC, fact_id="d", spend_cents=300, attributed_sales_cents=1800),
+        replace(ROW, fact_id="e", keyword_text=None),
+    )
+    assert report.brand_terms == ("brand",)
+    assert report.unclassified_fact_count == 1
+    assert report.brand_funnel.groups[0].acos == Decimal("0.25")
+    assert report.non_brand_funnel.groups[0].acos == Decimal("0.2")
+    assert not report.same_acos_target_valid and not report.incremental_lift_claimed
+    assert {"自然流量", "复购", "搜索结构"} <= set(report.incremental_evidence_needed)
+
+
+def test_split_preserves_grouping_and_blocks():
+    report = split(
+        ROW,
+        replace(ROW, fact_id="c", currency="CNY"),
+        replace(ROW, fact_id="d", attribution_window_days=14),
+        replace(ROW, fact_id="e", currency=None),
+        replace(GENERIC, attribution_window_days=None),
+        replace(GENERIC, fact_id="f", attributed_sales_cents=0),
+    )
+    assert len(report.brand_funnel.groups) == 3
+    assert report.brand_funnel.blocked_records[0].fact_id == "e"
+    assert report.non_brand_funnel.blocked_records[0].fact_id == "b"
+    assert report.non_brand_funnel.groups[0].acos is None
+
+
+def test_invalid_input():
+    duplicate = replace(GENERIC, fact_id="a")
+    with pytest.raises(ValueError, match="duplicate"):
+        split(ROW, duplicate)
+    with pytest.raises(ValueError, match="duplicate"):
+        detect_ad_data_quality_issues([ROW, duplicate])
+    with pytest.raises(ValueError):
+        separate_brand_and_non_brand([ROW], brand_terms=[" "], observation_cutoff=DAY)
+    with pytest.raises(ValueError):
+        review_search_terms(["ok", " "], policy=None)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        None,
+        SearchTermReviewPolicy(("brand",), policy_version=" "),
+        SearchTermReviewPolicy(policy_version="v1"),
+        SearchTermReviewPolicy((" ",), policy_version="v1"),
+    ],
+)
+def test_no_applicable_policy(policy):
+    for item in review_search_terms(["brand", "case"], policy=policy):
+        assert item.status == SearchTermReviewStatus.HANDOFF_NO_APPLICABLE_RULE
+        assert item.handoff_required and not item.auto_batch_negated
+
+
+def test_review_priority_and_monitoring():
+    policy = SearchTermReviewPolicy(("Rival",), ("禁限词",), ("宽版",), "v1")
+    items = review_search_terms(["RIVAL 宽版", "禁限词", "宽版", "普通"], policy=policy)
+    assert [item.status for item in items] == [
+        SearchTermReviewStatus.FLAG_TRADEMARK_OR_POLICY,
+        SearchTermReviewStatus.FLAG_TRADEMARK_OR_POLICY,
+        SearchTermReviewStatus.FIT_MISMATCH_REVIEW,
+        SearchTermReviewStatus.ALLOW_WITH_MONITOR,
+    ]
+    assert items[0].matched_signals == ("rival", "宽版")
+    assert [item.handoff_required for item in items] == [True, True, True, False]
+    assert all(not item.legal_verdict_declared and not item.auto_batch_negated for item in items)
+
+
+@pytest.mark.parametrize(
+    ("row", "expected", "issue"),
+    [
+        (
+            ROW,
+            {"expected_campaign_ids": ["lost"]},
+            DataQualityIssueType.MISSING_HIGH_SPEND_CAMPAIGN,
+        ),
+        (replace(ROW, spend_cents=0), {}, DataQualityIssueType.SALES_WITHOUT_SPEND_SYNC),
+        (replace(ROW, currency=None), {}, DataQualityIssueType.MISSING_ATTRIBUTION_OR_CURRENCY),
+        (
+            replace(ROW, attribution_window_days=0),
+            {},
+            DataQualityIssueType.MISSING_ATTRIBUTION_OR_CURRENCY,
+        ),
+        (ROW, {"expected_currencies": ["CNY"]}, DataQualityIssueType.UNEXPECTED_FILTER_DROP),
+        (ROW, {"expected_attribution_windows": [14]}, DataQualityIssueType.UNEXPECTED_FILTER_DROP),
+    ],
+)
+def test_quality_blocks(row, expected, issue):
+    report = detect_ad_data_quality_issues([row], **expected)
+    assert not report.ready_for_analysis
+    (alert,) = report.alerts
+    assert alert.issue_type == issue and alert.affected_ids
+    assert alert.verification_step in report.completeness_checklist
+
+
+def test_read_only_service():
+    other = replace(GENERIC, sku="other", spend_cents=0)
+    service = AdsOperationsService(InMemoryAdTrafficRepository([ROW, other]))
+    filters = dict(
+        sku="s", campaign_id="brand", attribution_window_days=7, start_date=DAY, end_date=DAY
+    )
+    report = service.analyze_brand_split(
+        "shop", brand_terms=["brand"], observation_cutoff=DAY, **filters
+    )
+    assert report == split(ROW)
+    audit = service.audit_data_quality(
+        "shop",
+        expected_currencies=["USD"],
+        expected_campaign_ids=["brand"],
+        expected_attribution_windows=[7],
+        **filters,
+    )
+    assert audit.ready_for_analysis and not audit.alerts
+    assert not service.audit_data_quality("shop").ready_for_analysis
+    assert (
+        service.estimate_breakeven_budget(
+            pre_ad_contribution_margin=Decimal("0.30"),
+            attributed_sales=Money(100_000, "USD"),
+            profit_scope=SCOPE,
+        )
+        == estimate()
+    )
+    decision = service.build_inventory_decision_card(
+        sku="s",
+        store_id="shop",
+        available_inventory=50,
+        cover_days=Decimal("5"),
+        restock_eta_days=15,
+        metrics=report.brand_funnel.groups[0],
+    )
+    assert not decision.auto_budget_reduced
+    assert service.assess_experiment_interference(EXPERIMENT) == assess_experiment_interference(
+        EXPERIMENT
+    )
+    assert service.review_search_terms(["case"], policy=None)[0].handoff_required
+
+
+def test_empty_data_and_overlapping_quality_issues():
+    assert not detect_ad_data_quality_issues([]).ready_for_analysis
+    report = detect_ad_data_quality_issues(
+        [replace(ROW, currency=None, spend_cents=0)],
+        expected_campaign_ids=["missing"],
+        expected_currencies=["USD"],
+    )
+    assert {alert.issue_type for alert in report.alerts} == set(DataQualityIssueType)
+    assert not report.ready_for_analysis
