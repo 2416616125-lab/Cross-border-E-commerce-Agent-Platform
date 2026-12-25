@@ -3,6 +3,7 @@ from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from threading import Barrier
+from unittest.mock import patch
 
 import pytest
 
@@ -327,6 +328,9 @@ def test_experiment_replay_and_conflicts():
         {"budget_cap": Money(2, "CNY")},
         {"primary_variables": ("预算",)},
         {"target_object": "other"},
+        {"traffic_or_audience_condition": "老客"},
+        {"current_baseline": "竞价 22 分"},
+        {"interference_notes": ("同期大促",)},
         {"currency": "USD", "budget_cap": Money(10000, "USD")},
     ):
         with pytest.raises(ValueError, match="idempotency_conflict"):
@@ -343,6 +347,28 @@ def test_experiment_replay_and_conflicts():
     with pytest.raises(ValueError, match="idempotency_conflict"):
         other.design_experiment(_design(), idempotency_key="ad-key")
     assert len(other.control_plane.ledger) == 1
+
+
+def test_approval_lookup_failure_replays_original_experiment():
+    plane = make_plane()
+    service = AdsOperationsService(InMemoryAdTrafficRepository(), plane)
+    design = _design()
+    with patch.object(ControlPlane, "evaluate", wraps=plane.evaluate) as evaluate:
+        with (
+            patch.object(ControlPlane, "get_approval", side_effect=RuntimeError("lookup failed")),
+            pytest.raises(RuntimeError, match="lookup failed"),
+        ):
+            service.design_experiment(design, idempotency_key="retry")
+
+        (record,) = plane.ledger.query()
+        plane.reject_request(record.approval_id, Role.APPROVER_MANAGER)
+        replay = service.design_experiment(design, idempotency_key="retry")
+        evaluate.assert_called_once()
+
+    assert len(plane.ledger) == len(plane._approvals) == 1
+    assert replay.idempotent_replay
+    assert replay.approval_id == record.approval_id
+    assert replay.approval_state is ApprovalState.REJECTED
 
 
 def test_failed_evaluation_can_retry():

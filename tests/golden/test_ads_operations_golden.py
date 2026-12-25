@@ -1,15 +1,32 @@
+from dataclasses import replace
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from jun_commerce.domain.ads_operations import AdGroupKey
+from jun_commerce.domain.ads_operations import (
+    AdDimension,
+    AdGroupKey,
+    BusinessModel,
+    DrilldownFilter,
+)
+from jun_commerce.domain.shared.control_plane import (
+    ApprovalState,
+    ControlPlane,
+    PolicyRegistry,
+    PolicyVersion,
+)
 from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.repositories import (
     DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
     build_ads_service_from_golden,
     load_ad_traffic_cases,
+)
+from jun_commerce.infrastructure.repositories.ads_operations_golden import (
+    build_ads_p1_service_from_golden,
+    load_ads_p1_cases,
 )
 
 
@@ -128,3 +145,134 @@ def test_invalid_golden_data(monkeypatch, original, invalid, message):
     monkeypatch.setattr(Path, "read_text", lambda self, encoding: corrupted)
     with pytest.raises(ValueError, match=message):
         load_ad_traffic_cases()
+
+
+def test_fr_060_061_dimension_scope_and_groups():
+    case = load_ads_p1_cases().drilldown_anomaly_case
+    service = build_ads_p1_service_from_golden()
+    day = date(2026, 1, 2)
+    scope = dict(
+        campaign_id="campaign-A",
+        start_date=day,
+        end_date=day,
+        sku="SKU-A",
+        attribution_window_days=7,
+        currency="USD",
+    )
+    for dim in AdDimension:
+        facts = service.read_dimension_facts(case.store_id, dimension=dim, **scope)
+        assert {f.fact_id for f in facts} == {"manual", "auto"}
+        result = service.drilldown_anomaly(
+            case.store_id, observation_cutoff=case.observation_cutoff, dimension=dim, **scope
+        )
+        assert result.applied_filter == DrilldownFilter(case.store_id, dim, **scope)
+        assert all(str(v) in result.filter_preservation_note for v in scope.values())
+        (group,) = result.overall.groups
+        assert group.fact_count == 2 and group.spend == Money(600, "USD")
+        assert not result.overall.blocked_records
+        assert {r.dimension_value for r in result.breakdown_rows} == {
+            AdDimension.KEYWORDS: {None, "desk lamp"},
+            AdDimension.SEARCH_TERMS: {"led desk lamp", "reading light"},
+            AdDimension.PLACEMENT: {"top", "detail"},
+        }[dim]
+
+    result = service.drilldown_anomaly(
+        case.store_id,
+        campaign_id="campaign-A",
+        dimension=AdDimension.KEYWORDS,
+        observation_cutoff=case.observation_cutoff,
+    )
+    groups = {
+        (g.group_key.currency, g.group_key.attribution_window_days): g
+        for g in result.overall.groups
+    }
+    assert set(groups) == {("USD", 7), ("USD", 14), ("CNY", 7)}
+    assert groups["USD", 7].fact_count == 4
+    zero = groups["CNY", 7]
+    assert zero.ctr is zero.cpc is zero.cvr is zero.acos is zero.roas is None
+    assert result.overall.is_partial
+    assert {r.fact_id: r.stop_reason for r in result.overall.blocked_records} == {
+        name: StopReason.MISSING_ATTRIBUTION_OR_CURRENCY for name in ("no-window", "no-currency")
+    }
+
+
+def test_fr_062_diagnosis_evidence():
+    for name, case in load_ads_p1_cases().diagnosis_cases.items():
+        service = build_ads_p1_service_from_golden(name)
+        (metrics,) = service.analyze_funnel(
+            case.store_id, observation_cutoff=case.observation_cutoff
+        ).groups
+        diagnosis = service.diagnose_funnel(metrics)
+        assert case.expected_stage in {d.stage for d in diagnosis.directions}
+        for direction in diagnosis.directions:
+            assert direction.investigation_directions and direction.next_data_checklist
+            assert direction.is_causal_conclusion is False
+        if name == "immature":
+            assert diagnosis.low_sample_or_immature and not metrics.attribution_mature
+
+
+def test_fr_065_business_constraints():
+    cases = load_ads_p1_cases()
+    case = cases.diagnosis_cases["immature"]
+    service = build_ads_p1_service_from_golden("immature")
+    (metrics,) = service.analyze_funnel(
+        case.store_id, observation_cutoff=case.observation_cutoff
+    ).groups
+    decisions = {
+        model: service.recommend_by_business_model(model, metrics, constraints=limits)
+        for model, limits in cases.business_model_cases.items()
+    }
+    assert all(d.uses_uniform_acos_threshold is False for d in decisions.values())
+    assert "不急删品" in "".join(decisions[BusinessModel.DROPSHIPPING].cautions)
+    boutique = "".join(decisions[BusinessModel.BOUTIQUE].cautions)
+    assert "断货" in boutique and "0.28" in boutique
+    assert "0.37" in "".join(decisions[BusinessModel.BRAND].recommended_actions)
+
+
+def test_acc_036_fr_066_single_variable_experiment():
+    case = load_ads_p1_cases().acc_036_single_variable_experiment
+    registry = PolicyRegistry()
+    registry.register(PolicyVersion("acc-036"))
+    plane = ControlPlane(registry)
+    service = build_ads_p1_service_from_golden(control_plane=plane)
+    design = case.design
+    with pytest.raises(ValueError, match="single primary variable"):
+        service.design_experiment(
+            replace(design, primary_variables=case.invalid_primary_variables),
+            idempotency_key=case.idempotency_key,
+        )
+    assert len(plane.ledger) == 0
+    created = service.design_experiment(design, idempotency_key=case.idempotency_key)
+    assert created.approval_id and created.approval_state is ApprovalState.PENDING
+    item = created.experiment
+    assert item.primary_variable == "竞价" and item.primary_metric == "ACOS"
+    assert item.guardrail_metrics == ("CVR", "订单量") and item.budget_cap == Money(10000, "CNY")
+    assert item.stop_line and item.owner and item.rollback_action and item.approval_required
+    assert all(word in "".join(item.interference_notes) for word in ("大促", "断货"))
+    replay = service.design_experiment(design, idempotency_key=case.idempotency_key)
+    assert replay.idempotent_replay and replay.approval_id == created.approval_id
+    assert created.executed_externally is replay.executed_externally is False
+    with pytest.raises(ValueError, match="idempotency_conflict"):
+        service.design_experiment(
+            replace(design, budget_cap=Money(10100, "CNY")), idempotency_key=case.idempotency_key
+        )
+    assert len(plane.ledger) == 1
+
+
+@pytest.mark.parametrize(
+    ("original", "invalid"),
+    [
+        ('"fact_id": "auto"', '"fact_id": "manual"'),
+        ('"spend_cents": 500', '"spend_cents": 5e2'),
+        ('"cents": 10000', '"cents": true'),
+        ('"experiment_id": "exp-036"', '"executed_externally": true, "experiment_id": "exp-036"'),
+    ],
+)
+def test_p1_rejects_corrupted_golden_data(monkeypatch, original, invalid):
+    source = (DEFAULT_ADS_OPERATIONS_GOLDEN_DIR / "p1_cases.json").read_text(encoding="utf-8")
+    assert original in source
+    monkeypatch.setattr(
+        Path, "read_text", lambda self, encoding: source.replace(original, invalid, 1)
+    )
+    with pytest.raises(ValueError):
+        load_ads_p1_cases()

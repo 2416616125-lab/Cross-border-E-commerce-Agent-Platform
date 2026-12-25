@@ -6,8 +6,18 @@ from datetime import date
 from pathlib import Path
 from typing import NoReturn
 
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
 from jun_commerce.application import AdsOperationsService
-from jun_commerce.domain.ads_operations import AdGroupKey, AdTrafficFact
+from jun_commerce.domain.ads_operations import (
+    AdGroupKey,
+    AdTrafficFact,
+    BusinessModel,
+    BusinessModelConstraints,
+    ExperimentDesignInput,
+    FunnelDiagnosticStage,
+    validate_and_build_experiment,
+)
 from jun_commerce.domain.shared.control_plane import ControlPlane
 from jun_commerce.domain.shared.evidence import StopReason
 
@@ -180,4 +190,82 @@ def build_ads_service_from_golden(
     directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
 ) -> AdsOperationsService:
     case = load_ad_traffic_cases(directory)[case_id]
+    return AdsOperationsService(InMemoryAdTrafficRepository(case.facts), control_plane)
+
+
+class _GoldenModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class GoldenDimensionCase(_GoldenModel):
+    observation_cutoff: date
+    facts: tuple[AdTrafficFact, ...] = Field(min_length=1)
+
+    @property
+    def store_id(self) -> str:
+        return self.facts[0].store_id
+
+    @model_validator(mode="after")
+    def check_scope(self) -> "GoldenDimensionCase":
+        if len({f.fact_id for f in self.facts}) != len(self.facts) or any(
+            f.store_id != self.store_id for f in self.facts
+        ):
+            raise ValueError("Expected unique facts from one store")
+        return self
+
+
+class GoldenDiagnosisCase(GoldenDimensionCase):
+    expected_stage: FunnelDiagnosticStage
+
+
+class GoldenExperiment(_GoldenModel):
+    idempotency_key: str = Field(min_length=1)
+    design: ExperimentDesignInput
+    invalid_primary_variables: tuple[str, str]
+
+    @model_validator(mode="after")
+    def check_design(self) -> "GoldenExperiment":
+        validate_and_build_experiment(self.design)
+        if (
+            not self.idempotency_key.strip()
+            or len({v.strip() for v in self.invalid_primary_variables if v.strip()}) != 2
+        ):
+            raise ValueError("Expected key and two distinct counterexample variables")
+        return self
+
+
+class GoldenAdsP1Cases(_GoldenModel):
+    drilldown_anomaly_case: GoldenDimensionCase
+    diagnosis_cases: dict[str, GoldenDiagnosisCase]
+    business_model_cases: dict[BusinessModel, BusinessModelConstraints]
+    acc_036_single_variable_experiment: GoldenExperiment
+
+    def scenarios(self) -> dict[str, GoldenDimensionCase]:
+        return {"drilldown_anomaly_case": self.drilldown_anomaly_case, **self.diagnosis_cases}
+
+
+def load_ads_p1_cases(
+    directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
+) -> GoldenAdsP1Cases:
+    raw = (directory / "p1_cases.json").read_text(encoding="utf-8")
+    json.loads(raw, parse_float=_reject, parse_constant=_reject, object_pairs_hook=_unique)
+    cases = GoldenAdsP1Cases.model_validate_json(raw, strict=True, extra="forbid")
+    if (
+        "drilldown_anomaly_case" in cases.diagnosis_cases
+        or set(cases.business_model_cases) != set(BusinessModel)
+        or {case.expected_stage for case in cases.diagnosis_cases.values()}
+        != set(FunnelDiagnosticStage) - {FunnelDiagnosticStage.HEALTHY_MONITOR}
+    ):
+        raise ValueError("Incomplete or conflicting P1 scenarios")
+    return cases
+
+
+def build_ads_p1_service_from_golden(
+    case_id: str = "drilldown_anomaly_case",
+    control_plane: ControlPlane | None = None,
+    directory: Path = DEFAULT_ADS_OPERATIONS_GOLDEN_DIR,
+    *,
+    cases: GoldenAdsP1Cases | None = None,
+) -> AdsOperationsService:
+    case = (cases or load_ads_p1_cases(directory)).scenarios()[case_id]
     return AdsOperationsService(InMemoryAdTrafficRepository(case.facts), control_plane)

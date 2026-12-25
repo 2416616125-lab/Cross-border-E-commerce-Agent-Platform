@@ -1,0 +1,317 @@
+{
+  "drilldown_anomaly_case": {
+    "observation_cutoff": "2026-01-20",
+    "facts": [
+      {
+        "fact_id": "manual",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      },
+      {
+        "fact_id": "auto",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 100,
+        "attributed_sales_cents": 500,
+        "keyword_text": null,
+        "match_type": null,
+        "search_term": "reading light",
+        "placement": "detail"
+      },
+      {
+        "fact_id": "other-day",
+        "business_date": "2026-01-01",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": null,
+        "placement": null
+      },
+      {
+        "fact_id": "other-sku",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-B",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      },
+      {
+        "fact_id": "other-campaign",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-B",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      },
+      {
+        "fact_id": "long",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": 14,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      },
+      {
+        "fact_id": "zero",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "CNY",
+        "attribution_window_days": 7,
+        "impressions": 0,
+        "clicks": 0,
+        "attributed_orders": 0,
+        "spend_cents": 0,
+        "attributed_sales_cents": 0,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      },
+      {
+        "fact_id": "no-currency",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": null,
+        "attribution_window_days": 7,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      },
+      {
+        "fact_id": "no-window",
+        "business_date": "2026-01-02",
+        "store_id": "store-A",
+        "campaign_id": "campaign-A",
+        "sku": "SKU-A",
+        "currency": "USD",
+        "attribution_window_days": null,
+        "impressions": 2000,
+        "clicks": 40,
+        "attributed_orders": 4,
+        "spend_cents": 500,
+        "attributed_sales_cents": 2500,
+        "keyword_text": "desk lamp",
+        "match_type": "exact",
+        "search_term": "led desk lamp",
+        "placement": "top"
+      }
+    ]
+  },
+  "diagnosis_cases": {
+    "low_impressions": {
+      "observation_cutoff": "2026-01-20",
+      "facts": [
+        {
+          "fact_id": "impression_low",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 500,
+          "clicks": 40,
+          "attributed_orders": 4,
+          "spend_cents": 500,
+          "attributed_sales_cents": 2500,
+          "keyword_text": "desk lamp",
+          "match_type": "exact",
+          "search_term": "led desk lamp",
+          "placement": "top"
+        }
+      ],
+      "expected_stage": "impression_low"
+    },
+    "no_clicks": {
+      "observation_cutoff": "2026-01-20",
+      "facts": [
+        {
+          "fact_id": "click_low",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 0,
+          "attributed_orders": 0,
+          "spend_cents": 0,
+          "attributed_sales_cents": 0,
+          "keyword_text": "desk lamp",
+          "match_type": "exact",
+          "search_term": "led desk lamp",
+          "placement": "top"
+        }
+      ],
+      "expected_stage": "click_low"
+    },
+    "no_conversion": {
+      "observation_cutoff": "2026-01-20",
+      "facts": [
+        {
+          "fact_id": "conversion_low",
+          "business_date": "2026-01-02",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 40,
+          "attributed_orders": 0,
+          "spend_cents": 500,
+          "attributed_sales_cents": 0,
+          "keyword_text": "desk lamp",
+          "match_type": "exact",
+          "search_term": "led desk lamp",
+          "placement": "top"
+        }
+      ],
+      "expected_stage": "conversion_low"
+    },
+    "immature": {
+      "observation_cutoff": "2026-01-20",
+      "facts": [
+        {
+          "fact_id": "sample_or_attribution_limited",
+          "business_date": "2026-01-19",
+          "store_id": "store-A",
+          "campaign_id": "campaign-A",
+          "sku": "SKU-A",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 2000,
+          "clicks": 10,
+          "attributed_orders": 1,
+          "spend_cents": 500,
+          "attributed_sales_cents": 2500,
+          "keyword_text": "desk lamp",
+          "match_type": "exact",
+          "search_term": "led desk lamp",
+          "placement": "top"
+        }
+      ],
+      "expected_stage": "sample_or_attribution_limited"
+    }
+  },
+  "business_model_cases": {
+    "dropshipping": {},
+    "boutique": {
+      "pre_ad_contribution_margin": "0.28",
+      "inventory_cover_days": 4,
+      "restock_eta_days": 12
+    },
+    "brand": {
+      "brand_search_share": "0.37"
+    }
+  },
+  "acc_036_single_variable_experiment": {
+    "idempotency_key": "acc-036",
+    "design": {
+      "experiment_id": "exp-036",
+      "store_id": "store-A",
+      "campaign_id": "campaign-A",
+      "target_object": "desk lamp",
+      "start_date": "2026-02-01",
+      "end_date": "2026-02-07",
+      "traffic_or_audience_condition": "仅精准匹配",
+      "current_baseline": "原竞价 100 分",
+      "primary_variables": [
+        "竞价"
+      ],
+      "change_description": "竞价下调至 90 分",
+      "primary_metric": "ACOS",
+      "guardrail_metrics": [
+        "CVR",
+        "订单量"
+      ],
+      "budget_cap": {
+        "cents": 10000,
+        "currency": "CNY"
+      },
+      "currency": "CNY",
+      "attribution_window_days": 7,
+      "stop_line": "累计花费达到预算上限即停",
+      "owner": "运营组长",
+      "rollback_action": "恢复竞价至 100 分",
+      "requested_by_role": "planner",
+      "interference_notes": [
+        "大促与断货期间暂停观察"
+      ]
+    },
+    "invalid_primary_variables": [
+      "竞价",
+      "预算"
+    ]
+  }
+}

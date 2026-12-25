@@ -41,7 +41,7 @@ from ..domain.shared.control_plane import (
     Role,
 )
 from ..domain.shared.fx import ExchangeRate
-from ..domain.shared.money import Money
+from ..domain.shared.money import CurrencyMismatchError, Money
 from .supply_chain_service import _key_lock
 
 
@@ -80,27 +80,16 @@ _records: WeakKeyDictionary[ActionLedger, dict[tuple[int, str], _Submission]] = 
 _records_lock = Lock()
 
 
-def _experiment_key(item: SingleVariableExperiment) -> tuple[object, ...]:
-    return (
-        item.experiment_id,
-        item.store_id,
-        item.campaign_id,
-        item.target_object,
-        item.start_date,
-        item.end_date,
-        item.primary_variable,
-        item.change_description,
-        item.primary_metric,
-        item.guardrail_metrics,
-        item.budget_cap.cents,
-        item.currency,
-        item.attribution_window_days,
-        item.stop_line,
-        item.owner,
-        item.rollback_action,
-        item.requested_by_role,
-        item.adjustment_type,
-    )
+def _same_item(
+    left: AdAdjustmentProposal | SingleVariableExperiment,
+    right: AdAdjustmentProposal | SingleVariableExperiment,
+) -> bool:
+    if type(left) is not type(right):
+        return False
+    try:
+        return left == right
+    except CurrencyMismatchError:
+        return False
 
 
 @dataclass
@@ -296,12 +285,10 @@ class AdsOperationsService:
             previous = records.get(key)
             if previous is not None:
                 if isinstance(previous, ExperimentSubmission):
-                    if not isinstance(item, SingleVariableExperiment) or (
-                        _experiment_key(previous.experiment) != _experiment_key(item)
-                    ):
+                    if not _same_item(previous.experiment, item):
                         raise ValueError("idempotency_conflict")
                     previous = replace(previous, idempotent_replay=True)
-                elif previous.proposal != item:
+                elif not _same_item(previous.proposal, item):
                     raise ValueError("idempotency_conflict")
                 if previous.approval_id:
                     latest_state = plane.get_approval(previous.approval_id).state
@@ -318,12 +305,14 @@ class AdsOperationsService:
             state = None
             note = "策略拒绝广告调整"
             if decision.outcome != PolicyOutcome.DENY:
-                state = (
-                    plane.get_approval(approval_id).state if approval_id else ApprovalState.DRAFT
-                )
+                state = ApprovalState.PENDING if approval_id else ApprovalState.DRAFT
                 note = "须经人工审批后由外部手动执行，未执行外部广告修改"
             result = _submission(item, decision.outcome, approval_id, state, note)
+            # 控制面已记账，先缓存提交结果，避免读取审批失败后重试时重复建单。
             records[key] = result
+            if approval_id and decision.outcome != PolicyOutcome.DENY:
+                result = replace(result, approval_state=plane.get_approval(approval_id).state)
+                records[key] = result
             return result
 
 

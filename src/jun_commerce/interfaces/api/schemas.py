@@ -12,8 +12,16 @@ from pydantic import (
     StringConstraints,
 )
 
+from jun_commerce.domain.ads_operations import (
+    AdAdjustmentType,
+    AdDimension,
+    BusinessModel,
+    ExperimentDesignInput,
+    FunnelDiagnosis,
+)
 from jun_commerce.domain.product_research.models import Marketplace
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
+from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.tools import ToolDescriptor
 from jun_commerce.domain.supply_chain.models import ArrivalTracking, CheckpointStatus
 
@@ -296,6 +304,79 @@ class AdsFunnelResponse(Projection):
     groups: list[FunnelGroup]
     blocked_records: list[BlockedRecord]
     is_partial: bool
+
+
+class AdsDrilldownRequest(RequestModel):
+    case_id: Text = "drilldown_anomaly_case"
+    store_id: Text | None = None
+    campaign_id: Text
+    dimension: AdDimension
+    observation_cutoff: date | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    sku: Text | None = None
+    attribution_window_days: int | None = Field(default=None, strict=True, gt=0)
+    currency: Text | None = None
+
+
+class AdsDiagnosisResponse(BaseModel):
+    groups: list[FunnelDiagnosis]
+    blocked_records: list[BlockedRecord]
+    is_partial: bool
+
+
+def _rate_input(value: object) -> object:
+    if type(value) not in (str, int, Decimal):
+        raise ValueError("Use decimal text for rates")
+    return value
+
+
+Rate = Annotated[Decimal, Field(ge=0, allow_inf_nan=False), BeforeValidator(_rate_input)]
+Days = Annotated[int, Field(strict=True, ge=0)]
+
+
+class AdsModeRequest(AdsFunnelRequest):
+    business_model: BusinessModel
+    pre_ad_contribution_margin: Rate | None = None
+    inventory_cover_days: Days | None = None
+    restock_eta_days: Days | None = None
+    brand_search_share: Rate | None = None
+
+
+class AdsBudget(RequestModel):
+    cents: int = Field(strict=True, gt=0)
+    currency: Text
+
+
+class AdsExperimentRequest(RequestModel):
+    idempotency_key: Text
+    experiment_id: Text
+    store_id: Text
+    campaign_id: Text
+    target_object: Text
+    start_date: date
+    end_date: date
+    traffic_or_audience_condition: Text
+    current_baseline: Text
+    primary_variables: tuple[Text, ...]
+    change_description: Text
+    primary_metric: Text
+    guardrail_metrics: tuple[Text, ...]
+    budget_cap: AdsBudget
+    currency: Text
+    attribution_window_days: int = Field(strict=True, gt=0)
+    stop_line: Text
+    owner: Text
+    rollback_action: Text
+    adjustment_type: AdAdjustmentType = AdAdjustmentType.BID_CHANGE
+    interference_notes: tuple[Text, ...] = ()
+
+    def design(self, role: Role) -> ExperimentDesignInput:
+        return ExperimentDesignInput(
+            **self.model_dump(exclude={"idempotency_key", "budget_cap"}),
+            budget_cap=Money(self.budget_cap.cents, self.budget_cap.currency),
+            requested_by_role=role,
+        )
 
 
 class KnowledgeContext(RequestModel):
