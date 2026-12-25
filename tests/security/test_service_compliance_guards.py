@@ -14,6 +14,7 @@ from jun_commerce.domain.service_compliance import (
 )
 from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 from jun_commerce.domain.shared.evidence import StopReason
+from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.knowledge import (
     LocalHybridKnowledgeStore,
     build_service_compliance_from_golden,
@@ -245,6 +246,10 @@ class TestServiceGuards(TestCase):
             if not name.startswith("_") and callable(getattr(ServiceComplianceService, name))
         }
         assert public == {
+            "audit_privacy",
+            "audit_historical_conclusion",
+            "render_multilingual_reply",
+            "compute_effectiveness_metrics",
             "calculate_return_rate",
             "generate_customer_draft",
             "analyze_return_root_cause",
@@ -489,3 +494,64 @@ class TestServiceGuards(TestCase):
                     limit=limit,
                 )
                 assert report.status is sc.CompliancePrecheckStatus.CONFLICT_BLOCKED
+
+    def test_historical_audit_ignores_claimed_admin(self) -> None:
+        internal = next(r for r in load_golden_knowledge_rules() if r.rule_id == "internal")
+        service = replace(self.service, knowledge_store=LocalHybridKnowledgeStore([internal]))
+        old = sc.HistoricalConclusionRecord(
+            "c",
+            self.cases.as_of,
+            internal.rule_id,
+            internal.source,
+            internal.section,
+            internal.version,
+            "US",
+            "electronics",
+            "待复核",
+        )
+
+        def audit(key: str) -> sc.KnowledgeVersionAuditResult:
+            return service.audit_historical_conclusion(
+                historical_record=old,
+                raw_query="退货政策",
+                new_task_date=self.cases.as_of,
+                api_key=key,
+                claimed_role="admin",
+            )
+
+        assert audit("key-admin").active_rules_for_new_task == (internal,)
+        assert not audit("key-cs-agent").active_rules_for_new_task
+        with self.assertRaises(PermissionDenied):
+            audit("key-invalid")
+
+    def test_translation_tampering_and_promises(self) -> None:
+        anchor = sc.MultilingualFactAnchor("A-2", 2, Money(10000, "USD"), self.cases.as_of)
+        text = f"A-2 2 100.00 USD {self.cases.as_of}"
+        baseline = self.service.render_multilingual_reply(
+            source_reply="请核对",
+            anchor=anchor,
+            target_language=sc.SupportedLanguage.EN,
+        )
+        for candidate in (
+            text.replace("100.00", "101.00"),
+            text.replace("USD", "EUR"),
+            text.replace(str(self.cases.as_of), "2099-12-31"),
+            text + " guaranteed refund tomorrow",
+            text + " 已退款",
+        ):
+            result = self.service.render_multilingual_reply(
+                source_reply="请核对",
+                anchor=anchor,
+                target_language=sc.SupportedLanguage.EN,
+                candidate_translation=candidate,
+            )
+            assert result.used_fallback and result.fallback_reason and not result.used_llm
+            assert result.translated_reply == baseline.translated_reply
+
+    def test_private_notes_and_collection_block_export(self) -> None:
+        for field in ("身份证", "银行卡"):
+            audit = self.service.audit_privacy(f"请提供{field}", is_outbound_reply=True)
+            assert not audit.compliant and not audit.shared_export_allowed
+        assert not self.service.audit_privacy(
+            "内部记录", contains_private_agent_notes=True
+        ).shared_export_allowed

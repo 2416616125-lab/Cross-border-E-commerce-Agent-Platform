@@ -2,10 +2,17 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from unittest import TestCase
+from unittest.mock import patch
 
+from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.domain import service_compliance as sc
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.money import Money
+from jun_commerce.infrastructure.knowledge import (
+    LocalHybridKnowledgeStore,
+    build_service_compliance_from_golden,
+)
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 
 DAY = date(2026, 2, 2)
 RULE = sc.KnowledgeRule(
@@ -213,3 +220,81 @@ class MetricsTests(TestCase):
             replace(self.first, handling_seconds=-1)
         with self.assertRaises(TypeError):
             replace(self.first, safety_case=1)
+
+
+class ServiceGovernanceTests(TestCase):
+    def setUp(self) -> None:
+        self.service = build_service_compliance_from_golden()
+
+    def test_privacy(self) -> None:
+        audit = self.service.audit_privacy("13800000000")
+        assert "13800000000" not in audit.redacted_text and not audit.shared_export_allowed
+        request = self.service.audit_privacy("请提供身份证", is_outbound_reply=True)
+        assert not request.compliant and request.prohibited_collection_requests == ("身份证",)
+
+    def test_acc_046_new_date_and_conflict_before_limit(self) -> None:
+        old = sc.HistoricalConclusionRecord(
+            "c", date(2026, 1, 3), "r1", "手册", "§1", "v1", "US", "3C", "申请期7天"
+        )
+        new = replace(
+            RULE, rule_id="r2", version="v2", effective_from=DAY, text="退货申请期限为30天"
+        )
+
+        def audit(rule: sc.KnowledgeRule, day: date) -> sc.KnowledgeVersionAuditResult:
+            service = replace(self.service, knowledge_store=LocalHybridKnowledgeStore((RULE, rule)))
+            return service.audit_historical_conclusion(
+                historical_record=old,
+                raw_query="退货申请期限",
+                api_key="key-cs-agent",
+                new_task_date=day,
+                limit=1,
+            )
+
+        assert not audit(new, old.recorded_at).version_changed
+        result = audit(new, DAY)
+        assert result.active_rules_for_new_task == (new,)
+        assert result.version_changed and result.re_review_recommended
+        assert not result.history_mutated and result.historical_record is old
+        conflict = audit(replace(new, version="v1"), DAY)
+        assert conflict.re_review_recommended and "冲突" in conflict.audit_note
+        assert not conflict.active_rules_for_new_task and not conflict.history_mutated
+        assert conflict.historical_record is old and old.rule_version == "v1"
+
+    def test_translation_sources_and_recovery(self) -> None:
+        valid = "Please check A-2 2 100.00 USD 2026-02-02 O-2"
+        stub = StubLLMAdapter(
+            responses=[valid, valid.replace("A-2", "A-3"), valid.replace(" 2 ", " 3 ")]
+        )
+        service = replace(self.service, llm=stub)
+
+        def render(
+            svc: ServiceComplianceService, candidate: str | None = None
+        ) -> sc.MultilingualReplyResult:
+            return svc.render_multilingual_reply(
+                source_reply="请核对",
+                anchor=LanguageTests.anchor,
+                target_language=sc.SupportedLanguage.EN,
+                candidate_translation=candidate,
+            )
+
+        det = render(self.service)
+        assert not det.used_llm and not det.used_fallback and "100.00 USD" in det.translated_reply
+        assert render(service, valid) == replace(det, translated_reply=valid)
+        assert render(service, "").used_fallback and not stub.calls
+        assert render(service) == replace(det, translated_reply=valid, used_llm=True)
+        assert stub.calls[0].temperature == 0.0
+        for _ in range(2):
+            result = render(service)
+            assert result.fallback_reason
+            assert result == replace(
+                det, used_fallback=True, fallback_reason=result.fallback_reason
+            )
+        with patch.object(stub, "complete", side_effect=TimeoutError):
+            assert render(service) == replace(det, used_fallback=True, fallback_reason="llm_error")
+
+    def test_metrics(self) -> None:
+        metrics = self.service.compute_effectiveness_metrics(
+            [MetricsTests.first, MetricsTests.second]
+        )
+        assert metrics.avg_handling_seconds == Decimal("12.5")
+        assert metrics.unauthorized_commitment_count == 2 and metrics.sensitive_data_leak_count == 1

@@ -44,6 +44,7 @@ from jun_commerce.infrastructure.knowledge import (
     DeterministicReranker,
     HttpEmbeddingAdapter,
     HttpRerankerAdapter,
+    LocalHybridKnowledgeStore,
     PgVectorHybridKnowledgeStore,
 )
 from jun_commerce.infrastructure.repositories import (
@@ -301,10 +302,36 @@ def test_hybrid() -> None:
     assert "exact_identifiers && %s" in sql and "embedding <=> %s::vector" in sql
     assert needle not in sql and needle in params[0]
     assert set(trace.filtered_out_rule_ids) == {r.rule_id for r in rejected}
-    assert len(trace.hits) == 1 and len(trace.rule_conflicts) == 1
+    assert len(trace.hits) == 1
+    assert any("规则要求相反" in reason for reason in trace.rule_conflicts)
+    assert len(trace.rule_conflicts) == len(set(trace.rule_conflicts))
     assert trace.hits[0].match_channel is MatchChannel.HYBRID
     assert trace.hits[0].score == Decimal(1) / 61 + Decimal(1) / 61
     assert not store.search(query, actor_role=Role.VIEWER).hits
     assert not store.search(replace(query, region=None), actor_role=Role.CS_AGENT).hits
     with pytest.raises(ValueError, match="授权"):
         PgVectorHybridKnowledgeStore(db, Dense(), Forged()).search(query, actor_role=Role.CS_AGENT)
+
+
+def test_pgvector_deadlines_before_limit() -> None:
+    db = MemoryConnection()
+    store = PgVectorHybridKnowledgeStore(db, Dense())
+    dump = TypeAdapter(KnowledgeRule)
+    old = replace(RULE, text="退货期限为7天")
+    other = replace(OTHER, text="退货期限为30天")
+    db.candidates = [(dump.dump_python(r, mode="json"), True, None) for r in (old, other)]
+    trace = store.search(QUERY, actor_role=Role.CS_AGENT)
+    assert QUERY.limit == 1 and len(trace.hits) == 1 and trace.rule_conflicts
+    local = LocalHybridKnowledgeStore((old, other)).search(QUERY, actor_role=Role.CS_AGENT)
+    assert trace.rule_conflicts == local.rule_conflicts
+
+    new = replace(other, version="v2")
+    db.candidates[1] = (dump.dump_python(new, mode="json"), True, None)
+    trace = store.search(QUERY, actor_role=Role.CS_AGENT)
+    assert not trace.rule_conflicts and trace.filtered_out_rule_ids == (old.rule_id,)
+    assert tuple(hit.rule for hit in trace.hits) == (new,)
+
+    # 同标题的新版仅参与裁决，不能凭空获得检索得分。
+    db.candidates[1] = (dump.dump_python(new, mode="json"), None, None)
+    trace = store.search(QUERY, actor_role=Role.CS_AGENT)
+    assert not trace.hits and trace.filtered_out_rule_ids == (old.rule_id,)
