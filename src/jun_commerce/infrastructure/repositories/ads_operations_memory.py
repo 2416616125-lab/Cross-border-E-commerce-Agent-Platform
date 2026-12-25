@@ -24,6 +24,8 @@ class InMemoryAdTrafficRepository(AdTrafficRepository):
         start_date: date | None = None,
         end_date: date | None = None,
         campaign_id: str | None = None,
+        sku: str | None = None,
+        attribution_window_days: int | None = None,
     ) -> tuple[AdTrafficFact, ...]:
         return tuple(
             fact
@@ -32,4 +34,9 @@ class InMemoryAdTrafficRepository(AdTrafficRepository):
             and (start_date is None or fact.business_date >= start_date)
             and (end_date is None or fact.business_date <= end_date)
             and (campaign_id is None or fact.campaign_id == campaign_id)
+            and (sku is None or fact.sku == sku)
+            and (
+                attribution_window_days is None
+                or fact.attribution_window_days == attribution_window_days
+            )
         )

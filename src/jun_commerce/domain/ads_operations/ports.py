@@ -13,4 +13,6 @@ class AdTrafficRepository(Protocol):
         start_date: date | None = None,
         end_date: date | None = None,
         campaign_id: str | None = None,
+        sku: str | None = None,
+        attribution_window_days: int | None = None,
     ) -> Sequence[AdTrafficFact]: ...
