@@ -5,11 +5,14 @@
   "safety_keywords": {
     "safety_signals": [
       "发热",
+      "过热",
       "冒烟",
       "起火",
       "烧焦",
+      "爆炸",
       "overheating",
-      "smoke"
+      "smoke",
+      "fire"
     ],
     "malfunction_signals": [
       "无法开机",

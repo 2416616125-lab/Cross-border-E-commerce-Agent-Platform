@@ -113,8 +113,9 @@ class ServiceComplianceService:
         region: str | None,
         category: str | None,
         limit: int,
+        query_type: type[SearchQuery] = SearchQuery,
     ) -> RetrievalTrace:
-        query = SearchQuery(
+        query = query_type(
             rewritten.raw_query,
             rewritten.semantic_query,
             rewritten.exact_identifiers,
@@ -183,7 +184,9 @@ class ServiceComplianceService:
         has_refund_receipt: bool = False,
     ) -> ServiceWorkflowState:
         trace = state.retrieval_trace
-        hits = trace.hits if trace else ()
+        hits = (
+            tuple(h for h in trace.hits if Role.CS_AGENT in h.rule.allowed_roles) if trace else ()
+        )
         rules = tuple(hit.rule for hit in hits)
         results = tuple(verify_citation_support(claim, hits) for claim in claims)
         boundary = check_commitment_boundary(
@@ -310,7 +313,13 @@ class ServiceComplianceService:
                 "立即停止自动建议，升级产品安全负责人。",
             )
         trace = self._search(
-            self._rewrite(state.isolated_message), role, as_of, region, category, limit
+            self._rewrite(state.isolated_message),
+            role,
+            as_of,
+            region,
+            category,
+            limit,
+            workflows.CustomerDraftQuery,
         )
         if trace.rule_conflicts:
             return workflows.customer_handoff(

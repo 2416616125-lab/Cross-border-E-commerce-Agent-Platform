@@ -9,6 +9,7 @@ from jun_commerce.domain.service_compliance import RetrievalTrace, SearchQuery
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.knowledge import (
     LocalHybridKnowledgeStore,
+    StaticSafetyKeywordCatalog,
     build_service_compliance_from_golden,
     load_golden_knowledge_rules,
     load_golden_service_cases,
@@ -41,6 +42,25 @@ def test_safety_ends_before_classification(signal: str) -> None:
     assert state.handoff_required and state.parsed_intent is None
     assert state.rewritten_query is state.retrieval_trace is state.commitment_result is None
     store.search.assert_not_called()
+
+
+@pytest.mark.parametrize("signal", ["过热", "发热", "FIRE", "漏液", "爆炸", "冒烟"])
+def test_graph_safety_skips_downstream(signal: str) -> None:
+    store, rewriter, llm = Mock(), Mock(), Mock()
+    service = replace(
+        build_service_compliance_from_golden(),
+        knowledge_store=store,
+        query_rewriter=rewriter,
+        llm=llm,
+        safety_catalog=StaticSafetyKeywordCatalog(("漏液",), (), ()),
+    )
+    day = load_golden_service_cases().as_of
+    runner = ServiceComplianceGraphRunner(service)
+    for _ in range(2):
+        state = runner.invoke(signal, session_id="repeat", api_key="key-cs-agent", as_of=day)
+        assert state.handoff_reason == "safety_escalation" and state.handoff_required
+        assert state.retrieval_trace is state.rewritten_query is state.parsed_intent is None
+    assert not store.method_calls and not rewriter.method_calls and not llm.method_calls
 
 
 @pytest.mark.parametrize("conflict", [False, True])

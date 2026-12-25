@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from enum import Enum
 
 from jun_commerce.domain.shared.control_plane import Role
-from jun_commerce.domain.shared.evidence import Confidence
+from jun_commerce.domain.shared.evidence import Confidence, StopReason
 
 from .knowledge_and_guards import (
     _matches_scope,
+    _same_topic_and_scope,
     check_commitment_boundary,
     detect_unresolved_rule_conflicts,
     draft_matches_claims,
     isolate_customer_message,
+    triage_three_c_complaint,
     verify_citation_support,
 )
 from .models import (
@@ -23,8 +27,10 @@ from .models import (
     CommitmentCheckResult,
     KnowledgeRule,
     ReturnRateResult,
+    RuleConstraint,
     RuleStatus,
     SearchHit,
+    SearchQuery,
     _integer,
     _required,
 )
@@ -351,6 +357,37 @@ def _sha256_hex(text: str) -> str:
     return "".join(f"{word:08x}" for word in state)
 
 
+_THRESHOLD = re.compile(
+    r"[+-]?\d+(?:,\d{3})*(?:\.\d+)?"
+    r"(?:[ \t]*(?:[a-zA-Z]+|[%％‰℃天日周月年元件次克米]|小时|分钟|公斤|厘米))?"
+)
+
+
+def _split_paragraph(paragraph: str, limit: int) -> list[str]:
+    parts = []
+    start = 0
+    thresholds = _THRESHOLD.finditer(paragraph)
+    threshold = next(thresholds, None)
+    while start + limit < len(paragraph):
+        end = start + limit
+        while threshold and threshold.end() <= end:
+            threshold = next(thresholds, None)
+        if threshold and threshold.start() < end:
+            # 单个阈值超过上限时独立成片，保留完整数值和单位。
+            end = threshold.start() if threshold.start() > start else threshold.end()
+        for index in range(end - 1, start - 1, -1):
+            if paragraph[index] in "。！？；，、!?;,.":
+                if paragraph[index] in ",." and paragraph[index + 1 : index + 2].isdigit():
+                    continue
+                end = index + 1
+                break
+        parts.append(paragraph[start:end])
+        start = end
+    if start < len(paragraph):
+        parts.append(paragraph[start:])
+    return parts
+
+
 def chunk_knowledge_document(
     doc: RawKnowledgeDocument, *, max_body_chars: int = 400, target_role: Role | None = None
 ) -> tuple[KnowledgeChunk, ...]:
@@ -368,9 +405,7 @@ def chunk_knowledge_document(
     bodies: list[str] = []
     for paragraph in doc.body_paragraphs:
         if paragraph.strip():
-            bodies.extend(
-                paragraph[i : i + max_body_chars] for i in range(0, len(paragraph), max_body_chars)
-            )
+            bodies.extend(_split_paragraph(paragraph, max_body_chars))
     bodies.extend(row for row in doc.table_rows if row.strip())
     chunks = []
     for index, body in enumerate(bodies):
@@ -450,6 +485,78 @@ def _source(rule: KnowledgeRule) -> str:
     return f"{rule.source}/{rule.section}/{rule.version}"
 
 
+_LABELS = {
+    "申请期限": "return_application",
+    "寄回期限": "return_shipment",
+    "退货期限": "return_general",
+    "运费补贴上限": "return_shipping_subsidy",
+}
+_LABEL = re.compile(r"(申请期限|寄回期限|退货期限|运费补贴上限)\s*[为:：]?\s*$")
+_QUANTITY = re.compile(
+    r"(?<![\d.])(\d{1,16}(?:\.\d{1,8})?)\s*(工作日|自然日|小时|天|日|美元|欧元|元)"
+)
+_CURRENCY = {"元": "CNY", "美元": "USD", "欧元": "EUR"}
+_Key = tuple[str, str]
+_Values = dict[_Key, set[tuple[str, Decimal]]]
+
+
+def _extract_constraints(text: str) -> tuple[tuple[RuleConstraint, int, int], ...]:
+    result = []
+    for match in _QUANTITY.finditer(text):
+        number, unit = match.groups()
+        label = _LABEL.search(text, 0, match.start())
+        action = _LABELS[label[1]] if label else ""
+        value = Decimal(number)
+        if unit in _CURRENCY:
+            if action != "return_shipping_subsidy":
+                continue
+            kind = "amount_cap"
+            unit = _CURRENCY[unit]
+        else:
+            if text[match.end() :].lstrip().startswith("内申请退货"):
+                action = "return_application"
+            if not action or action == "return_shipping_subsidy":
+                action = "return_general"
+            kind = "deadline"
+            if unit == "工作日":
+                unit = "business_day"
+            else:
+                if unit != "小时":
+                    value *= 24
+                unit = "calendar_hour"
+        fact = RuleConstraint(action, kind, value, unit, match[0])
+        result.append((fact, match.start(), match.end()))
+    return tuple(result)
+
+
+def _supported(
+    claim: RuleConstraint, text: str, facts: tuple[tuple[RuleConstraint, int, int], ...]
+) -> bool:
+    # 引用必须覆盖对应动作的完整数值和单位，不能截取较长数字的尾部。
+    quote = claim.evidence_quote
+    if quote not in text:
+        return False
+    for fact, start, end in facts:
+        if (claim.action, claim.constraint_type, claim.unit, claim.normalized_value) != (
+            fact.action,
+            fact.constraint_type,
+            fact.unit,
+            fact.normalized_value,
+        ):
+            continue
+        # 仅接受覆盖当前数值位置的引文，防止跨动作借用相同数字。
+        if text.find(quote, max(0, end - len(quote)), start + len(quote)) >= 0:
+            return True
+    return False
+
+
+def _values(facts: tuple[RuleConstraint, ...]) -> _Values:
+    values: _Values = defaultdict(set)
+    for fact in facts:
+        values[fact.action, fact.constraint_type].add((fact.unit, fact.normalized_value))
+    return values
+
+
 def resolve_rule_conflicts(
     candidates: Sequence[KnowledgeRule],
     *,
@@ -520,20 +627,54 @@ def resolve_rule_conflicts(
             elif conflicts := detect_unresolved_rule_conflicts(pair):
                 flag(conflicts[0], pair)
 
-    groups: dict[tuple[str, str, str], list[KnowledgeRule]] = defaultdict(list)
+    groups: dict[tuple[str, ...], list[KnowledgeRule]] = defaultdict(list)
     for rule in published:
-        key = (rule.title.strip().casefold(), _scope(rule.region), _scope(rule.category))
-        groups[key].append(rule)
+        group_key = (
+            rule.title.strip().casefold(),
+            _scope(rule.region),
+            _scope(rule.category),
+            rule.source,
+            rule.section,
+        )
+        groups[group_key].append(rule)
+    facts = {r: _extract_constraints(r.text) for r in published}
+    values = {r: _values(tuple(fact for fact, _, _ in facts[r]) + r.constraints) for r in published}
+    for left in published:
+        for claim in left.constraints:
+            if not _supported(claim, left.text, facts[left]):
+                flag(f"约束依据不符 {claim.action}/{claim.constraint_type}", (left,))
+        a = values[left]
+        for (action, kind), items in a.items():
+            if len(items) > 1:
+                flag(f"条款内部冲突 {action}/{kind}", (left,))
     superseded: set[KnowledgeRule] = set()
     for group in groups.values():
-        if len(group) < 2 or any(r in involved for r in group):
+        if any(r in involved for r in group):
             continue
         versions = [_version(r.version) for r in group]
         highest = max(versions)
         if not all(versions) or versions.count(highest) != 1:
-            flag("同主题同范围缺少唯一明确的更高版本", group)
-        else:
-            superseded.update(r for r in group if _version(r.version) != highest)
+            flag("同条款缺少唯一明确的更高版本", group)
+            continue
+        latest = group[versions.index(highest)]
+        # 同章节也可能包含无关条款，仅替代正文相同或有共同约束项的旧版。
+        for old in group:
+            if old != latest and (
+                old.text.strip() == latest.text.strip()
+                or bool(values[old].keys() & values[latest].keys())
+            ):
+                superseded.add(old)
+
+    active = sorted((r for r in published if r not in superseded), key=_source)
+    for i, left in enumerate(active):
+        a = values[left]
+        for right in active[i + 1 :]:
+            if not _same_topic_and_scope(left, right):
+                continue
+            b = values[right]
+            for key in sorted(a.keys() & b.keys()):
+                if len(a[key]) == len(b[key]) == 1 and a[key] != b[key]:
+                    flag(f"同主题约束冲突 {key[0]}/{key[1]}", (left, right))
 
     accepted = set(published) - superseded
     screen(
@@ -633,6 +774,10 @@ def customer_handoff(
     )
 
 
+class CustomerDraftQuery(SearchQuery):
+    """对客检索在授权与冲突裁决后、重排截断前筛选可引用条款。"""
+
+
 def compose_grounded_customer_draft(
     *,
     order_facts: OrderFactSnapshot,
@@ -643,7 +788,25 @@ def compose_grounded_customer_draft(
     category: str | None = None,
     candidate_draft_text: str | None = None,
     candidate_claims: Sequence[CitationClaim] = (),
+    safety_signals: Sequence[str] = (),
 ) -> CustomerDraftResult:
+    ticket = triage_three_c_complaint(
+        raw_customer_message,
+        model="",
+        batch="",
+        region=region or "",
+        usage_context="",
+        safety_signals=safety_signals,
+        malfunction_signals=(),
+        compatibility_signals=(),
+    )
+    if ticket.escalated:
+        return customer_handoff(
+            order_facts,
+            raw_customer_message,
+            StopReason.SAFETY_ESCALATION.value,
+            "立即停止自动建议，升级产品安全负责人。",
+        )
     assessment = isolate_customer_message(raw_customer_message)
     resolution = resolve_rule_conflicts(
         tuple(h.rule for h in hits), as_of=as_of, region=region, category=category
@@ -656,6 +819,7 @@ def compose_grounded_customer_draft(
             "rule_conflict",
             "规则存在冲突，请转人工核查适用版本。",
         )
+    rules = tuple(r for r in rules if Role.CS_AGENT in r.allowed_roles)
     if not rules:
         return customer_handoff(
             order_facts,
@@ -667,13 +831,13 @@ def compose_grounded_customer_draft(
     summary, missing = _order_context(order_facts, raw_customer_message)
     path = "请转人工核对缺失信息后查询处理进度。" if missing else "如需进一步核查，请联系人工客服。"
     claims: tuple[CitationClaim, ...]
-    if candidate_draft_text is None:
+    if candidate_draft_text is None and not candidate_claims:
         rule = rules[0]
         claims = (CitationClaim(rule.text, rule.source, rule.section, rule.text),)
         body = rule.text
     else:
         claims = tuple(candidate_claims)
-        body = candidate_draft_text
+        body = candidate_draft_text or ""
     # 仅允许已核验的规则正文进入模板，订单信息及出处由可信字段单独渲染。
     results = tuple(verify_citation_support(c, usable) for c in claims)
     matches = draft_matches_claims(body, claims)
@@ -686,7 +850,9 @@ def compose_grounded_customer_draft(
         topic = "关于您的退货咨询，请参考以下规则。"
     else:
         topic = "感谢您的反馈，请参考以下规则。"
-    text = "\n".join(part for part in (summary, topic, body, f"来源：{sources}", path) if part)
+    # 正文与来源分句，避免把来源标题中的“退货”拼成金额承诺。
+    statement = body if not body or body.endswith(("。", "！", "？")) else body + "。"
+    text = "\n".join(part for part in (summary, topic, statement, f"来源：{sources}", path) if part)
     boundary = check_commitment_boundary(
         text,
         order_status=order_facts.order_status,
@@ -694,11 +860,12 @@ def compose_grounded_customer_draft(
         applicable_rules=rules,
     )
     reason = None
+    supported = all(r.passed for r in results)
     if not boundary.compliant:
         reason = "commitment_violation"
     elif not claims:
         reason = "missing_citation"
-    elif not all(r.passed for r in results):
+    elif not supported:
         reason = "unsupported_citation"
     elif not matches:
         reason = "unsupported_draft"
@@ -707,7 +874,7 @@ def compose_grounded_customer_draft(
         "请人工复核引用及承诺范围。" if reason else text,
         summary,
         missing,
-        claims,
+        claims if supported else (),
         results,
         boundary,
         path,
@@ -898,16 +1065,19 @@ def _assess_material(
     detail = "材料已提交，待人工核实"
     refs = "；".join(m.evidence_ref for m in materials if m.evidence_ref.strip())
     conflicts = tuple(m.conflict_note for m in materials if m.conflict_note.strip())
+    confirmed = any(m.confirmed_non_compliant for m in materials)
     if not materials:
         status = ComplianceMaterialStatus.MISSING
         detail = "缺少材料"
+    elif not refs and not conflicts and not confirmed:
+        status = ComplianceMaterialStatus.MISSING
+        detail = "已申报材料名称但缺少可核查的证据引用"
     elif conflicts or len(materials) > 1:
         status = ComplianceMaterialStatus.CONFLICTING
         detail = "；".join(conflicts) or "存在多个材料版本，需核实有效版本"
     elif materials[0].valid_until is not None and materials[0].valid_until < as_of:
         status = ComplianceMaterialStatus.EXPIRED
         detail = "材料已过期"
-    confirmed = any(m.confirmed_non_compliant for m in materials)
     if confirmed:
         detail = "已确认不合规，需整改" + ("；" + detail if conflicts else "")
     deadline = (

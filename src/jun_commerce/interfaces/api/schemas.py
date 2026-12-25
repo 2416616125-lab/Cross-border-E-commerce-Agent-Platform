@@ -9,6 +9,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    StrictBool,
     StringConstraints,
 )
 
@@ -20,6 +21,7 @@ from jun_commerce.domain.ads_operations import (
     FunnelDiagnosis,
 )
 from jun_commerce.domain.product_research.models import Marketplace
+from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.tools import ToolDescriptor
@@ -422,3 +424,80 @@ class KnowledgeSearchResponse(Projection):
     hits: list[Hit]
     filtered_out_rule_ids: tuple[str, ...]
     rule_conflicts: tuple[str, ...]
+
+
+Quantity = Annotated[int, Field(strict=True, ge=0)]
+SampleSize = Annotated[int, Field(strict=True, ge=1)]
+
+
+class ReturnDetail(RequestModel):
+    record_id: Text
+    sku: Text
+    style: Text
+    size: Text
+    batch: Text
+    region: Text
+    returned_qty: Quantity
+    reason_tag: Text
+    review_text: str = ""
+    inspection_note: str = ""
+
+
+class RootCauseRequest(RequestModel):
+    records: list[ReturnDetail] = Field(min_length=1)
+    dimension: ReturnSliceDimension
+    fulfilled_by_slice: dict[Text, Quantity | None]
+    window_label: Text
+    min_fulfilled_sample: SampleSize = 30
+
+
+class OrderFacts(RequestModel):
+    order_no: str = ""
+    item_summary: str = ""
+    purchased_on: date | None = None
+    order_status: str = ""
+    has_refund_receipt: StrictBool = False
+
+
+class CustomerDraftRequest(RequestModel):
+    message: Text = Field(validation_alias=AliasChoices("message", "raw_message"))
+    order_facts: OrderFacts = Field(default_factory=OrderFacts)
+    region: Text | None = None
+    category: Text | None = None
+    as_of: date | None = None
+    model: str = ""
+    batch: str = ""
+    usage_context: str = ""
+
+
+class ApparelSizingRequest(RequestModel):
+    sku: Text
+    style: Text
+    size: Text
+    fulfilled_qty: Quantity | None
+    returned_qty: Quantity
+    size_chart_version: str
+    measured_dimensions: str
+    description_version: str
+    size_chart_matches_measurement: StrictBool
+    description_matches_size_chart: StrictBool
+    buyer_reasons: tuple[Text, ...]
+    window_label: Text
+    min_fulfilled_sample: SampleSize = 30
+
+
+class SubmittedMaterial(RequestModel):
+    material_name: Text
+    evidence_ref: str = ""
+    valid_until: date | None = None
+    confirmed_non_compliant: StrictBool = False
+    conflict_note: str = ""
+
+
+class CompliancePrecheckRequest(RequestModel):
+    product_name: Text
+    product_features: tuple[Text, ...] = ()
+    region: Text
+    category: Text
+    as_of: date | None = None
+    submitted_materials: tuple[SubmittedMaterial, ...] = ()

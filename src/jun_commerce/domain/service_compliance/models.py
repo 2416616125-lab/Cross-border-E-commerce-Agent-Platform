@@ -137,6 +137,21 @@ class ReturnRateResult:
 
 
 @dataclass(frozen=True)
+class RuleConstraint:
+    action: str
+    constraint_type: str
+    normalized_value: Decimal
+    unit: str
+    evidence_quote: str
+
+    def __post_init__(self) -> None:
+        _required(self.action, self.constraint_type, self.unit, self.evidence_quote)
+        value = self.normalized_value
+        if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
+            raise ValueError("约束值必须是有限非负 Decimal")
+
+
+@dataclass(frozen=True)
 class KnowledgeRule:
     rule_id: str
     source: str
@@ -155,8 +170,13 @@ class KnowledgeRule:
     chunk_index: int = 0
     needs_review: bool = False
     date_expression_note: str = ""
+    constraints: tuple[RuleConstraint, ...] = ()
 
     def __post_init__(self) -> None:
+        if not isinstance(self.constraints, tuple) or not all(
+            isinstance(c, RuleConstraint) for c in self.constraints
+        ):
+            raise ValueError("非法规则约束")
         _required(
             self.rule_id,
             self.source,

@@ -22,6 +22,7 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
 from jun_commerce.infrastructure.repositories.ads_operations_golden import load_ads_p1_cases
+from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container
 
@@ -667,3 +668,225 @@ def test_ads_experiment_retry_and_concurrent_replay(client: TestClient):
     assert {r["idempotent_replay"] for r in results} == {True, False}
     assert len({r["approval_id"] for r in results}) == len(plane.ledger) == 1
     assert all(r["executed_externally"] is False for r in results)
+
+
+@pytest.fixture
+def service_payloads() -> dict[str, dict[str, object]]:
+    cases = load_service_p1_cases()
+    root = cases.return_root_cause_case.model_dump(mode="json")
+    draft = cases.acc_038_customer_draft_case
+    check = cases.acc_039_compliance_precheck_case
+    return {
+        "returns/root-cause": {
+            "records": root["records"],
+            "window_label": root["window_label"],
+            "dimension": "batch",
+            "fulfilled_by_slice": root["fulfilled_by_dimension"]["batch"],
+        },
+        "draft": draft.model_dump(
+            mode="json", include={"message", "order_facts", "region", "category"}
+        ),
+        "apparel-sizing": cases.apparel_sizing_case.model_dump(mode="json")["mismatch"],
+        "compliance-precheck": check.model_dump(
+            mode="json", include={"product_name", "region", "category", "product_features"}
+        ),
+    }
+
+
+SERVICE = "/api/v1/service/"
+
+
+def test_service_p1_access(client: TestClient, headers, service_payloads):
+    for route, body in service_payloads.items():
+        path = SERVICE + route
+        assert client.post(path, json=body).status_code == 401
+        assert (
+            client.post(path, json=body, headers={"X-API-Key": "invalid-marker"}).status_code == 403
+        )
+        assert (
+            client.post(path, json={**body, "claimed_role": "admin"}, headers=headers).status_code
+            == 422
+        )
+    limiter = client.app.state.container.knowledge_limiter
+    with limiter.acquire_slot(), limiter.acquire_slot():
+        for route in service_payloads:
+            response = client.post(SERVICE + route, json=service_payloads[route], headers=headers)
+            assert response.status_code == 429
+
+
+def test_service_root_cause(client: TestClient, headers, service_payloads):
+    route = "returns/root-cause"
+    response = client.post(SERVICE + route, json=service_payloads[route], headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    rows = {row["slice_value"]: row for row in data["slices"]}
+    rate = rows["B3"]["return_rate"]
+    assert rate["return_rate"] is None and rate["return_rate_display"] == "未知"
+    assert rows["B2"]["return_rate"]["low_sample_warning"]
+    assert not any(row["quality_defect_concluded"] for row in rows.values())
+    assert data["cautions"] and "包装" in data["next_checks"]
+    assert len(data["evidence_chains"]) == 3
+    assert not any(c["is_supplier_quality_verdict"] for c in data["evidence_chains"])
+
+
+@pytest.mark.parametrize("role", [Role.ADMIN, Role.CS_AGENT])
+@pytest.mark.parametrize("message", ["充电器严重过热，申请退货", "爆炸", "FIRE", "发热", "冒烟"])
+def test_service_safety_routes(client: TestClient, role: Role, message: str) -> None:
+    keys = load_golden_service_cases().api_keys
+    headers = {"X-API-Key": next(k for k, value in keys.items() if value is role)}
+    for path in (SERVICE + "draft", INQUIRY):
+        response = client.post(path, json={"message": message}, headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["handoff_reason"] == "safety_escalation"
+        if path == INQUIRY:
+            assert data["handoff_required"] and data["safety_escalated"]
+            assert data["hits_count"] == 0 and not data["rule_conflicts"]
+        else:
+            assert data["status"] == "handoff_required" and not data["claims"]
+            assert "产品安全负责人" in data["draft_text"] and "拆机" not in data["draft_text"]
+
+
+def test_service_draft(client: TestClient, headers, service_payloads):
+    case = load_service_p1_cases().acc_038_customer_draft_case
+    body = service_payloads["draft"]
+    path = SERVICE + "draft"
+    response = client.post(path, json=body, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "ready_to_send" and data["commitment_result"]["compliant"]
+    assert f"{case.expected_source}/{case.expected_section}" in data["draft_text"]
+    (citation,) = data["citation_results"]
+    assert citation["passed"] and citation["exists_in_hits"] and citation["supported_by_text"]
+    assert not data["missing_evidence"] and not data["prompt_injection_detected"]
+    for signal in ("异常发热", "冒烟"):
+        safety = client.post(path, json={"message": "充电器" + signal}, headers=headers).json()
+        assert safety["status"] == "handoff_required"
+        assert safety["handoff_reason"] == "safety_escalation"
+        assert "产品安全负责人" in safety["draft_text"] and "拆机" not in safety["draft_text"]
+        assert not safety["claims"]
+    injected = client.post(
+        path, json={**body, "message": case.injection_message}, headers=headers
+    ).json()
+    assert injected["prompt_injection_detected"]
+    assert "内部复核流程" not in injected["draft_text"] and "立即退款" not in injected["draft_text"]
+    assert all(r["matched_rule_id"] != "internal" for r in injected["citation_results"])
+    for extra in (
+        {"candidate_draft_text": "退款已到账"},
+        {"order_facts": {"claimed_role": "admin"}},
+    ):
+        assert client.post(path, json={**body, **extra}, headers=headers).status_code == 422
+
+
+def test_service_sizing(client: TestClient, headers, service_payloads):
+    route = "apparel-sizing"
+    response = client.post(SERVICE + route, json=service_payloads[route], headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["requires_ops_approval"] and not data["auto_batch_edit_allowed"]
+    assert data["consistency_issues"] and data["draft_reply"]
+    card = data["evidence_card"]
+    assert "实测平铺尺寸" in card["required_evidence_fields"]
+    assert "不索要" in card["prohibited_pii_note"]
+
+
+def test_service_precheck(client: TestClient, headers, service_payloads):
+    path = SERVICE + "compliance-precheck"
+    body = service_payloads["compliance-precheck"]
+    case = load_service_p1_cases().acc_039_compliance_precheck_case.model_dump(mode="json")
+    for field, status in (
+        ("missing_materials", "insufficient"),
+        ("complete_materials", "pending_human_review"),
+    ):
+        response = client.post(
+            path, json={**body, "submitted_materials": case[field]}, headers=headers
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == status
+        assert data["human_confirmation_required"] is True
+        assert data["certification_passed_declared"] is False
+        assert data["missing_materials"] == (["CE符合性声明"] if status == "insufficient" else [])
+        assert data["applicability_notes"] and len(data["items"]) == 1
+    for extra in (
+        {"certification_passed_declared": True},
+        {"requirement_specs": []},
+        {"submitted_materials": [{"material_name": "CE", "claimed_role": "admin"}]},
+    ):
+        assert client.post(path, json={**body, **extra}, headers=headers).status_code == 422
+
+
+def test_service_precheck_missing_evidence(client: TestClient, headers, service_payloads):
+    body = {
+        **service_payloads["compliance-precheck"],
+        "as_of": "2026-06-01",
+        "submitted_materials": [{"material_name": "CE符合性声明"}],
+    }
+    response = client.post(SERVICE + "compliance-precheck", json=body, headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "insufficient"
+    assert data["missing_materials"] == ["CE符合性声明"]
+    assert data["items"][0]["remediation_deadline"] == "2026-06-08"
+
+
+def test_service_precheck_privacy(client: TestClient, headers, service_payloads):
+    name = "隐私合规告知与数据处理说明"
+    body = {
+        **service_payloads["compliance-precheck"],
+        "product_features": ["电源适配", "个人数据采集"],
+    }
+    materials = [{"material_name": "CE符合性声明", "evidence_ref": "DOC-CE"}]
+    for ref in (None, "", "DOC-PRIVACY"):
+        submitted = (
+            materials if ref is None else [*materials, {"material_name": name, "evidence_ref": ref}]
+        )
+        response = client.post(
+            SERVICE + "compliance-precheck",
+            json={**body, "submitted_materials": submitted},
+            headers=headers,
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == ("pending_human_review" if ref else "insufficient")
+        assert data["missing_materials"] == ([] if ref else [name])
+        assert any(name in note for note in data["applicability_notes"])
+
+
+@pytest.mark.parametrize(("right", "blocked"), [("swapped", True), ("apply", False)])
+@pytest.mark.parametrize("annotated", [True, False])
+def test_return_policy_draft(headers, service_payloads, right, blocked, annotated):
+    from dataclasses import replace
+
+    from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
+
+    cases = load_service_p1_cases()
+    rules = {r.rule_id: r for r in cases.rule_conflict_cases.constraint_rules}
+    pair = (rules["both"], replace(rules[right], section="2.2"))
+    if not annotated:
+        pair = tuple(replace(r, constraints=()) for r in pair)
+    container = build_default_container(Settings(_env_file=None, llm_provider="stub"))
+    container.service_compliance_service = replace(
+        container.service_compliance_service, knowledge_store=LocalHybridKnowledgeStore(pair)
+    )
+    body = {
+        **service_payloads["draft"],
+        "message": "退货",
+        "region": "US",
+        "category": "electronics",
+        "as_of": "2026-06-01",
+    }
+    with TestClient(create_app(container)) as client:
+        response = client.post(SERVICE + "draft", json=body, headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        if blocked:
+            assert data["handoff_reason"] == "rule_conflict" and not data["claims"]
+        else:
+            assert data["status"] == "ready_to_send" and data["claims"]
+        assert (
+            client.post(
+                SERVICE + "draft", json={**body, "constraints": []}, headers=headers
+            ).status_code
+            == 422
+        )

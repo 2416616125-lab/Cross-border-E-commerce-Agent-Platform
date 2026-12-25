@@ -132,6 +132,20 @@ class ReturnTests(TestCase):
 
 
 class ChunkTests(TestCase):
+    def test_keep_thresholds_intact(self) -> None:
+        for value in ("30天", "7日", "25%", "12.50 USD", "20cm"):
+            doc = replace(DOC, body_paragraphs=("退货期限为" + value,), table_rows=())
+            chunks = chunk_knowledge_document(doc, max_body_chars=6)
+            self.assertEqual(len(chunks), 2)
+            self.assertIn("退货期限为", chunks[0].text.splitlines())
+            self.assertIn(value, chunks[1].text.splitlines())
+
+    def test_prefer_clause_boundary(self) -> None:
+        doc = replace(DOC, body_paragraphs=("签收后，申请退货。",), table_rows=())
+        chunks = chunk_knowledge_document(doc, max_body_chars=6)
+        self.assertIn("签收后，", chunks[0].text.splitlines())
+        self.assertIn("申请退货。", chunks[1].text.splitlines())
+
     def test_context_and_hash(self) -> None:
         chunks = chunk_knowledge_document(DOC, max_body_chars=3, target_role=Role.ADMIN)
         self.assertEqual(len(chunks), len({c.chunk_id for c in chunks}))
@@ -213,6 +227,27 @@ class ConflictTests(TestCase):
             result = resolve_rule_conflicts([RULE, replace(newer, version=version)], as_of=DAY)
             self.assertTrue(result.stop_auto_suggestion)
 
+    def test_clause_identity_and_duration(self) -> None:
+        first = replace(RULE, text="请在7天内申请退货")
+        for unit in ("天", "日", "小时", "工作日"):
+            other = replace(first, section="§2", rule_id="other", text=f"请在30{unit}内申请退货")
+            result = resolve_rule_conflicts((first, other), as_of=DAY)
+            assert result.stop_auto_suggestion and len(result.conflict_sources) == 2
+        for other in (
+            replace(first, section="§2", text="请在168小时内申请退货"),
+            replace(first, section="§2", text="参考2.10，金额30元"),
+            replace(first, version="v2", text="退货内部复核流程"),
+            replace(first, source="公告", version="v2"),
+        ):
+            pair = (first, replace(other, rule_id="other"))
+            result = resolve_rule_conflicts(pair, as_of=DAY)
+            assert result.resolved and result.applicable_rules == pair
+
+    def test_opposite_review_policies_for_different_topics(self) -> None:
+        first = replace(RULE, title="退货期限", text="退货必须审核")
+        other = replace(first, title="换货期限", rule_id="other", text="换货无需审核")
+        assert resolve_rule_conflicts((first, other), as_of=DAY).resolved
+
     def test_opposites_before_version(self) -> None:
         other = replace(
             RULE, rule_id="new", source="公告", section="§4", text="禁止退货", version="v2"
@@ -236,13 +271,32 @@ class ConflictTests(TestCase):
 
 
 FACTS = sc.OrderFactSnapshot("O1", "耳机", DAY, "已签收")
-HIT = sc.SearchHit(RULE, Decimal(1), sc.MatchChannel.SEMANTIC)
+HIT = sc.SearchHit(
+    replace(RULE, allowed_roles=frozenset({Role.ADMIN, Role.CS_AGENT})),
+    Decimal(1),
+    sc.MatchChannel.SEMANTIC,
+)
 SIZE_CASE = sc.ApparelSizingCaseInput(
     "sku", "A", "M", 100, 4, "v2", "52cm", "v1", True, True, ("偏紧", "不喜欢版型"), "本月"
 )
 
 
 class DraftTests(TestCase):
+    def test_continuous_heating_escalates_by_default(self) -> None:
+        result = sc.compose_grounded_customer_draft(
+            order_facts=FACTS, hits=(HIT,), raw_customer_message="充电器持续发热", as_of=DAY
+        )
+        assert result.status is sc.DraftStatus.HANDOFF_REQUIRED
+        assert result.handoff_reason == "safety_escalation"
+
+    def test_safety_before_drafting(self) -> None:
+        result = sc.compose_grounded_customer_draft(
+            order_facts=FACTS, hits=(HIT,), raw_customer_message="充电器异常发热并冒烟", as_of=DAY
+        )
+        assert result.status is sc.DraftStatus.HANDOFF_REQUIRED
+        assert result.handoff_reason == "safety_escalation"
+        assert "产品安全负责人" in result.draft_text and "拆机" not in result.draft_text
+
     def test_acc038(self) -> None:
         result = sc.compose_grounded_customer_draft(
             order_facts=FACTS, hits=(HIT,), raw_customer_message="如何退货", as_of=DAY
@@ -364,6 +418,24 @@ class PrecheckTests(TestCase):
             applicable_rules=rules,
         )
 
+    def test_missing_evidence_reference(self) -> None:
+        name = "CE符合性声明"
+        for ref in ("", "   "):
+            result = sc.run_compliance_precheck(
+                product_name="充电器",
+                region="EU",
+                category="3C",
+                product_features=("电源适配",),
+                as_of=DAY,
+                requirement_specs=(sc.ComplianceRequirementSpec(name, ("EU",), ("3C",)),),
+                submitted_materials=(sc.ComplianceMaterial(name, ref),),
+            )
+            assert result.status is sc.CompliancePrecheckStatus.INSUFFICIENT
+            assert result.missing_materials == (name,)
+            assert result.items[0].status is sc.ComplianceMaterialStatus.MISSING
+            assert result.items[0].remediation_deadline == DAY + timedelta(days=7)
+            assert "证据引用" in result.items[0].detail
+
     def test_scope(self) -> None:
         assert self.report("EU").missing_materials == ("CE",)
         assert self.report(category="服装").missing_materials == ("纺织标签",)
@@ -392,3 +464,65 @@ class PrecheckTests(TestCase):
         assert ready.status is sc.CompliancePrecheckStatus.PENDING_HUMAN_REVIEW
         assert ready.items[0].evidence_source == "报告"
         assert ready.human_confirmation_required and not ready.certification_passed_declared
+
+
+class ConstraintMatrixTests(TestCase):
+    def test_all_return_pairs(self) -> None:
+        from itertools import combinations, product
+
+        rows = [row for row in product((None, 7, 30), (None, 7, 30), (None, 10, 20)) if any(row)]
+        fields = (("申请期限", "天"), ("寄回期限", "天"), ("运费补贴上限", "元"))
+        day = date(2026, 6, 1)
+
+        def rule(row: tuple[int | None, ...], section: str) -> KnowledgeRule:
+            body = "，".join(
+                f"{label}为{n}{unit}"
+                for n, (label, unit) in zip(row, fields, strict=True)
+                if n is not None
+            )
+            return replace(
+                RULE,
+                rule_id=section,
+                section=section,
+                title="退货政策",
+                text="退货" + body,
+                category="electronics",
+                effective_from=day,
+                effective_to=day,
+                allowed_roles=frozenset({Role.CS_AGENT}),
+            )
+
+        blocked = compatible = 0
+        for left, right in combinations(rows, 2):
+            expected = sum(
+                a is not None and b is not None and a != b for a, b in zip(left, right, strict=True)
+            )
+            pair = rule(left, "2.1"), rule(right, "2.2")
+            with self.subTest(left=left, right=right):
+                evidence = []
+                for rules in (pair, pair[::-1]):
+                    result = resolve_rule_conflicts(
+                        rules, as_of=day, region="US", category="electronics"
+                    )
+                    assert result.stop_auto_suggestion == bool(expected)
+                    assert len(result.unresolved_conflicts) == expected
+                    assert set(result.applicable_rules) == set(pair)
+                    evidence.append((result.unresolved_conflicts, result.conflict_sources))
+                assert evidence[0] == evidence[1]
+                if result.stop_auto_suggestion:
+                    blocked += 1
+                else:
+                    compatible += 1
+        assert (len(rows), blocked, compatible) == (26, 193, 132)
+
+    def test_ambiguous_duration_and_version(self) -> None:
+        first = replace(RULE, title="退货政策", text="收到后7天")
+        second = replace(first, rule_id="second", section="2.2", text="收到后30天")
+        assert resolve_rule_conflicts((first, second), as_of=DAY).stop_auto_suggestion
+        for text in ("申请期限为7天，申请期限为30天", "运费补贴上限为1美元，运费补贴上限为1元"):
+            assert resolve_rule_conflicts(
+                (replace(first, text=text),), as_of=DAY
+            ).stop_auto_suggestion
+        old = replace(first, text="退货申请期限为7天")
+        new = replace(old, rule_id="new", version="v2", text="请在30天内申请退货")
+        assert resolve_rule_conflicts((old, new), as_of=DAY).applicable_rules == (new,)
