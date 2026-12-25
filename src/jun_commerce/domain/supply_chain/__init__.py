@@ -1,4 +1,4 @@
-from .ports import ERPPort, PurchaseOrderRepository, SupplierRepository
+from .ports import ERPPort, PurchaseOrderRepository, SupplierCatalogRepository, SupplierRepository
 from .purchase_order import (
     ERPReceipt,
     ERPReceiptStatus,
@@ -12,6 +12,12 @@ from .purchase_order import (
     transition_purchase_order,
 )
 from .replenishment import InTransitConflictError, evaluate_replenishment
+from .supplier_scoring import (
+    SupplierCandidate,
+    SupplierScoreBreakdown,
+    SupplierSelectionResult,
+    select_supplier,
+)
 
 __all__ = [
     "ERPPort",
@@ -24,9 +30,14 @@ __all__ = [
     "PurchaseOrderRepository",
     "PurchaseOrderStateError",
     "PurchaseOrderStatus",
+    "SupplierCandidate",
+    "SupplierCatalogRepository",
     "SupplierRepository",
+    "SupplierScoreBreakdown",
+    "SupplierSelectionResult",
     "build_purchase_order_intent",
     "evaluate_replenishment",
     "mark_erp_submission_attempted",
+    "select_supplier",
     "transition_purchase_order",
 ]

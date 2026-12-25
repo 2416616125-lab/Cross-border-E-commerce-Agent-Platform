@@ -10,6 +10,7 @@ from .models import (
     SalesWindow,
 )
 from .purchase_order import ERPReceipt, PurchaseOrder
+from .supplier_scoring import SupplierCandidate
 
 
 class SalesRepository(Protocol):
@@ -48,3 +49,7 @@ class ERPPort(Protocol):
 
 class SupplierRepository(Protocol):
     def exists(self, supplier_id: str) -> bool: ...
+
+
+class SupplierCatalogRepository(Protocol):
+    def list_candidates(self, sku_key: str) -> Sequence[SupplierCandidate]: ...

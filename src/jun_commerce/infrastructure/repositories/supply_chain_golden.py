@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -21,7 +22,11 @@ from jun_commerce.domain.shared import (
     Role,
     StopReason,
 )
-from jun_commerce.domain.supply_chain import ERPReceiptStatus, PurchaseOrderStatus
+from jun_commerce.domain.supply_chain import (
+    ERPReceiptStatus,
+    PurchaseOrderStatus,
+    SupplierCandidate,
+)
 from jun_commerce.domain.supply_chain.models import (
     ApprovalRoute,
     InTransitShipment,
@@ -308,3 +313,52 @@ def build_service_from_golden(
         ControlPlane(registry),
         registry,
     )
+
+
+@dataclass(frozen=True)
+class GoldenSupplierCase:
+    id: str
+    sku_key: str
+    candidates: tuple[SupplierCandidate, ...]
+    selected_supplier_id: str | None
+    excluded_supplier_ids: tuple[str, ...]
+    stop_reason: StopReason | None
+
+
+def load_supplier_cases(path: Path = DEFAULT_DIR) -> tuple[GoldenSupplierCase, ...]:
+    cases = []
+    for row in _read(path, "supplier_cases.json"):
+        expected = row["expected"]
+        selected = expected["selected_supplier_id"]
+        reason = expected["stop_reason"]
+        candidates = tuple(
+            SupplierCandidate(
+                _text(c["supplier_id"]),
+                _text(c["name"]),
+                _money(c["unit_price"], _text(c["currency"])),
+                _integer(c["lead_time_days"]),
+                _integer(c["moq"]),
+                c["compliance"],
+                c.get("quality_note", ""),
+            )
+            for c in row["candidates"]
+        )
+        cases.append(
+            GoldenSupplierCase(
+                _text(row["id"]),
+                _text(row["sku_key"]),
+                candidates,
+                _text(selected) if selected is not None else None,
+                tuple(_text(s) for s in expected["excluded_supplier_ids"]),
+                StopReason(reason) if reason is not None else None,
+            )
+        )
+    return tuple(cases)
+
+
+class InMemorySupplierCatalogRepository:
+    def __init__(self, catalog: Mapping[str, Sequence[SupplierCandidate]]) -> None:
+        self._catalog = {sku: tuple(candidates) for sku, candidates in catalog.items()}
+
+    def list_candidates(self, sku_key: str) -> tuple[SupplierCandidate, ...]:
+        return self._catalog.get(sku_key, ())
