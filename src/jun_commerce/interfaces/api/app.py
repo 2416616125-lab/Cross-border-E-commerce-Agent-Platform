@@ -8,8 +8,9 @@ from datetime import date
 from decimal import Decimal
 from enum import Enum
 from typing import Annotated
+from uuid import uuid4
 
-from fastapi import FastAPI, Header, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -19,7 +20,15 @@ from jun_commerce.domain.product_research.models import (
     PipelineRunResult,
     PipelineStage,
 )
-from jun_commerce.domain.shared.control_plane import PermissionDenied, PolicyOutcome
+from jun_commerce.domain.shared.control_plane import (
+    InvalidStateTransitionError,
+    PermissionDenied,
+    PolicyOutcome,
+    RBACGuard,
+    Role,
+    UnauthorizedApproverError,
+)
+from jun_commerce.domain.supply_chain import PurchaseOrderStateError
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.logging import redact_pii
 
@@ -28,6 +37,7 @@ from .deps import (
     DEFAULT_ADS_CASE,
     AppContainer,
     ConcurrencyLimitExceeded,
+    SupplyScenario,
     build_default_container,
     stage_listener,
 )
@@ -211,13 +221,12 @@ def create_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @api.post("/api/v1/supply-chain/replenish")
-    def replenish(
-        body: s.SupplyChainReplenishRequest, key: KeyHeader = None
-    ) -> s.SupplyChainReplenishResponse:
+    def supply_role(key: str | None) -> Role:
         if not key:
             raise PermissionDenied("Missing credential")
-        actor_role = c.api_key_resolver.resolve_role(key)
+        return c.api_key_resolver.resolve_role(key)
+
+    def supply_scenario(body: s.SupplyChainReplenishRequest) -> SupplyScenario:
         case = (
             c.supply_cases.get(body.case_id)
             if body.case_id
@@ -225,6 +234,74 @@ def create_app(
         )
         if case is None or body.sku not in (None, case.sku):
             raise ValueError("Unknown scenario")
+        return case
+
+    @api.post("/api/v1/supply-chain/runs")
+    def start_run(
+        body: s.SupplyChainReplenishRequest, key: KeyHeader = None
+    ) -> s.SupplyChainRunResponse:
+        role = supply_role(key)
+        case = supply_scenario(body)
+        checkpoint = case.service.run_end_to_end(
+            case.sku,
+            body.as_of or case.as_of,
+            actor_role=role,
+            idempotency_key=body.idempotency_key or uuid4().hex,
+        )
+        return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
+
+    @api.post("/api/v1/supply-chain/runs/{run_id}/resume")
+    def resume_run(
+        run_id: str, body: s.SupplyChainResumeRequest | None = None, key: KeyHeader = None
+    ) -> s.SupplyChainRunResponse:
+        checkpoint = c.supply_chain_service.resume_run(
+            run_id, actor_role=supply_role(key), as_of=body.as_of if body else None
+        )
+        return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
+
+    @api.post("/api/v1/approvals/{approval_id}/decide")
+    def decide_approval(
+        approval_id: str, body: s.ApprovalDecisionRequest, key: KeyHeader = None
+    ) -> s.ApprovalDecisionResponse:
+        role = supply_role(key)
+        RBACGuard.require(role, body.decision)
+        service = c.supply_chain_service
+        try:
+            po_id = c.control_plane.get_approval(approval_id).intent_id
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown approval") from exc
+        po = service.po_repo.get(po_id)
+        if po is not None and po.approval_id != approval_id:
+            raise HTTPException(404, "Unknown purchase order approval")
+        try:
+            if po is None:
+                if body.decision == "approve":
+                    c.control_plane.approve_request(approval_id, role)
+                else:
+                    c.control_plane.reject_request(approval_id, role, body.reason)
+                snapshot = c.control_plane.get_approval(approval_id)
+            elif body.decision == "approve":
+                snapshot = service.approve_purchase_order(po_id, role)
+            else:
+                service.reject_purchase_order(po_id, role, body.reason)
+                snapshot = c.control_plane.get_approval(approval_id)
+        except UnauthorizedApproverError as exc:
+            raise PermissionDenied("Not a required approver") from exc
+        except (InvalidStateTransitionError, PurchaseOrderStateError) as exc:
+            raise HTTPException(409, "Approval state conflict") from exc
+        return s.ApprovalDecisionResponse(
+            approval_id=snapshot.approval_id,
+            state=snapshot.state,
+            approvals_received=snapshot.approved_by,
+            required_approvers=snapshot.required_approvers,
+        )
+
+    @api.post("/api/v1/supply-chain/replenish")
+    def replenish(
+        body: s.SupplyChainReplenishRequest, key: KeyHeader = None
+    ) -> s.SupplyChainReplenishResponse:
+        actor_role = supply_role(key)
+        case = supply_scenario(body)
         service = (
             c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
         )

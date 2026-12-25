@@ -7,6 +7,7 @@ from math import ceil, isfinite
 from threading import BoundedSemaphore
 
 from jun_commerce.application.ads_operations_service import AdsOperationsService
+from jun_commerce.application.checkpoint import InMemoryCheckpointStore
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.application.profit_reconciliation_service import ProfitReconciliationService
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
@@ -22,7 +23,7 @@ from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.shared.control_plane import ControlPlane, Role
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
-from jun_commerce.infrastructure.erp import JunCommerceERPAdapter, build_erp_adapter
+from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter, build_erp_adapter
 from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     build_service_compliance_from_golden,
@@ -40,9 +41,11 @@ from jun_commerce.infrastructure.repositories.profit_reconciliation_golden impor
 from jun_commerce.infrastructure.repositories.supply_chain_golden import (
     GoldenMainScenario,
     GoldenStopCase,
+    InMemorySupplierCatalogRepository,
     build_service_from_golden,
     load_main_scenarios,
     load_stop_cases,
+    load_supplier_cases,
 )
 from jun_commerce.infrastructure.scrapers import (
     InMemoryResearchDataProvider,
@@ -165,6 +168,11 @@ def build_default_container(
     cases: dict[str, SupplyScenario] = {}
     scenarios: list[GoldenMainScenario | GoldenStopCase] = list(main_scenarios)
     scenarios.extend(load_stop_cases())
+    suppliers = next(case for case in load_supplier_cases() if case.id == "ACC-013")
+    catalog = {case.inputs.sku_key: suppliers.candidates for case in main_scenarios}
+    catalog[suppliers.sku_key] = suppliers.candidates
+    supply.supplier_catalog = InMemorySupplierCatalogRepository(catalog)
+    supply.checkpoint_repo = InMemoryCheckpointStore()
     for case in scenarios:
         if isinstance(case, GoldenStopCase) and case.existing_draft is not None:
             supply.draft_repo.save(case.existing_draft)
@@ -174,6 +182,9 @@ def build_default_container(
             else replace(
                 build_service_from_golden(case),
                 draft_repo=supply.draft_repo,
+                po_repo=supply.po_repo,
+                checkpoint_repo=supply.checkpoint_repo,
+                supplier_catalog=supply.supplier_catalog,
                 control_plane=plane,
                 policy_registry=plane.policy_registry,
             )
@@ -196,13 +207,14 @@ def build_default_container(
             po_repositories=(supply.po_repo,),
         )
         if settings.erp_mode == "http"
-        else None
+        else ERPStubAdapter(
+            candidate.supplier_id
+            for candidate in suppliers.candidates
+            if candidate.compliance == "ok"
+        )
     )
-    if isinstance(erp, JunCommerceERPAdapter):
-        supply.erp_port = erp
-        for scenario in cases.values():
-            scenario.service.po_repo = supply.po_repo
-            scenario.service.erp_port = erp
+    for scenario in cases.values():
+        scenario.service.erp_port = erp
     return AppContainer(
         erp_client=erp if isinstance(erp, JunCommerceERPAdapter) else None,
         settings=settings,
@@ -212,6 +224,9 @@ def build_default_container(
                 "planner-key": Role.PLANNER,
                 "buyer-key": Role.BUYER,
                 "viewer-key": Role.VIEWER,
+                "procurement-manager-key": Role.APPROVER_MANAGER,
+                "finance-key": Role.APPROVER_FINANCE,
+                "director-key": Role.APPROVER_DIRECTOR,
             }
         ),
         llm=llm,

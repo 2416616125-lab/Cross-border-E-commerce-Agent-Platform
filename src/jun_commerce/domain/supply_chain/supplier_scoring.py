@@ -87,7 +87,7 @@ def select_supplier(candidates: Sequence[SupplierCandidate]) -> SupplierSelectio
     eligible = []
     excluded = []
     for candidate in candidates:
-        if candidate.compliance.strip().lower() == "ok":
+        if candidate.compliance == "ok":
             eligible.append(candidate)
         else:
             excluded.append(candidate.supplier_id)

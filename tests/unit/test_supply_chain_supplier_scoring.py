@@ -50,14 +50,15 @@ def test_acc_013_supplier_catalog() -> None:
 def test_filter_before_currency_check_and_normalization() -> None:
     rejected = [
         replace(BASE, supplier_id=str(i), compliance=status, unit_price=Money(1, "USD"))
-        for i, status in enumerate(("pending", "failed", ""))
+        for i, status in enumerate(("pending", "failed", "", " OK ", "OK"))
     ]
     for candidates in ([], rejected):
         stopped = select_supplier(candidates)
         assert stopped.stop_reason is StopReason.NO_COMPLIANT_SUPPLIER
         assert stopped.selected is None and not stopped.rankings
-    result = select_supplier([*rejected, replace(BASE, compliance=" OK ")])
-    assert result.excluded_supplier_ids == ("0", "1", "2")
+    assert select_supplier(rejected).excluded_supplier_ids == ("0", "1", "2", "3", "4")
+    result = select_supplier([*rejected, BASE])
+    assert result.excluded_supplier_ids == ("0", "1", "2", "3", "4")
     (winner,) = result.rankings
     assert winner.total_score == Decimal("100")
 

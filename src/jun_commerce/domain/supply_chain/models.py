@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -15,6 +15,7 @@ class CheckpointStatus(str, Enum):  # noqa: UP042
     COMPLETED = "completed"
     STOPPED = "stopped"
     REJECTED = "rejected"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,12 @@ class ArrivalTracking:
     order_date: date
     lead_time_days: int
     eta_date: date
-    status: str = "in_transit"
+    status: str = "scheduled"
+
+    def observe(self, observed_date: date) -> ArrivalTracking:
+        if self.status == "scheduled" and observed_date >= self.eta_date:
+            return replace(self, status="arrived")
+        return self
 
     def __post_init__(self) -> None:
         _require_ints(self.quantity, self.lead_time_days)
@@ -55,6 +61,7 @@ class WorkflowCheckpoint:
     stop_reason: StopReason | None = None
     detail: str = ""
     supplier_lead_time_days: int | None = None
+    supplier_unit_price: Money | None = None
 
 
 class ReplenishmentStatus(str, Enum):  # noqa: UP042
