@@ -14,7 +14,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from jun_commerce.application import ServiceComplianceGraphRunner
-from jun_commerce.domain.product_research.models import PipelineRunResult, PipelineStage
+from jun_commerce.domain.product_research.models import (
+    PIPELINE_STAGE_ORDER,
+    PipelineRunResult,
+    PipelineStage,
+)
 from jun_commerce.domain.shared.control_plane import PermissionDenied, PolicyOutcome
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.logging import redact_pii
@@ -47,6 +51,31 @@ def _json_value(value: object) -> object:
     if isinstance(value, (set, frozenset)):
         return sorted(map(_json_value, value), key=lambda item: json.dumps(item, sort_keys=True))
     return value
+
+
+def _stage_results(run: PipelineRunResult) -> list[dict[str, object]]:
+    stages: list[dict[str, object]] = []
+    for stage in PIPELINE_STAGE_ORDER:
+        result = run.stage_results.get(stage)
+        if result is None:
+            status = "skipped"
+        elif (
+            result.error is not None
+            or getattr(result.data, "failed", False)
+            or (isinstance(result.data, Mapping) and result.data.get("failed"))
+        ):
+            status = "failed"
+        else:
+            status = "completed"
+        stages.append(
+            {
+                "stage": stage.value,
+                "status": status,
+                "error": result.error if result else None,
+                "data": _json_value(result.data) if result else None,
+            }
+        )
+    return stages
 
 
 def _redact_isolated(message: str) -> str:
@@ -169,6 +198,7 @@ def create_app(
             answer=response.answer,
             tool_result=tool,
             early_stop_reason=run.early_stop.reason_code if run and run.early_stop else None,
+            pipeline_stage_results=_stage_results(run) if run else [],
             pipeline_stages=[stage.value for stage in run.executed_stages] if run else [],
             report_markdown=run.report_markdown if run else "",
         )

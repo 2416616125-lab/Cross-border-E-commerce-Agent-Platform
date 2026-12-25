@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -15,7 +15,10 @@ from jun_commerce.domain.product_research.calculators import compute_profit_brea
 from jun_commerce.domain.product_research.models import (
     PIPELINE_STAGE_ORDER,
     BrandShare,
+    CategoryTreeAnalysis,
     CompetitorAnalysis,
+    CompositeScoreAnalysis,
+    KeywordResearchAnalysis,
     MarketOverview,
     Marketplace,
     NumericStats,
@@ -24,6 +27,8 @@ from jun_commerce.domain.product_research.models import (
     PriceStats,
     ProfitBreakdown,
     ResearchIntent,
+    ReviewAnalysis,
+    SupplierSourcingAnalysis,
     ToolResult,
     TrendAnalysis,
     TrendEvidence,
@@ -34,7 +39,9 @@ from jun_commerce.infrastructure.llm import StubLLMAdapter
 from jun_commerce.infrastructure.scrapers import (
     DEFAULT_PRODUCT_RESEARCH_GOLDEN_DIR,
     GoldenScenario,
+    HttpResearchDataProvider,
     InMemoryResearchDataProvider,
+    ResearchTTLCache,
     load_golden_fee_schedules,
     load_golden_research_provider,
     load_golden_research_scenarios,
@@ -80,8 +87,8 @@ def test_acc_001_offline() -> None:
     assert parsed.keyword == "mouse" and parsed.additional_params["timeframe"] == "6m"
 
 
-def test_acc_002_pipeline() -> None:
-    """ACC-002 九阶段和竞品复用。"""
+def test_acc_002_006_pipeline() -> None:
+    """ACC-002 / ACC-006 九阶段、竞品复用与综合评分。"""
     run = _run(MOUSE)
     assert run.executed_stages == PIPELINE_STAGE_ORDER and len(run.executed_stages) == 9
     assert run.early_stop is None and run.report_markdown.startswith("# " + MOUSE.keyword)
@@ -92,6 +99,40 @@ def test_acc_002_pipeline() -> None:
     assert run.stage_results[Stage.PROFIT].confidence is Confidence.HIGH
     profit = run.stage_results[Stage.PROFIT].data
     assert isinstance(profit, ProfitBreakdown) and profit.profit_margin == Decimal("0.43")
+    category = run.stage_results[Stage.CATEGORY].data
+    assert isinstance(category, CategoryTreeAnalysis) and category.nodes
+    analysis = review["analysis"]
+    assert isinstance(analysis, ReviewAnalysis)
+    assert analysis.asins == competitors.asins and analysis.total_reviews == 5
+    keywords = run.stage_results[Stage.KEYWORD].data
+    assert isinstance(keywords, KeywordResearchAnalysis) and not keywords.used_fallback
+    assert MOUSE.keyword in [item.keyword for item in keywords.keywords]
+    supply = run.stage_results[Stage.SUPPLIER].data
+    assert isinstance(supply, SupplierSourcingAnalysis)
+    assert [offer.unit_price.cents for offer in supply.offers] == [520, 630, 850]
+    score = run.stage_results[Stage.SCORE].data
+    assert isinstance(score, CompositeScoreAnalysis)
+    assert score.total_score == Decimal("60.60")
+    assert (score.grade.value, score.recommended_action.value) == ("C", "caution")
+    assert "| Source | Evidence | Confidence | Updated At |" in run.report_markdown
+
+
+def test_f0004_asins_across_us_buckets() -> None:
+    result = _service(None).handle_query("competitor asins=B0GOLD0000,B0GOLD0031").tool_result
+    assert result and isinstance(result.data, CompetitorAnalysis)
+    assert result.data.marketplace is Marketplace.US
+    assert result.data.asins == ("B0GOLD0000", "B0GOLD0031")
+
+
+def test_fr_016_single_tool_cache() -> None:
+    p = load_golden_research_provider()
+    service = ProductResearchService(p, p, p, p, cache=ResearchTTLCache())
+    query = f"trend {MOUSE.keyword} timeframe={MOUSE.timeframe}"
+    first = service.handle_query(query).tool_result
+    second = service.handle_query(query).tool_result
+    assert first and first.cached is False
+    assert second and second.cached is True
+    assert second == replace(first, cached=True)
 
 
 @pytest.mark.parametrize(
@@ -376,7 +417,7 @@ def test_acc_008_fallback(intent: str) -> None:
     response = _service(stub).handle_query("unknown sample")
     assert response.route == "qna" and response.answer == "Please provide more details."
     assert response.fallback_from == intent and response.fallback_reason == (
-        "空样本" if intent == "market_overview" else "P1 工具未注册"
+        "空样本" if intent == "market_overview" else "无匹配供应商"
     )
 
 
@@ -536,3 +577,51 @@ def test_acc_008_competitor_filter(offline: bool) -> None:
     assert response.route == "single_tool" and response.tool_result
     data = response.tool_result.data
     assert isinstance(data, CompetitorAnalysis) and data.asins == ("B0GOLD0000",)
+
+
+def test_acc_006_020_023_supplier_score_recovery() -> None:
+    p = load_golden_research_provider()
+    rows, _, _ = p.fetch_competitors(MOUSE.keyword, MOUSE.marketplace)
+    # 固定竞争维度，使供应商恢复后跨过 B 级阈值。
+    p.set_competitors(
+        MOUSE.keyword, MOUSE.marketplace, [replace(row, rating=Decimal("3.12")) for row in rows]
+    )
+    offer = dict(price="$5", moq=10, rating=4, url="/mouse")
+    first = (200, json.dumps([dict(offer, title="A")]))
+    second = (200, json.dumps([dict(offer, title="B"), dict(offer, title="C")]))
+    transport = Mock(side_effect=[first, (403, ""), first, second])
+    http = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    service = ProductResearchService(p, p, p, p, supplier_data=http, cache=ResearchTTLCache())
+    profit = MOUSE.profit
+    assert profit
+
+    def pipeline() -> Mapping[Stage, ToolResult[object]]:
+        return service.run_full_pipeline(
+            MOUSE.keyword,
+            MOUSE.marketplace,
+            additional_params={
+                "timeframe": MOUSE.timeframe,
+                "fee_schedule_version": profit.version,
+            },
+            profit_input=profit.inputs,
+        ).stage_results
+
+    failed = pipeline()
+    assert failed[Stage.SUPPLIER].partial_failure
+    partial = failed[Stage.SCORE]
+    assert partial.partial_failure and not partial.cached
+    assert partial.confidence is Confidence.LOW and "评分证据不完整" in partial.evidence
+    assert isinstance(partial.data, CompositeScoreAnalysis)
+    assert partial.data.total_score == Decimal("63.00")
+    assert service.cache_stats()["entries"] == 7 and transport.call_count == 2
+    recovered = pipeline()
+    supply = recovered[Stage.SUPPLIER].data
+    assert isinstance(supply, SupplierSourcingAnalysis) and len(supply.offers) == 3
+    score = recovered[Stage.SCORE]
+    assert score.confidence is Confidence.HIGH and not score.partial_failure and not score.cached
+    assert isinstance(score.data, CompositeScoreAnalysis)
+    assert score.data.total_score == Decimal("65.50")
+    assert (score.data.grade.value, score.data.recommended_action.value) == ("B", "go")
+    assert transport.call_count == 4
+    assert pipeline()[Stage.SCORE] == replace(score, cached=True)
+    assert transport.call_count == 4

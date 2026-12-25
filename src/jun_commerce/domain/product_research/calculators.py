@@ -2,21 +2,31 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from math import gcd
 from statistics import mean, median
 
+from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money, safe_ratio
 
 from .models import (
     BrandShare,
+    CategoryNode,
+    CategoryTreeAnalysis,
     CompetitorAnalysis,
     CompetitorItem,
+    CompositeScoreAnalysis,
+    CompositeScoreInput,
     DuplicateListingConflictError,
     EarlyStopDecision,
     FeeSchedule,
+    KeywordCompetition,
+    KeywordMetric,
+    KeywordResearchAnalysis,
+    KeywordTemplate,
     MarketListingSample,
     MarketOverview,
     Marketplace,
@@ -26,6 +36,13 @@ from .models import (
     PriceStats,
     ProfitBreakdown,
     ProfitInput,
+    RecommendationAction,
+    ReviewAnalysis,
+    ReviewSample,
+    ScoreGrade,
+    SupplierOffer,
+    SupplierSourcingAnalysis,
+    ToolResult,
     TrendAnalysis,
     TrendDirection,
     TrendEvidence,
@@ -389,3 +406,314 @@ def evaluate_stage(
                 target_profit_margin=target,
             )
     return None
+
+
+def compute_category_tree(
+    nodes: Sequence[CategoryNode],
+    *,
+    category_name: str | None = None,
+    max_depth: int = 3,
+    source: str,
+    updated_at: datetime,
+) -> ToolResult[CategoryTreeAnalysis]:
+    """命中节点为第一层，节点本身保留原类目层级。"""
+    check_count(max_depth, 1)
+    query = (category_name or "").strip() or None
+
+    def find(branch: Sequence[CategoryNode]) -> tuple[CategoryNode, ...]:
+        if not query:
+            return tuple(branch)
+        for node in branch:
+            if node.name.casefold() == query.casefold():
+                return (node,)
+            match = find(node.children)
+            if match:
+                return match
+        return ()
+
+    def trim(node: CategoryNode, depth: int) -> CategoryNode:
+        children = tuple(trim(c, depth - 1) for c in node.children) if depth > 1 else ()
+        return replace(node, children=children)
+
+    result = tuple(trim(n, max_depth) for n in find(nodes))
+    return ToolResult(
+        "category",
+        CategoryTreeAnalysis(query, max_depth, result),
+        source,
+        "类目树，BSR 与规模为估计值" if result else "未找到类目",
+        Confidence.MEDIUM if result else Confidence.LOW,
+        updated_at,
+    )
+
+
+_PRAISE = (
+    "comfortable",
+    "ergonomic",
+    "quiet",
+    "durable",
+    "accurate",
+    "lightweight",
+    "easy to use",
+    "battery life",
+    "舒适",
+    "静音",
+    "耐用",
+)
+_FIXES = {
+    "disconnect": "增加连接稳定性与断线重连测试",
+    "uncomfortable": "调整握持曲线并开展长时试用",
+    "noisy": "更换静音开关并复测噪声",
+    "broken": "加强出厂检查与跌落测试",
+    "poor battery": "优化待机功耗并验证续航",
+    "lag": "优化响应延迟并测试高负载表现",
+    "cheap": "改进外壳用料与表面处理",
+    "断连": "增加连接稳定性测试",
+    "噪音": "降低运行噪声并复测",
+    "易坏": "增加耐久测试",
+}
+
+
+def compute_review_analysis(
+    asins: Sequence[str], reviews: Sequence[ReviewSample], *, source: str, updated_at: datetime
+) -> ToolResult[ReviewAnalysis]:
+    def matches(term: str, words: str, tokens: set[str]) -> bool:
+        if term.isascii() and " " not in term:
+            return term in tokens
+        return term in words
+
+    targets = tuple(dict.fromkeys(a.strip().upper() for a in asins))
+    rows = [r for r in reviews if r.asin.strip().upper() in targets]
+    if len({r.marketplace for r in rows}) > 1:
+        raise ValueError("mixed review marketplaces")
+    counts = dict.fromkeys(range(1, 6), 0)
+    praise: Counter[str] = Counter()
+    pain: Counter[str] = Counter()
+    for r in rows:
+        star = int(r.rating)
+        counts[star] += 1
+        words = r.text.casefold()
+        tokens = set(re.findall(r"[a-z]+", words))
+        if star >= 4:
+            praise.update(w for w in _PRAISE if matches(w, words, tokens))
+        if star <= 3:
+            pain.update(w for w in _FIXES if matches(w, words, tokens))
+    n = len(rows)
+    problems = tuple(k for k, _ in pain.most_common())
+    data = ReviewAnalysis(
+        targets,
+        n,
+        safe_ratio(sum(k * v for k, v in counts.items()), n),
+        counts,
+        safe_ratio(counts[4] + counts[5], n),
+        safe_ratio(counts[3], n),
+        safe_ratio(counts[1] + counts[2], n),
+        tuple(k for k, _ in praise.most_common()),
+        problems,
+        tuple(_FIXES[k] for k in problems),
+    )
+    return ToolResult(
+        "review",
+        data,
+        source,
+        "按星级统计情感并匹配评论关键词" if n else "无匹配评论数据",
+        Confidence.MEDIUM if n else Confidence.LOW,
+        updated_at,
+    )
+
+
+def compute_keyword_research(
+    seed_keyword: str,
+    marketplace: Marketplace,
+    suggestions: Sequence[KeywordTemplate | str],
+    fallback_suffixes: Sequence[KeywordTemplate],
+    *,
+    max_keywords: int = 20,
+    source: str,
+    updated_at: datetime,
+    used_fallback: bool = False,
+) -> ToolResult[KeywordResearchAnalysis]:
+    """纯文本建议沿用站点模板的量价基准，扩展词由仓储提供。"""
+    check_count(max_keywords, 1)
+    fallback = used_fallback or not suggestions
+    metrics: list[KeywordMetric] = []
+    seen: set[str] = set()
+    for item in suggestions or fallback_suffixes:
+        if isinstance(item, str):
+            if not fallback_suffixes:
+                raise ValueError("keyword estimates require a volume and CPC template")
+            item = replace(fallback_suffixes[0], text=item)
+        text = item.text if suggestions else f"{seed_keyword} {item.text}"
+        keyword = " ".join(text.split())
+        if keyword.casefold() in seen:
+            continue
+        seen.add(keyword.casefold())
+        n = len(keyword.split())
+        competition = (
+            KeywordCompetition.LOW
+            if n >= 5
+            else KeywordCompetition.MEDIUM
+            if n >= 3
+            else KeywordCompetition.HIGH
+        )
+        metrics.append(
+            KeywordMetric(keyword, n, item.search_volume, competition, item.suggested_cpc, n >= 3)
+        )
+        if len(metrics) == max_keywords:
+            break
+    data = KeywordResearchAnalysis(
+        seed_keyword,
+        marketplace,
+        tuple(metrics),
+        tuple(m.keyword for m in metrics if not m.is_long_tail),
+        tuple(m.keyword for m in metrics if m.is_long_tail),
+        tuple(m.keyword for m in metrics if m.competition is KeywordCompetition.LOW),
+        fallback,
+    )
+    evidence = "使用预设扩展词估算" if fallback else "搜索建议，按词长估算竞争度"
+    return ToolResult(
+        "keyword",
+        data,
+        source,
+        evidence if metrics else "无建议词及扩展词",
+        Confidence.LOW if fallback else Confidence.MEDIUM,
+        updated_at,
+    )
+
+
+def compute_supplier_sourcing(
+    product_name: str,
+    offers: Sequence[SupplierOffer],
+    *,
+    platforms: Sequence[str] = ("1688", "Alibaba"),
+    min_price: Money | None = None,
+    max_price: Money | None = None,
+    max_moq: int | None = None,
+    source: str,
+    updated_at: datetime,
+) -> ToolResult[SupplierSourcingAnalysis]:
+    if max_moq is not None:
+        check_count(max_moq)
+    currency = None
+    for bound in (min_price, max_price):
+        if bound is not None:
+            check_money(bound, currency)
+            check_count(bound.cents)
+            currency = bound.currency
+    if min_price is not None and max_price is not None and max_price < min_price:
+        raise ValueError("invalid price range")
+    allowed = tuple(p for p in ("1688", "Alibaba") if p in platforms)
+    matches = []
+    for offer in offers:
+        if offer.platform not in allowed or (max_moq is not None and offer.moq > max_moq):
+            continue
+        price = offer.unit_price
+        check_money(price, currency)
+        currency = price.currency
+        if (min_price is None or price >= min_price) and (max_price is None or price <= max_price):
+            matches.append(offer)
+    matches.sort(key=lambda o: o.unit_price.cents)
+    data = SupplierSourcingAnalysis(
+        product_name,
+        allowed,
+        tuple(matches),
+        matches[0].unit_price if matches else None,
+        matches[-1].unit_price if matches else None,
+    )
+    return ToolResult(
+        "supplier",
+        data,
+        source,
+        "按平台、价格与起订量筛选报价" if matches else "无匹配供应商",
+        Confidence.MEDIUM if matches else Confidence.LOW,
+        updated_at,
+    )
+
+
+def degraded_score_inputs(results: Mapping[PipelineStage, ToolResult[object]]) -> tuple[str, ...]:
+    required = (
+        PipelineStage.MARKET_OVERVIEW,
+        PipelineStage.TREND,
+        PipelineStage.COMPETITOR,
+        PipelineStage.PROFIT,
+        PipelineStage.SUPPLIER,
+    )
+    return tuple(
+        stage.value
+        for stage in required
+        if (item := results.get(stage)) is None
+        or item.partial_failure
+        or item.confidence is Confidence.LOW
+        or item.error is not None
+    )
+
+
+def derive_composite_score_input(
+    keyword: str, results: Mapping[PipelineStage, ToolResult[object]]
+) -> CompositeScoreInput | None:
+    market = results[PipelineStage.MARKET_OVERVIEW].data
+    trend = results[PipelineStage.TREND].data
+    competitors = results[PipelineStage.COMPETITOR].data
+    profit = results[PipelineStage.PROFIT].data
+    supply = results[PipelineStage.SUPPLIER].data
+    if not (
+        isinstance(market, MarketOverview)
+        and market.total_product_count
+        and isinstance(trend, TrendAnalysis)
+        and trend.trend_evidence
+        and isinstance(competitors, CompetitorAnalysis)
+        and competitors.competitor_count
+        and isinstance(profit, ProfitBreakdown)
+        and profit.profit_margin is not None
+        and isinstance(supply, SupplierSourcingAnalysis)
+        and supply.offers
+    ):
+        return None
+    # 样本量与报价数采用饱和曲线，竞争按平均星级反向映射，利润按实际百分比。
+    with localcontext() as ctx:
+        ctx.prec = 28
+        demand = Decimal(market.total_product_count)
+        count = Decimal(len(supply.offers))
+        competition = (
+            Decimal(100) - competitors.avg_rating * 20
+            if competitors.avg_rating is not None
+            else Decimal(100) / (1 + competitors.competitor_count)
+        )
+        return CompositeScoreInput(
+            keyword,
+            100 * demand / (demand + 1),
+            Decimal({"up": 100, "stable": 50, "down": 0}[trend.direction.value]),
+            competition,
+            min(Decimal(100), max(Decimal(0), profit.profit_margin * 100)),
+            100 * count / (count + 1),
+        )
+
+
+def compute_composite_score(
+    score_input: CompositeScoreInput, *, source: str, updated_at: datetime
+) -> ToolResult[CompositeScoreAnalysis]:
+    scores = score_input.dimensions
+    weights = {
+        "demand": Decimal("0.30"),
+        "trend": Decimal("0.15"),
+        "competition": Decimal("0.25"),
+        "profit": Decimal("0.20"),
+        "supply_chain": Decimal("0.10"),
+    }
+    with localcontext() as ctx:
+        ctx.prec = max(28, 10 + max(len(v.as_tuple().digits) for v in scores.values()))
+        exact_total = sum((v * weights[k] for k, v in scores.items()), Decimal(0))
+        if exact_total >= 80:
+            grade, action, advice = ScoreGrade.A, RecommendationAction.GO, "强烈推荐"
+        elif exact_total >= 65:
+            grade, action, advice = ScoreGrade.B, RecommendationAction.GO, "推荐"
+        elif exact_total >= 50:
+            grade, action, advice = ScoreGrade.C, RecommendationAction.CAUTION, "谨慎"
+        else:
+            grade, action, advice = ScoreGrade.D, RecommendationAction.ABANDON, "不建议"
+        total = exact_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    data = CompositeScoreAnalysis(
+        score_input.keyword, total, scores, weights, grade, action, advice
+    )
+    return ToolResult(
+        "score", data, source, "需求、趋势、竞争、利润与供应链五维加权", Confidence.HIGH, updated_at
+    )

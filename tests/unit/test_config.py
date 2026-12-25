@@ -135,3 +135,12 @@ def test_database_and_models(monkeypatch: pytest.MonkeyPatch) -> None:
     assert summary["reranker_model"] == "bge-reranker-v2-m3"
     assert "private-marker" not in str(summary)
     assert not any(name.lower() in summary for name in names)
+
+
+def test_research_data_mode(monkeypatch):
+    assert get_settings().safe_summary()["research_data_mode"] == "golden"
+    monkeypatch.setenv("RESEARCH_DATA_MODE", "http")
+    assert get_settings().safe_summary()["research_data_mode"] == "http"
+    monkeypatch.setenv("RESEARCH_DATA_MODE", "invalid")
+    with pytest.raises(ValidationError):
+        get_settings()

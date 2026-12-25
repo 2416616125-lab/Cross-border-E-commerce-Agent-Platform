@@ -2,11 +2,24 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal, localcontext
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 from unittest import TestCase
 
-from jun_commerce.domain.product_research import DuplicateListingConflictError
+from jun_commerce.domain.product_research import (
+    CompositeScoreInput,
+    DuplicateListingConflictError,
+    KeywordCompetition,
+    PipelineStage,
+    RecommendationAction,
+    ReviewSample,
+    ScoreGrade,
+    compute_category_tree,
+    compute_composite_score,
+    compute_keyword_research,
+    compute_review_analysis,
+    compute_supplier_sourcing,
+)
 from jun_commerce.domain.product_research.calculators import (
     compute_competitor_analysis,
     compute_listing_quality_score,
@@ -31,8 +44,10 @@ from jun_commerce.domain.product_research.models import (
     TrendPoint,
     parse_marketplace,
 )
+from jun_commerce.domain.product_research.report import render_research_report
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
+from jun_commerce.infrastructure.scrapers import load_golden_research_provider
 
 US = Marketplace.US
 EMPTY = MarketListingSample("a", "", None, None, None)
@@ -642,3 +657,229 @@ class ProfitTests(TestCase):
             replace(fees, min_referral_fee=cad)
         with self.assertRaises(ValueError):
             compute_profit_breakdown(self.order, replace(fees, tier_fees=()))
+
+
+class ProductResearchP1Tests(TestCase):
+    def setUp(self) -> None:
+        self.provider = load_golden_research_provider()
+        self.seed = "ergonomic wireless mouse"
+        self.ids = ("B0GOLD0000", "B0GOLD0001")
+        self.stamp = self.provider.updated_at
+
+    def test_category_depth_and_missing(self) -> None:
+        roots, source, stamp = self.provider.fetch_category_tree()
+        full = compute_category_tree(roots, source=source, updated_at=stamp).data
+        self.assertGreater(len(full.nodes), 1)
+        self.assertTrue(full.is_estimated)
+        self.assertEqual(full.nodes[0].children[0].children[0].name, "Mice")
+        for depth in (1, 2):
+            tree = compute_category_tree(
+                roots,
+                category_name="computers & accessories",
+                max_depth=depth,
+                source=source,
+                updated_at=stamp,
+            ).data
+            self.assertEqual(
+                tree.nodes, self.provider.fetch_category_tree("Computers & Accessories", depth)[0]
+            )
+            self.assertEqual(
+                [c.name for c in tree.nodes[0].children],
+                [] if depth == 1 else ["Mice", "Keyboards"],
+            )
+        missing = compute_category_tree(
+            roots, category_name="absent", source=source, updated_at=stamp
+        )
+        self.assertEqual((missing.data.nodes, missing.confidence), ((), Confidence.LOW))
+
+    def test_reviews(self) -> None:
+        rows, source, stamp = self.provider.fetch_reviews(self.ids, US)
+        data = compute_review_analysis(self.ids, rows, source=source, updated_at=stamp).data
+        self.assertEqual(data.total_reviews, 5)
+        self.assertEqual(dict(data.rating_distribution), dict.fromkeys(range(1, 6), 1))
+        self.assertEqual(data.average_rating, Decimal(3))
+        self.assertEqual(
+            (data.positive_ratio, data.neutral_ratio, data.negative_ratio),
+            (Decimal("0.4"), Decimal("0.2"), Decimal("0.4")),
+        )
+        self.assertEqual(data.praise_points[0], "comfortable")
+        self.assertEqual(data.pain_points[0], "disconnect")
+        self.assertIn("重连", data.improvement_suggestions[0])
+        self.assertEqual(len(self.provider.fetch_reviews(self.ids, US, 1)[0]), 1)
+        empty = compute_review_analysis(
+            self.ids,
+            self.provider.fetch_reviews(self.ids, Marketplace.UK)[0],
+            source=source,
+            updated_at=stamp,
+        )
+        self.assertEqual(empty.confidence, Confidence.LOW)
+        self.assertIn("无匹配", empty.evidence)
+        self.assertIsNone(empty.data.average_rating)
+        self.assertIsNone(empty.data.positive_ratio)
+
+    def test_keyword_groups_and_fallback(self) -> None:
+        suggestions, source, stamp = self.provider.fetch_keyword_suggestions(self.seed, US)
+        suffixes = self.provider.get_keyword_fallbacks(US)
+        data = compute_keyword_research(
+            self.seed, US, suggestions, suffixes, source=source, updated_at=stamp
+        ).data
+        self.assertEqual([m.word_count for m in data.keywords], [2, 3, 5])
+        self.assertEqual(
+            [m.competition for m in data.keywords],
+            [KeywordCompetition.HIGH, KeywordCompetition.MEDIUM, KeywordCompetition.LOW],
+        )
+        self.assertEqual(data.core_keywords, ("wireless mouse",))
+        self.assertEqual(data.long_tail_keywords, (self.seed, self.seed + " for laptop"))
+        self.assertEqual(data.low_competition_keywords, (self.seed + " for laptop",))
+        self.assertFalse(data.used_fallback)
+        result = compute_keyword_research(
+            "desk", US, (), suffixes, max_keywords=1, source=source, updated_at=stamp
+        )
+        self.assertTrue(result.data.used_fallback)
+        self.assertEqual(result.confidence, Confidence.LOW)
+        self.assertEqual(result.data.long_tail_keywords, ("desk for office",))
+        self.assertEqual(result.data.keywords[0].suggested_cpc, usd(65))
+        self.assertEqual(result.data.keywords[0].search_volume, 1200)
+
+    def test_keyword_text_and_missing_templates(self) -> None:
+        p = self.provider
+        data = compute_keyword_research(
+            "desk",
+            Marketplace.JP,
+            ("desk fan", "Desk  Fan"),
+            p.get_keyword_fallbacks(Marketplace.JP),
+            source="text",
+            updated_at=self.stamp,
+        ).data
+        self.assertEqual(data.core_keywords, ("desk fan",))
+        self.assertEqual(data.keywords[0].suggested_cpc, Money(8000, "JPY"))
+        missing = compute_keyword_research("desk", US, (), (), source="text", updated_at=self.stamp)
+        self.assertEqual(missing.confidence, Confidence.LOW)
+        self.assertEqual(missing.data.keywords, ())
+
+    def test_supplier_filters(self) -> None:
+        rows, source, stamp = self.provider.fetch_suppliers(self.seed)
+        self.assertEqual([o.unit_price.cents for o in rows], [520, 630, 850])
+        data = compute_supplier_sourcing(
+            self.seed,
+            (*reversed(rows), replace(rows[0], platform="other")),
+            source=source,
+            updated_at=stamp,
+        ).data
+        self.assertEqual(data.offers, rows)
+        self.assertEqual((data.min_price, data.max_price), (usd(520), usd(850)))
+        self.assertEqual(self.provider.fetch_suppliers(self.seed, ("Alibaba",))[0], rows[2:])
+        self.assertEqual(
+            self.provider.fetch_suppliers(self.seed, ("1688",), usd(520), usd(630), 100)[0],
+            rows[1:2],
+        )
+        empty = compute_supplier_sourcing(
+            self.seed, rows, max_price=usd(519), source=source, updated_at=stamp
+        )
+        self.assertEqual(
+            (empty.data.offers, empty.data.min_price, empty.confidence), ((), None, Confidence.LOW)
+        )
+        with self.assertRaises(CurrencyMismatchError):
+            compute_supplier_sourcing(
+                self.seed, rows, max_price=Money(900, "EUR"), source=source, updated_at=stamp
+            )
+
+    def test_acc_006_score(self) -> None:
+        scores = CompositeScoreInput(
+            self.seed, Decimal(90), Decimal(80), Decimal(70), Decimal(60), Decimal(50)
+        )
+        data = compute_composite_score(scores, source="scores", updated_at=self.stamp).data
+        self.assertEqual(data.total_score, Decimal("73.50"))
+        self.assertEqual(data.weights["competition"], Decimal("0.25"))
+        for value, grade, action in (
+            ("80", ScoreGrade.A, RecommendationAction.GO),
+            ("65", ScoreGrade.B, RecommendationAction.GO),
+            ("50", ScoreGrade.C, RecommendationAction.CAUTION),
+            ("49.99", ScoreGrade.D, RecommendationAction.ABANDON),
+            ("79.995", ScoreGrade.B, RecommendationAction.GO),
+            ("64.996", ScoreGrade.C, RecommendationAction.CAUTION),
+            ("49.996", ScoreGrade.D, RecommendationAction.ABANDON),
+        ):
+            with self.subTest(value=value):
+                uniform = CompositeScoreInput(self.seed, *([Decimal(value)] * 5))
+                data = compute_composite_score(uniform, source="scores", updated_at=self.stamp).data
+                self.assertEqual((data.grade, data.recommended_action), (grade, action))
+                self.assertEqual(
+                    data.total_score,
+                    Decimal(value).quantize(Decimal(".01"), rounding=ROUND_HALF_UP),
+                )
+
+    def test_invalid_inputs(self) -> None:
+        for value in ("-1", "101", "NaN", "Infinity"):
+            with self.assertRaises(ValueError):
+                CompositeScoreInput(self.seed, *([Decimal(value)] * 5))
+        with self.assertRaises(ValueError):
+            ReviewSample("x", Decimal("5.1"), "bad", US)
+        with self.assertRaises(ValueError):
+            self.provider.fetch_category_tree(max_depth=0)
+        with self.assertRaises(ValueError):
+            self.provider.fetch_suppliers(self.seed, min_price=usd(200), max_price=usd(100))
+        with self.assertRaises(ValueError):
+            replace(self.provider.categories[0], estimated_size=-1)
+
+    def test_f0004_asins_across_buckets(self) -> None:
+        ids = (self.ids[0], "B0GOLD0031")
+        self.provider.set_competitors("foreign", Marketplace.CA, [replace(EMPTY, asin=ids[0])])
+        for keyword in ("", "unmapped"):
+            rows, source, stamp = self.provider.fetch_competitors(keyword, US, ids)
+            self.assertEqual(tuple(r.asin for r in rows), ids)
+            self.assertEqual((source, stamp), ("golden.competitors", self.stamp))
+        self.assertEqual(len(self.provider.fetch_competitors(self.seed, US, ids)[0]), 1)
+
+    def test_f0004_duplicate_source_and_oldest_stamp(self) -> None:
+        p = self.provider
+        rows, _, _ = p.fetch_competitors(self.seed, US)
+        earlier = self.stamp - timedelta(days=2)
+        p.set_competitors("alternate", US, rows, "alternate", earlier)
+        hits, source, stamp = p.fetch_competitors("", US, self.ids)
+        self.assertEqual(hits, rows)
+        self.assertEqual(source, "golden.competitors, alternate")
+        self.assertEqual(stamp, earlier)
+
+    def test_report_p1_evidence(self) -> None:
+        p = self.provider
+        results = {
+            PipelineStage.CATEGORY: compute_category_tree(
+                p.categories, source="tree", updated_at=self.stamp
+            ),
+            PipelineStage.REVIEW: compute_review_analysis(
+                self.ids, p.reviews, source="reviews", updated_at=self.stamp
+            ),
+            PipelineStage.KEYWORD: compute_keyword_research(
+                self.seed,
+                US,
+                (),
+                p.get_keyword_fallbacks(US),
+                source="fallback",
+                updated_at=self.stamp,
+            ),
+            PipelineStage.SUPPLIER: compute_supplier_sourcing(
+                self.seed, p.offers[self.seed], source="offers", updated_at=self.stamp
+            ),
+            PipelineStage.SCORE: compute_composite_score(
+                CompositeScoreInput(self.seed, *([Decimal(80)] * 5)),
+                source="scores",
+                updated_at=self.stamp,
+            ),
+        }
+        report = render_research_report(self.seed, US, results)
+        for title, content, source in (
+            ("类目穿透", "Mice", "tree"),
+            ("评论洞察", "comfortable", "reviews"),
+            ("关键词策略", "0.65", "fallback"),
+            ("供应商信息", "MOQ", "offers"),
+            ("综合评分与建议", "强烈推荐", "scores"),
+        ):
+            section = report.split("## " + title, 1)[1].split("## ", 1)[0]
+            for token in (
+                content,
+                "| 来源 | 证据 | 置信度 | 数据更新时间 |",
+                "| " + source + " |",
+                self.stamp.isoformat(),
+            ):
+                self.assertIn(token, section)

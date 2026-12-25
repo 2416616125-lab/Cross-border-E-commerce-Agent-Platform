@@ -1,0 +1,28 @@
+[
+  {
+    "keyword": "ergonomic wireless mouse", "marketplace": "US",
+    "reviews": [
+      {"asin": "B0GOLD0000", "rating": "5", "text": "Comfortable grip, quiet clicks and accurate tracking."},
+      {"asin": "B0GOLD0000", "rating": "4", "text": "Comfortable and lightweight."},
+      {"asin": "B0GOLD0001", "rating": "3", "text": "Average shape."},
+      {"asin": "B0GOLD0001", "rating": "2", "text": "Frequent disconnect and lag."},
+      {"asin": "B0GOLD0001", "rating": "1", "text": "Poor battery and another disconnect."}
+    ],
+    "suggestions": [
+      {"text": "wireless mouse", "search_volume": 24000, "cpc": "1.25"},
+      {"text": "ergonomic wireless mouse", "search_volume": 10800, "cpc": "0.92"},
+      {"text": "ergonomic wireless mouse for laptop", "search_volume": 2200, "cpc": "0.48"}
+    ],
+    "offers": [
+      {"supplier_name": "Delta Input", "platform": "Alibaba", "unit_price": "8.50", "moq": 50, "store_rating": "4.8", "revenue_estimate": "320000", "contact_info": "sales@delta.example", "url": "https://delta.example/mouse"},
+      {"supplier_name": "南湾外设", "platform": "1688", "unit_price": "5.20", "moq": 300, "store_rating": "4.6", "revenue_estimate": "180000", "contact_info": "sales@nanwan.example", "url": "https://nanwan.example/mouse"},
+      {"supplier_name": "东岭电子", "platform": "1688", "unit_price": "6.30", "moq": 100, "store_rating": "4.9", "revenue_estimate": "230000", "contact_info": "sales@dongling.example", "url": "https://dongling.example/mouse"}
+    ]
+  },
+  {
+    "keyword": "smart desk lamp", "marketplace": "US",
+    "reviews": [{"asin": "B0GOLD0030", "rating": "4", "text": "Easy to use and durable."}],
+    "suggestions": [{"text": "smart desk lamp with timer", "search_volume": 1250, "cpc": "0.45"}],
+    "offers": [{"supplier_name": "Bright Desk", "platform": "Alibaba", "unit_price": "12.90", "moq": 80, "store_rating": "4.7", "revenue_estimate": "500000", "contact_info": "sales@bright.example", "url": "https://bright.example/lamp"}]
+  }
+]

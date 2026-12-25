@@ -4,22 +4,36 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TypeVar
 
+from jun_commerce.domain.product_research.calculators import (
+    compute_category_tree,
+    compute_supplier_sourcing,
+)
 from jun_commerce.domain.product_research.intent import (
     is_invalid_zero_timeframe,
     normalize_timeframe,
 )
 from jun_commerce.domain.product_research.models import (
+    CategoryNode,
     FeeSchedule,
+    KeywordTemplate,
     MarketListingSample,
     Marketplace,
+    ReviewSample,
+    SupplierOffer,
     TrendPoint,
+    check_count,
 )
 from jun_commerce.domain.product_research.ports import (
+    CategoryDataPort,
     CompetitorDataPort,
+    KeywordDataPort,
     MarketDataPort,
     ResearchFeeSchedulePort,
+    ReviewDataPort,
+    SupplierSourcingPort,
     TrendDataPort,
 )
+from jun_commerce.domain.shared.money import Money
 
 from .parsers import normalize_utc, ordered_trend_points
 
@@ -39,10 +53,22 @@ def _key(keyword: str, marketplace: Marketplace) -> Key:
 
 
 class InMemoryResearchDataProvider(
-    MarketDataPort, TrendDataPort, CompetitorDataPort, ResearchFeeSchedulePort
+    MarketDataPort,
+    TrendDataPort,
+    CompetitorDataPort,
+    ResearchFeeSchedulePort,
+    CategoryDataPort,
+    ReviewDataPort,
+    KeywordDataPort,
+    SupplierSourcingPort,
 ):
     def __init__(self, updated_at: datetime | None = None) -> None:
         self.updated_at = normalize_utc(updated_at or datetime.now(UTC))
+        self.categories: tuple[CategoryNode, ...] = ()
+        self.reviews: list[ReviewSample] = []
+        self.suggestions: dict[Key, tuple[KeywordTemplate, ...]] = {}
+        self.fallbacks: dict[Marketplace, tuple[KeywordTemplate, ...]] = {}
+        self.offers: dict[str, tuple[SupplierOffer, ...]] = {}
         self.market: dict[Key, Sample[MarketListingSample]] = {}
         self.trends: dict[tuple[str, Marketplace, str], Sample[TrendPoint]] = {}
         self.competitors: dict[Key, Sample[MarketListingSample]] = {}
@@ -122,10 +148,34 @@ class InMemoryResearchDataProvider(
         self, keyword: str, marketplace: Marketplace, asins: Sequence[str] = ()
     ) -> Sample[MarketListingSample]:
         self._check("competitor")
+        targets = {a.strip().upper() for a in asins}
+        key = _key(keyword, marketplace)
+        if targets and (not key[0] or key not in self.competitors):
+            hits: list[MarketListingSample] = []
+            sources: dict[str, None] = {}
+            stamps = []
+            for (_, site), (bucket, label, time) in self.competitors.items():
+                if site != marketplace:
+                    continue
+                for row in bucket:
+                    if row.asin.strip().upper() in targets:
+                        if row not in hits:
+                            hits.append(row)
+                        sources[label] = None
+                        stamps.append(time)
+            return (
+                tuple(hits),
+                ", ".join(sources) or "memory.competitors",
+                min(stamps, default=self.updated_at),
+            )
         rows, source, stamp = self.competitors.get(
             _key(keyword, marketplace), ((), "memory.competitors", self.updated_at)
         )
-        return tuple(r for r in rows if not asins or r.asin.strip() in asins), source, stamp
+        return (
+            tuple(r for r in rows if not targets or r.asin.strip().upper() in targets),
+            source,
+            stamp,
+        )
 
     def get_fee_schedule(
         self, marketplace: Marketplace, version: str | None = None
@@ -137,3 +187,61 @@ class InMemoryResearchDataProvider(
             return self.fees.get((marketplace, version))
         matches = [fee for (site, _), fee in self.fees.items() if site == marketplace]
         return matches[0] if len(matches) == 1 else None
+
+    def fetch_category_tree(
+        self, category_name: str | None = None, max_depth: int = 3
+    ) -> Sample[CategoryNode]:
+        self._check("category")
+        result = compute_category_tree(
+            self.categories,
+            category_name=category_name,
+            max_depth=max_depth,
+            source="memory.categories",
+            updated_at=self.updated_at,
+        )
+        return result.data.nodes, result.source, result.updated_at
+
+    def fetch_reviews(
+        self, asins: Sequence[str], marketplace: Marketplace, max_reviews: int = 100
+    ) -> Sample[ReviewSample]:
+        self._check("review")
+        check_count(max_reviews, 1)
+        targets = {a.strip().upper() for a in asins}
+        rows = tuple(
+            r
+            for r in self.reviews
+            if r.marketplace == marketplace and r.asin.strip().upper() in targets
+        )
+        return rows[:max_reviews], "memory.reviews", self.updated_at
+
+    def fetch_keyword_suggestions(
+        self, seed_keyword: str, marketplace: Marketplace, max_keywords: int = 20
+    ) -> Sample[KeywordTemplate]:
+        self._check("keyword")
+        check_count(max_keywords, 1)
+        rows = self.suggestions.get(_key(seed_keyword, marketplace), ())
+        return rows[:max_keywords], "memory.suggestions", self.updated_at
+
+    def get_keyword_fallbacks(self, marketplace: Marketplace) -> Sequence[KeywordTemplate]:
+        return self.fallbacks.get(marketplace, ())
+
+    def fetch_suppliers(
+        self,
+        product_name: str,
+        platforms: Sequence[str] = ("1688", "Alibaba"),
+        min_price: Money | None = None,
+        max_price: Money | None = None,
+        max_moq: int | None = None,
+    ) -> Sample[SupplierOffer]:
+        self._check("supplier")
+        result = compute_supplier_sourcing(
+            product_name,
+            self.offers.get(product_name.strip().casefold(), ()),
+            platforms=platforms,
+            min_price=min_price,
+            max_price=max_price,
+            max_moq=max_moq,
+            source="memory.suppliers",
+            updated_at=self.updated_at,
+        )
+        return result.data.offers, result.source, result.updated_at

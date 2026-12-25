@@ -1,0 +1,19 @@
+[
+  {
+    "node_id": "172282", "name": "Electronics", "level": 1,
+    "bsr_baseline": 12000, "estimated_size": 900000,
+    "children": [
+      {
+        "node_id": "541966", "name": "Computers & Accessories", "level": 2,
+        "bsr_baseline": 5000, "estimated_size": 230000,
+        "children": [
+          {"node_id": "11036491", "name": "Mice", "level": 3, "bsr_baseline": 500, "estimated_size": 25000, "children": []},
+          {"node_id": "12879431", "name": "Keyboards", "level": 3, "bsr_baseline": 700, "estimated_size": 38000, "children": []}
+        ]
+      },
+      {"node_id": "172541", "name": "Headphones", "level": 2, "bsr_baseline": 1500, "estimated_size": 63000, "children": []}
+    ]
+  },
+  {"node_id": "1055398", "name": "Home & Kitchen", "level": 1, "bsr_baseline": 15000, "estimated_size": 850000, "children": []},
+  {"node_id": "165793011", "name": "Toys & Games", "level": 1, "bsr_baseline": 9000, "estimated_size": 420000, "children": []}
+]
