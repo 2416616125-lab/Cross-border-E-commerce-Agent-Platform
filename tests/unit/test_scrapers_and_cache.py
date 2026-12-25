@@ -383,7 +383,7 @@ def test_incomplete_trends_never_stop_or_cache(backend, missing):
             values = [] if number is None else [{"extracted_value": number, key: observed}]
             row = {"timestamp": stamp, "values": values}
         if missing in ("isPartial", "partial_data"):
-            row[missing] = day == 2
+            row[missing] = day == 1
         timeline.append(row)
     payload = (
         {"default": {"timelineData": timeline}}
@@ -409,6 +409,69 @@ def test_incomplete_trends_never_stop_or_cache(backend, missing):
         assert run.early_stop is None or run.early_stop.reason_code != "trend_down"
         assert service.cache_stats()["entries"] == 0
     assert transport.call_count == (5 if native else 10)
+
+
+@pytest.mark.parametrize("key", ["isPartial", "partial_data"])
+@pytest.mark.parametrize(
+    ("days", "labels"),
+    [([0, 7, 14], ["2024-01-01", "2024-01-08"]), ([0, 31, 38], ["2024-01", "2024-02"])],
+)
+def test_native_trends_drop_only_current_period_without_fallback(key, days, labels):
+    rows = [
+        {"time": 1704067200 + day * 86400, "value": [value], "hasData": [True]}
+        for day, value in zip(days, [50, 50, 0], strict=True)
+    ]
+    rows[-1][key] = True
+    transport = Mock(return_value=(200, json.dumps({"default": {"timelineData": rows}})))
+    http = HttpResearchDataProvider(transport=transport, delay_seconds=0, searchapi_api_key="test")
+    local = InMemoryResearchDataProvider()
+    run = ProductResearchService(local, http, local, local).run_full_pipeline("lamp")
+    result = run.stage_results[PipelineStage.TREND]
+    assert result.error is None
+    assert [p.label for p in result.data.trend_data] == labels
+    assert [p.value for p in result.data.trend_data] == [50, 50]
+    assert result.data.direction == TrendDirection.STABLE
+    assert run.early_stop is None or run.early_stop.reason_code != "trend_down"
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize("first_date", ["2024-01-08", "2024-01-01"])
+def test_unordered_history_before_partial_period_never_stops_pipeline(first_date):
+    rows = [
+        {"date": first_date, "value": [80], "hasData": [True]},
+        {"date": "2024-01-01", "value": [20], "hasData": [True]},
+        {"date": "2024-01-15", "value": [0], "hasData": [True], "isPartial": True},
+    ]
+    body = json.dumps({"default": {"timelineData": rows}})
+    http = HttpResearchDataProvider(transport=Mock(return_value=(200, body)), delay_seconds=0)
+    assert http.fetch_trend_series("lamp", US)[0] == ()
+    local = InMemoryResearchDataProvider()
+    run = ProductResearchService(local, http, local, local).run_full_pipeline("lamp")
+    result = run.stage_results[PipelineStage.TREND]
+    assert result.error == "趋势数据不足" and result.confidence == Confidence.LOW
+    assert result.data.direction == TrendDirection.STABLE
+    assert run.early_stop is None or run.early_stop.reason_code != "trend_down"
+
+
+@pytest.mark.parametrize(
+    ("history", "overrides"),
+    [
+        ([0], {}),
+        ([3, 0], {}),
+        ([0, 2], {}),
+        ([0, 1], {"hasData": [False]}),
+        ([0, 1], {"value": []}),
+        ([0, 1], {"value": [None]}),
+        ([0, 1], {"isPartial": 1}),
+        ([0, 1], {"partial_data": "true"}),
+    ],
+)
+def test_native_trends_reject_invalid_current_period(history, overrides):
+    rows = [{"time": 1704067200 + day * 86400, "value": [50]} for day in history]
+    rows.append({"time": 1704067200 + 2 * 86400, "value": [0], "isPartial": True, **overrides})
+    body = json.dumps({"default": {"timelineData": rows}})
+    http = HttpResearchDataProvider(transport=Mock(return_value=(200, body)), delay_seconds=0)
+    assert http.fetch_trend_series("lamp", US)[0] == ()
 
 
 @pytest.mark.parametrize("flags", [[], [False], [1], [None]])
@@ -949,6 +1012,31 @@ def test_trends_cookie_session_and_proxy():
     assert [c.args[0].host for c in opener.open.call_args_list] == ["trends.google.com"] * 2
     assert opener.open.call_args_list[0].args[0].selector == "/trends/"
     assert opener.open.call_args_list[1].args[0].selector.startswith("/trends/api/explore?")
+
+
+def test_trends_cookie_warmup_ignores_captcha_in_homepage_script():
+    session = Mock(
+        side_effect=[
+            (200, '<html><script>const feature = "captcha";</script></html>'),
+            (200, '{"widgets":[{"id":"TIMESERIES","request":{},"token":"test"}]}'),
+            (200, '{"default":{"timelineData":[{"time":"1704067200","value":[50]}]}}'),
+        ]
+    )
+    module = "jun_commerce.infrastructure.scrapers.http_scrapers"
+    with (
+        patch(f"{module}._transport") as fallback,
+        patch(f"{module}._trends_session", return_value=session),
+    ):
+        provider = HttpResearchDataProvider(delay_seconds=0, searchapi_api_key="test")
+        points, source, _ = provider.fetch_trend_series("lamp", US)
+    fallback.assert_not_called()
+    assert source == "Google Trends" and [point.value for point in points] == [50]
+    root = "https://trends.google.com/trends/"
+    assert [call.args[0].split("?")[0] for call in session.call_args_list] == [
+        root,
+        root + "api/explore",
+        root + "api/widgetdata/multiline",
+    ]
 
 
 @patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)

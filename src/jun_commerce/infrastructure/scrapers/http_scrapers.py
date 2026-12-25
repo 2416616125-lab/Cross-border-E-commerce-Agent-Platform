@@ -417,15 +417,26 @@ def _complete_trends(payload: dict[str, Any]) -> Sample[TrendPoint]:
     return result
 
 
+def _trend_date(label: str) -> date:
+    label = label.strip()
+    if re.fullmatch(r"[0-9]{4}-[0-9]{1,2}", label):
+        return date(int(label[:4]), int(label[5:]), 1)
+    return date.fromisoformat(label)
+
+
 def _timeline_series(timeline: object, source: str, *, native: bool) -> Sample[TrendPoint]:
     if not isinstance(timeline, list):
         raise ValueError("invalid timeline")
-    data = []
+    data: list[dict[str, Any]] = []
     dates: list[date] = []
-    for point in timeline:
+    for index, point in enumerate(timeline):
         if not isinstance(point, dict):
             raise ValueError("invalid trend row")
-        if any(point.get(key, False) is not False for key in ("isPartial", "partial_data")):
+        partial_flags = (point.get("isPartial", False), point.get("partial_data", False))
+        if not all(isinstance(flag, bool) for flag in partial_flags):
+            raise ValueError("invalid partial flag")
+        ongoing = any(partial_flags)
+        if ongoing and index != len(timeline) - 1:
             raise ValueError("partial trend row")
         for key in ("hasData", "has_data"):
             if key in point:
@@ -441,7 +452,8 @@ def _timeline_series(timeline: object, source: str, *, native: bool) -> Sample[T
             if isinstance(stamp, bool) or not isinstance(stamp, (int, str)):
                 raise ValueError("invalid trend timestamp")
             day = datetime.fromtimestamp(int(stamp), UTC).date()
-            dates.append(day)
+            if not ongoing:
+                dates.append(day)
             label = day.isoformat()
         if not isinstance(label, str) or not label.strip():
             raise ValueError("missing trend date")
@@ -456,7 +468,20 @@ def _timeline_series(timeline: object, source: str, *, native: bool) -> Sample[T
             value = first.get("extracted_value")
             if value is None:
                 value = first.get("value")
-        data.append({"date": label, "value": value})
+        row = {"date": label, "value": value}
+        if ongoing:
+            # 剔除进行中周期前，按原始顺序检查整批日期，避免后续排序掩盖乱序。
+            if not parse_google_trends_payload({"data": [row]})[0]:
+                raise ValueError("invalid partial observation")
+            history_dates = [_trend_date(r["date"]) for r in data]
+            if (
+                len(history_dates) < 2
+                or not all(earlier < later for earlier, later in pairwise(history_dates))
+                or history_dates[-1] >= _trend_date(label)
+            ):
+                raise ValueError("insufficient or unordered trend history")
+            break
+        data.append(row)
     # 只在整批时间戳均符合月度间隔时缩短标签，保留原日期与数值的对应关系。
     if (
         len(dates) == len(data) >= 2
@@ -780,6 +805,7 @@ class HttpResearchDataProvider:
         bearer: str | None = None,
         once: bool = False,
         transport: Transport | None = None,
+        check_anti_bot: bool = True,
     ) -> str:
         headers = {"User-Agent": "JunCommerce/1.0"}
         if bearer:
@@ -794,7 +820,7 @@ class HttpResearchDataProvider:
                         url, headers, self.timeout_seconds
                     )
                 if status == 200:
-                    if is_anti_bot_html(body):
+                    if check_anti_bot and is_anti_bot_html(body):
                         raise _CollectionError("反爬页面")
                     return body
             except _CollectionError:
@@ -1027,7 +1053,8 @@ class HttpResearchDataProvider:
         try:
             if session is _transport:
                 session = _trends_session(self._trends_proxy)
-                self._get(root, transport=session, once=True)
+                # 首页脚本含 captcha 字样，预热只需建立 Cookie 会话。
+                self._get(root, transport=session, once=True, check_anti_bot=False)
             payload = request(
                 "explore",
                 {
