@@ -513,7 +513,12 @@ class ControlPlane:
 
     @property
     def autonomy_level(self) -> AutonomyLevel:
-        return self._autonomy_override or self._policies.active.autonomy_level
+        return self.policy_snapshot()[1]
+
+    def policy_snapshot(self) -> tuple[PolicyVersion, AutonomyLevel]:
+        """Read the active version once so denials are stamped with the assessed policy."""
+        policy = self._policies.active
+        return policy, self._autonomy_override or policy.autonomy_level
 
     def set_autonomy_level(self, level: AutonomyLevel, *, actor_role: Role) -> AutonomyLevel:
         RBACGuard.require(actor_role, "configure_policy")
@@ -577,7 +582,7 @@ class ControlPlane:
 
     def _require_approved_execution(self, actor_role: Role) -> None:
         RBACGuard.require(actor_role, "resume")
-        if self._policies.active.autonomy_level is AutonomyLevel.ASSISTED:
+        if self.autonomy_level is AutonomyLevel.ASSISTED:
             raise PermissionDenied("Assisted mode blocks approved execution")
 
     def execute_approved(self, approval_id: str, actor_role: Role) -> None:
@@ -622,10 +627,17 @@ class ControlPlane:
                 self._active.pop(approval_id)
 
     def replay(
-        self, intent: ActionIntent, policy_version: str, *, fx: ExchangeRate | None = None
+        self,
+        intent: ActionIntent,
+        policy_version: str | None = None,
+        *,
+        fx: ExchangeRate | None = None,
     ) -> PolicyReplayResult:
-        policy = self._policies.get(policy_version)
-        return _assess(intent, policy, policy.assess_risk(intent.amount, fx=fx))
+        policy, mode = self.policy_snapshot()
+        if policy_version is not None and policy_version != policy.version:
+            policy = self._policies.get(policy_version)
+            mode = policy.autonomy_level
+        return _assess(intent, policy, policy.assess_risk(intent.amount, fx=fx), mode=mode)
 
     def evaluate(
         self,
@@ -634,7 +646,7 @@ class ControlPlane:
         fx: ExchangeRate | None = None,
         now: datetime | None = None,
     ) -> ControlPlaneDecision:
-        policy = self._policies.active
+        policy, mode = self.policy_snapshot()
         risk = policy.assess_risk(intent.amount, fx)
         timestamp = _aware(self._clock() if now is None else now)
         seq = len(self.ledger) + 1
@@ -655,7 +667,7 @@ class ControlPlane:
             )
 
         try:
-            result = _assess(intent, policy, risk, mode=self._autonomy_override)
+            result = _assess(intent, policy, risk, mode=mode)
         except PermissionDenied:
             record(PolicyOutcome.DENY)
             raise

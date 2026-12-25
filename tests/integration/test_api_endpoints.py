@@ -18,9 +18,11 @@ from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER
 from jun_commerce.domain.service_compliance.models import RetrievalTrace
 from jun_commerce.domain.shared.control_plane import PolicyVersion, Role
 from jun_commerce.infrastructure.erp import ERPStubAdapter
+from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.ads_operations_golden import load_ads_p1_cases
 from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
 from jun_commerce.interfaces.api.app import create_app
@@ -890,3 +892,190 @@ def test_return_policy_draft(headers, service_payloads, right, blocked, annotate
             ).status_code
             == 422
         )
+
+
+GOVERNANCE = "/api/v1/supply-chain"
+AUTONOMY = GOVERNANCE + "/autonomy"
+ROLLBACK = GOVERNANCE + "/policies/rollback"
+REPLAY = GOVERNANCE + "/policies/replay"
+DASHBOARD = GOVERNANCE + "/audit-dashboard"
+EXPLAIN = GOVERNANCE + "/explain"
+REGISTER_V2 = {"version": "v2", "register": {"low_threshold": "100", "high_threshold": "500000"}}
+REPLAY_BODY = {
+    "action_type": "draft",
+    "amount": "500.00",
+    "currency": "CNY",
+    "object_ref": "sku-A",
+    "reversibility": True,
+    "versions": ["golden-v1", "v2"],
+}
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        (AUTONOMY, {"autonomy_level": "assisted"}),
+        (ROLLBACK, REGISTER_V2),
+        (REPLAY, REPLAY_BODY),
+        (DASHBOARD, {}),
+        (EXPLAIN, {"run_id": "unknown"}),
+    ],
+)
+def test_governance_auth_and_extra_fields(
+    client: TestClient, path: str, body: dict[str, object]
+) -> None:
+    assert client.post(path, json=body).status_code == 401
+    assert client.post(path, headers={"X-API-Key": "invalid"}, json=body).status_code == 403
+    for key in ("viewer-key", "buyer-key"):
+        headers = {"X-API-Key": key}
+        if path in (AUTONOMY, ROLLBACK):
+            assert client.post(path, headers=headers, json=body).status_code == 403
+        assert (
+            client.post(path, headers=headers, json={**body, "claimed_role": "admin"}).status_code
+            == 422
+        )
+
+
+@pytest.mark.parametrize("role", [Role.PLANNER, Role.ADMIN])
+def test_governance_configuration(client: TestClient, role: Role) -> None:
+    container = client.app.state.container
+    container.api_key_resolver = InMemoryApiKeyRoleResolver({"test-role": role})
+    headers = {"X-API-Key": "test-role"}
+    supervised = client.post(AUTONOMY, headers=headers, json={"autonomy_level": "SUPERVISED"})
+    assert supervised.json() == {"autonomy_level": "semi_auto"}
+    for level in ("assisted", "semi_auto", "autonomous"):
+        body = {"autonomy_level": level}
+        assert client.post(AUTONOMY, headers=headers, json=body).json() == body
+        assert container.control_plane.autonomy_level.value == level
+    invalid = {"version": "v2", "register": {**REGISTER_V2["register"], "role": "admin"}}
+    assert client.post(ROLLBACK, headers=headers, json=invalid).status_code == 422
+    versions = ["golden-v1", "v2"]
+    assert client.post(ROLLBACK, headers=headers, json=REGISTER_V2).json() == {
+        "active_version": "v2",
+        "available_versions": versions,
+    }
+    assert client.post(ROLLBACK, headers=headers, json={"version": "golden-v1"}).json() == {
+        "active_version": "golden-v1",
+        "available_versions": versions,
+    }
+    assert client.post(ROLLBACK, headers=headers, json={"version": "unknown"}).status_code == 404
+    assert container.control_plane.policy_registry.active.version == "golden-v1"
+
+
+def test_governance_replay_read_only(client: TestClient) -> None:
+    assert client.post(ROLLBACK, headers=PLANNER, json=REGISTER_V2).status_code == 200
+    assert (
+        client.post(AUTONOMY, headers=PLANNER, json={"autonomy_level": "autonomous"}).status_code
+        == 200
+    )
+    plane = client.app.state.container.control_plane
+    before = plane.ledger.query()
+    active = plane.policy_registry.active
+    results = client.post(REPLAY, headers=PLANNER, json=REPLAY_BODY).json()
+    assert [(r["policy_version"], r["risk_level"], r["outcome"]) for r in results] == [
+        ("golden-v1", "low", "auto"),
+        ("v2", "medium", "approval"),
+    ]
+    bad = {**REPLAY_BODY, "versions": ["golden-v1", "unknown"]}
+    assert client.post(REPLAY, headers=PLANNER, json=bad).status_code == 404
+    for amount in ("-1", "10.001", 10.01):
+        invalid = {**REPLAY_BODY, "amount": amount}
+        assert client.post(REPLAY, headers=PLANNER, json=invalid).status_code == 422
+    assert plane.ledger.query() == before
+    assert plane.policy_registry.active is active
+
+
+def test_governance_audit_dashboard(client: TestClient) -> None:
+    assert (
+        client.post(RUNS, headers=PLANNER, json={"idempotency_key": "audit-run"}).status_code == 200
+    )
+    headers = {"X-API-Key": "viewer-key"}
+    records = client.post(DASHBOARD, headers=headers, json={}).json()["records"]
+    record = next(r for r in records if r["action_type"] == "draft")
+    filters = {
+        "action_type": "draft",
+        "object_ref": record["object_ref"],
+        "risk_level": "low",
+        "outcome": "approval",
+        "policy_version": "golden-v1",
+        "start_at": record["created_at"],
+        "end_at": record["created_at"],
+    }
+    report = client.post(DASHBOARD, headers=headers, json=filters).json()
+    assert report == {
+        "total_count": 1,
+        "records": [record],
+        "by_outcome": {"approval": 1},
+        "by_risk_level": {"low": 1},
+        "by_policy_version": {"golden-v1": 1},
+    }
+    for field, value in (
+        ("object_ref", "absent"),
+        ("policy_version", "unknown"),
+        ("outcome", "deny"),
+        ("risk_level", "high"),
+        ("action_type", "payment"),
+    ):
+        assert (
+            client.post(DASHBOARD, headers=headers, json={**filters, field: value}).json()[
+                "total_count"
+            ]
+            == 0
+        )
+    invalid = {"start_at": "2026-09-17T00:00:00Z", "end_at": "2026-09-16T00:00:00Z"}
+    assert client.post(DASHBOARD, headers=headers, json=invalid).status_code == 422
+
+
+def test_explain_checkpoint_and_scenario(client: TestClient) -> None:
+    run = client.post(RUNS, headers=PLANNER, json={"idempotency_key": "explain-run"}).json()
+    headers = {"X-API-Key": "viewer-key"}
+    body = {"run_id": run["run_id"]}
+    plane = client.app.state.container.control_plane
+    before = plane.ledger.query()
+    result = client.post(EXPLAIN, headers=headers, json=body).json()
+    assert result["subject_type"] == "run_checkpoint"
+    assert result["sku"] == "store-A_T恤_白_M"
+    assert run["suggested_qty"] == 240
+    for fact in (run["run_id"], result["sku"], run["status"], str(run["suggested_qty"])):
+        assert fact in result["summary"] and fact in result["grounded_facts"]
+    assert not result["used_llm"] and not result["used_fallback"]
+    assert result["fallback_reason"] is None
+    assert client.post(EXPLAIN, headers=headers, json={**body, "sku": "fake"}).status_code == 422
+    assert client.post(EXPLAIN, headers=headers, json={"run_id": "unknown"}).status_code == 404
+    stopped = client.post(EXPLAIN, headers=headers, json={"case_id": "missing_sales_empty"}).json()
+    assert "missing_sales" in stopped["grounded_facts"]
+    assert plane.ledger.query() == before
+
+    assert run["status"] == "pending_approval"
+    service = client.app.state.container.supply_chain_service
+    checkpoints = service.list_checkpoints()
+    approvals = len(plane._approvals)
+    scenario = {"case_id": "srs_main_230_to_240"}
+    normal = client.post(EXPLAIN, headers=headers, json=scenario).json()
+    assert not normal["used_llm"] and not normal["used_fallback"]
+    with patch.object(
+        service.erp_port, "create_purchase_order", wraps=service.erp_port.create_purchase_order
+    ) as create_po:
+        for payload, baseline, prefix, claim in (
+            (body, result, "本次运行结果如下：", "审批未获同意。"),
+            (scenario, normal, "本次补货结果如下。", "最终改用备选供应商。"),
+            ({"case_id": "missing_sales_empty"}, stopped, "本次", "请立即向供货方下单。"),
+        ):
+            summary = baseline["summary"]
+            valid = prefix + summary.replace("净缺口 230", "净缺口为230")
+            stub = StubLLMAdapter(responses=[valid, summary + claim])
+            service.llm = stub
+            accepted = client.post(EXPLAIN, headers=headers, json=payload).json()
+            assert accepted == {**baseline, "summary": valid, "used_llm": True}
+            rejected = client.post(EXPLAIN, headers=headers, json=payload).json()
+            assert rejected["fallback_reason"]
+            assert rejected == {
+                **baseline,
+                "used_fallback": True,
+                "fallback_reason": rejected["fallback_reason"],
+            }
+            assert [call.messages[-1].content for call in stub.calls] == [summary, summary]
+            assert service.list_checkpoints() == checkpoints
+            assert len(plane._approvals) == approvals
+            assert plane.ledger.query() == before
+            create_po.assert_not_called()

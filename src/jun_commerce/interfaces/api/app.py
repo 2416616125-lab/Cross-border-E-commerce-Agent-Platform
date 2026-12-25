@@ -31,14 +31,19 @@ from jun_commerce.domain.profit_reconciliation import FeeDisputeInput
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.control_plane import (
+    ActionIntent,
+    AutonomyLevel,
     InvalidStateTransitionError,
     PermissionDenied,
+    PolicyNotFoundError,
     PolicyOutcome,
+    PolicyReplayResult,
+    PolicyVersion,
     RBACGuard,
     Role,
     UnauthorizedApproverError,
 )
-from jun_commerce.domain.supply_chain import PurchaseOrderStateError
+from jun_commerce.domain.supply_chain import DecisionExplanation, PurchaseOrderStateError
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
 from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
@@ -239,7 +244,9 @@ def create_app(
             raise PermissionDenied("Missing credential")
         return c.api_key_resolver.resolve_role(key)
 
-    def supply_scenario(body: s.SupplyChainReplenishRequest) -> SupplyScenario:
+    def supply_scenario(
+        body: s.SupplyChainReplenishRequest | s.ExplainScenarioRequest,
+    ) -> SupplyScenario:
         case = (
             c.supply_cases.get(body.case_id)
             if body.case_id
@@ -248,6 +255,91 @@ def create_app(
         if case is None or body.sku not in (None, case.sku):
             raise ValueError("Unknown scenario")
         return case
+
+    def governance_role(key: str | None) -> Role:
+        if not key:
+            raise HTTPException(401, "Missing credential")
+        return authenticated_role(key)
+
+    @api.exception_handler(PolicyNotFoundError)
+    async def unknown_policy(request: Request, exc: PolicyNotFoundError) -> JSONResponse:
+        return JSONResponse({"detail": "Unknown policy version"}, 404)
+
+    @api.post("/api/v1/supply-chain/autonomy")
+    def change_autonomy(body: s.AutonomyRequest, key: KeyHeader = None) -> dict[str, AutonomyLevel]:
+        level = c.supply_chain_service.set_autonomy_level(
+            body.autonomy_level, actor_role=governance_role(key)
+        )
+        return {"autonomy_level": level}
+
+    @api.post("/api/v1/supply-chain/policies/rollback")
+    def rollback_policy(body: s.PolicyRollbackRequest, key: KeyHeader = None) -> dict[str, object]:
+        role = governance_role(key)
+        service = c.supply_chain_service
+        RBACGuard.require(role, "configure_policy")
+        if body.register is None:
+            active = service.rollback_policy_version(body.version, actor_role=role)
+        else:
+            policy = PolicyVersion(version=body.version, **body.register.model_dump())
+            active = service.register_policy_version(policy, actor_role=role, activate=True)
+        return {
+            "active_version": active.version,
+            "available_versions": service.policy_registry.list_versions(),
+        }
+
+    @api.post("/api/v1/supply-chain/policies/replay")
+    def replay_policy(
+        body: s.PolicyReplayRequest, key: KeyHeader = None
+    ) -> tuple[PolicyReplayResult, ...]:
+        role = governance_role(key)
+        intent = ActionIntent(
+            "replay",
+            body.action_type,
+            body.object_ref,
+            Money.from_decimal(body.amount, body.currency),
+            body.reversibility,
+            "replay",
+            role,
+        )
+        return c.supply_chain_service.replay_policy_versions(intent, body.versions, actor_role=role)
+
+    @api.post("/api/v1/supply-chain/audit-dashboard")
+    def audit_dashboard(
+        body: s.AuditDashboardRequest, key: KeyHeader = None
+    ) -> s.AuditDashboardResponse:
+        report = c.supply_chain_service.query_audit_dashboard(
+            actor_role=governance_role(key), **body.model_dump()
+        )
+        return s.AuditDashboardResponse(
+            total_count=report.total_count,
+            records=report.records,
+            by_outcome=dict(report.by_outcome),
+            by_risk_level=dict(report.by_risk_level),
+            by_policy_version=dict(report.by_policy_version),
+        )
+
+    @api.post("/api/v1/supply-chain/explain")
+    def explain_supply(
+        body: s.ExplainRunRequest | s.ExplainScenarioRequest, key: KeyHeader = None
+    ) -> DecisionExplanation:
+        role = governance_role(key)
+        RBACGuard.require(role, "read")
+        service = c.supply_chain_service
+        if isinstance(body, s.ExplainRunRequest):
+            checkpoint = service.get_checkpoint(body.run_id)
+            if checkpoint is None:
+                raise HTTPException(404, "Unknown run")
+            return service.explain_decision(checkpoint, actor_role=role)
+        case = supply_scenario(body)
+        draft_key = body.idempotency_key or case.key
+        decision = case.service._preview_replenishment(
+            case.sku,
+            body.as_of or case.as_of,
+            draft_key,
+            service.policy_registry.active,
+            existing_draft=case.service.draft_repo.get_by_idempotency_key(draft_key),
+        )
+        return service.explain_decision(decision, actor_role=role)
 
     @api.post("/api/v1/supply-chain/runs")
     def start_run(

@@ -323,7 +323,7 @@ class SupplyChainService:
         with _key_lock(self.checkpoint_repo, idempotency_key):
             existing = self.checkpoint_repo.get_by_idempotency_key(idempotency_key)
             if existing is not None:
-                policy = self.policy_registry.active
+                policy, mode = self.control_plane.policy_snapshot()
                 stopped = existing.status is CheckpointStatus.STOPPED
                 decision = self._preview_replenishment(
                     sku_key,
@@ -337,7 +337,7 @@ class SupplyChainService:
                 qty = decision.calculation.suggested_qty if decision.calculation else None
                 reason = decision.stop_reason
                 if stopped:
-                    if policy.autonomy_level is AutonomyLevel.ASSISTED:
+                    if mode is AutonomyLevel.ASSISTED:
                         decision = replace(decision, approval_route=None)
                     reason = self._plan_checkpoint(
                         decision, actor_role, budget_limit, candidates
@@ -763,7 +763,7 @@ class SupplyChainService:
                 )
             pending = _pending_drafts.get(self.draft_repo, self.control_plane, idempotency_key)
             existing = pending or self.draft_repo.get_by_idempotency_key(idempotency_key)
-            policy = self.control_plane.policy_registry.active
+            policy, mode = self.control_plane.policy_snapshot()
             decision = self._preview_replenishment(
                 sku_key, as_of, idempotency_key, policy, existing_draft=existing, fx=fx
             )
@@ -811,29 +811,22 @@ class SupplyChainService:
                         reused_draft=False,
                     )
                 )
+            # Preserve an observed denial, otherwise refresh after repository reads.
+            if mode is not AutonomyLevel.ASSISTED:
+                policy, mode = self.control_plane.policy_snapshot()
             if decision.status is ReplenishmentStatus.STOP:
                 protected = existing if checkpoint is not None else pending
-                if protected is not None and decision.stop_reason is StopReason.MISSING_FX:
-                    current_policy = (
-                        policy
-                        if policy.autonomy_level is AutonomyLevel.ASSISTED
-                        else self.control_plane.policy_registry.active
-                    )
-                    if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
-                        return self._deny_pending_draft(
-                            current_policy, protected, decision, fx=fx, now=now
-                        )
+                if (
+                    protected is not None
+                    and decision.stop_reason is StopReason.MISSING_FX
+                    and mode is AutonomyLevel.ASSISTED
+                ):
+                    return self._deny_pending_draft(policy, protected, decision, fx=fx, now=now)
                 return ReplenishmentRunOutcome(decision)
             assert calc is not None and decision.approval_route is not None
-            # Keep an observed denial final. Otherwise refresh after the repository reads.
-            current_policy = (
-                policy
-                if policy.autonomy_level is AutonomyLevel.ASSISTED
-                else self.control_plane.policy_registry.active
-            )
-            if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
+            if mode is AutonomyLevel.ASSISTED:
                 denial = self._record_denial(
-                    current_policy,
+                    policy,
                     ActionType.DRAFT,
                     sku_key,
                     idempotency_key,
@@ -859,13 +852,13 @@ class SupplyChainService:
             )
             previous = existing.control_plane_decision if existing is not None else None
             if decision.reused_draft and existing is not None and previous is not None:
-                preview = self.control_plane.replay(intent, current_policy.version, fx=fx)
+                preview = self.control_plane.replay(intent, policy.version, fx=fx)
+                latest_policy, latest_mode = self.control_plane.policy_snapshot()
+                if latest_mode is AutonomyLevel.ASSISTED:
+                    return self._deny_pending_draft(
+                        latest_policy, existing, decision, fx=fx, now=now
+                    )
                 if pending is not None:
-                    latest_policy = self.control_plane.policy_registry.active
-                    if latest_policy.autonomy_level is AutonomyLevel.ASSISTED:
-                        return self._deny_pending_draft(
-                            latest_policy, pending, decision, fx=fx, now=now
-                        )
                     # Persist the original approval before any change in routing can supersede it.
                     with _pending_drafts.saving(self.draft_repo, self.control_plane, pending):
                         self.draft_repo.save(pending)
@@ -873,13 +866,13 @@ class SupplyChainService:
                     preview.outcome is previous.outcome
                     and preview.required_approvers == previous.required_approvers
                 )
-                same_version = previous.policy_version == current_policy.version
+                same_version = previous.policy_version == policy.version
                 if equivalent and not same_version:
                     recovery_key = (
                         id(self.draft_repo),
                         id(self.control_plane),
                         idempotency_key,
-                        current_policy.version,
+                        policy.version,
                     )
                     with _index_lock:
                         if pending is not None:
@@ -938,10 +931,10 @@ class SupplyChainService:
                     raise PurchaseOrderConflictError("idempotency_conflict")
                 if pending is not None:
                     if stored is None:
-                        current_policy = self.control_plane.policy_registry.active
-                        if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
+                        policy, mode = self.control_plane.policy_snapshot()
+                        if mode is AutonomyLevel.ASSISTED:
                             denial = self._record_denial(
-                                current_policy,
+                                policy,
                                 ActionType.PURCHASE_ORDER,
                                 pending.po_id,
                                 pending.idempotency_key,
@@ -1035,8 +1028,8 @@ class SupplyChainService:
     def _require_erp_write(
         self, po: PurchaseOrder, *, fx: ExchangeRate | None, now: datetime | None
     ) -> None:
-        policy = self.control_plane.policy_registry.active
-        if policy.autonomy_level is AutonomyLevel.ASSISTED:
+        policy, mode = self.control_plane.policy_snapshot()
+        if mode is AutonomyLevel.ASSISTED:
             self._record_denial(
                 policy,
                 ActionType.PURCHASE_ORDER,

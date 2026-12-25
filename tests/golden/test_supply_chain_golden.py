@@ -10,11 +10,13 @@ import pytest
 from jun_commerce.domain.shared import (
     ApprovalState,
     AutonomyLevel,
+    Money,
     PermissionDenied,
     PolicyOutcome,
     Role,
     StopReason,
 )
+from jun_commerce.domain.shared.control_plane import ActionIntent, ActionLedgerRecord, ActionType
 from jun_commerce.domain.supply_chain import (
     ERPReceiptStatus,
     PurchaseOrderStateError,
@@ -30,6 +32,7 @@ from jun_commerce.domain.supply_chain.models import (
 )
 from jun_commerce.domain.supply_chain.supplier_scoring import select_supplier
 from jun_commerce.infrastructure.erp import ERPStubAdapter
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories import (
     GoldenMainScenario,
     GoldenPOERPCase,
@@ -42,6 +45,7 @@ from jun_commerce.infrastructure.repositories import (
 from jun_commerce.infrastructure.repositories.supply_chain_golden import (
     DEFAULT_DIR,
     load_supplier_cases,
+    load_supply_chain_p2_cases,
 )
 from jun_commerce.interfaces.api.deps import build_default_container
 
@@ -411,3 +415,105 @@ def test_acc_014_each_signature_required(missing: Role) -> None:
         with pytest.raises(PurchaseOrderStateError):
             service.execute_purchase_order(po.po_id, Role.PLANNER)
         submit.assert_not_called()
+
+
+def test_acc_018_policy_replay() -> None:
+    case = load_supply_chain_p2_cases().acc_018_policy_replay
+    service = build_service_from_golden(MAIN[0])
+    for row in case.policies:
+        service.register_policy_version(
+            row.policy(case.currency), actor_role=Role.ADMIN, activate=True
+        )
+    service.set_autonomy_level(case.autonomy_level, actor_role=Role.PLANNER)
+    intent = ActionIntent(
+        "test",
+        case.action_type,
+        case.object_ref,
+        Money.from_str(case.amount, case.currency),
+        case.reversibility,
+        "test",
+        Role.PLANNER,
+    )
+    active = service.policy_registry.active
+    results = service.replay_policy_versions(
+        intent, [p.version for p in case.policies], actor_role=Role.PLANNER
+    )
+    assert [(r.policy_version, r.risk_level, r.outcome) for r in results] == [
+        (p.version, p.risk_level, p.outcome) for p in case.policies
+    ]
+    assert len({r.risk_level for r in results}) == len({r.outcome for r in results}) == 2
+    assert service.policy_registry.active is active
+    assert service.query_audit_dashboard(actor_role=Role.VIEWER).total_count == 0
+
+
+def test_acc_019_audit_dashboard() -> None:
+    case = load_supply_chain_p2_cases().acc_019_audit_dashboard
+    service = build_service_from_golden(MAIN[0])
+    plane = service.control_plane
+    assert plane is not None
+    for row in case.records:
+        plane.ledger.append(
+            ActionLedgerRecord(**row.model_dump(), approval_id=None, idempotency_key=row.record_id)
+        )
+    for query in case.queries:
+        report = service.query_audit_dashboard(actor_role=Role.VIEWER, **query.filters.model_dump())
+        assert report.total_count == len(query.ids)
+        assert tuple(r.record_id for r in report.records) == query.ids
+        assert dict(report.by_outcome) == query.by_outcome
+        assert dict(report.by_risk_level) == query.by_risk_level
+        assert dict(report.by_policy_version) == query.by_policy_version
+
+
+def test_fr_038_autonomy_matrix() -> None:
+    service = build_service_from_golden(MAIN[0])
+    plane = service.control_plane
+    assert plane is not None
+    for case in load_supply_chain_p2_cases().autonomy_matrix_cases:
+        service.set_autonomy_level(case.level, actor_role=Role.PLANNER)
+        for action, expected in (
+            (ActionType.PAYMENT, case.payment),
+            (ActionType.PURCHASE_ORDER, case.irreversible_po),
+        ):
+            key = f"{case.level.value}-{action.value}"
+            intent = ActionIntent(key, action, "sku-A", Money(100, "CNY"), False, key, Role.PLANNER)
+            decision = plane.evaluate(intent)
+            assert decision.outcome is expected
+            if action is ActionType.PAYMENT or case.level is AutonomyLevel.ASSISTED:
+                assert decision.outcome is PolicyOutcome.DENY
+            else:
+                assert decision.outcome is PolicyOutcome.APPROVAL and decision.approval_id
+
+
+def test_fr_041_explanation_facts() -> None:
+    scenarios = {case.id: case for case in (*MAIN, *STOPS)}
+    for example in load_supply_chain_p2_cases().explanation_cases:
+        case = scenarios[example.case_id]
+        service = build_service_from_golden(case)
+        data = case.inputs
+        run = service.run_replenishment(
+            sku_key=data.sku_key,
+            as_of=data.as_of,
+            idempotency_key=data.idempotency_key,
+            actor_role=Role.PLANNER,
+        )
+        explanation = service.explain_decision(run.decision)
+        assert explanation.grounded_facts == example.facts
+        assert all(fact in explanation.summary for fact in example.facts)
+        assert not explanation.used_llm and not explanation.used_fallback
+        valid = "本次补货结果如下。" + explanation.summary
+        service.llm = StubLLMAdapter(responses=[valid + "请立即向供货方下单。", valid])
+        rejected = service.explain_decision(run.decision)
+        assert rejected.used_fallback and not rejected.used_llm and rejected.fallback_reason
+        assert rejected.summary == explanation.summary and rejected.grounded_facts == example.facts
+        accepted = service.explain_decision(run.decision)
+        assert accepted.used_llm and not accepted.used_fallback
+        assert accepted.summary == valid and accepted.grounded_facts == example.facts
+
+
+@pytest.mark.parametrize("field,value", [("extra", 1), ("amount", 500), ("reversibility", 1)])
+def test_p2_rejects_invalid_fixture(tmp_path: Path, field: str, value: int) -> None:
+    raw = json.loads((DEFAULT_DIR / "p2_cases.json").read_bytes())
+    raw["acc_018_policy_replay"][field] = value
+    (tmp_path / "p2_cases.json").write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_supply_chain_p2_cases(tmp_path)

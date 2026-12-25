@@ -31,9 +31,12 @@ from jun_commerce.domain.supply_chain import (
     PurchaseOrderConflictError,
     PurchaseOrderStateError,
     PurchaseOrderStatus,
+    PurchasePlan,
+    RunCheckpoint,
     SupplierCandidate,
     render_deterministic_explanation,
     transition_purchase_order,
+    verify_explanation_grounding,
 )
 from jun_commerce.domain.supply_chain.models import (
     InventorySnapshot,
@@ -1359,3 +1362,185 @@ def test_explanation_rejects_quantity_change_and_hidden_stop() -> None:
             det, used_fallback=True, fallback_reason="missing_grounded_fact"
         )
     assert svc.control_plane.ledger.query() == []
+
+
+def test_assisted_override_blocks_approved_execution_and_audits():
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    po = approved_order(svc)
+    plane = svc.control_plane
+    before = plane.get_approval(po.approval_id)
+    assert before.state is ApprovalState.APPROVED
+    svc.set_autonomy_level(AutonomyLevel.ASSISTED, actor_role=Role.ADMIN)
+    runner = Mock()
+    with pytest.raises(PermissionDenied):
+        plane.run_approved_execution(po.approval_id, Role.PLANNER, runner)
+    runner.assert_not_called()
+    with pytest.raises(PermissionDenied):
+        plane.execute_approved(po.approval_id, Role.PLANNER)
+    with pytest.raises(PermissionDenied):
+        svc.execute_purchase_order(po.po_id, Role.PLANNER)
+    assert plane.get_approval(po.approval_id) == before
+    assert svc.po_repo.get(po.po_id) is po
+    svc.erp_port.create_purchase_order.assert_not_called()
+    original, denial = plane.ledger.query()
+    assert original.risk_level is RiskLevel.LOW
+    assert denial.outcome is PolicyOutcome.DENY and denial.policy_version == "v1"
+    assert denial.object_ref == po.po_id and denial.approval_id is None
+
+
+def test_assisted_override_during_marker_save_blocks_erp():
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    po = approved_order(svc)
+    save = svc.po_repo.save
+
+    def switch(order):
+        save(order)
+        svc.set_autonomy_level(AutonomyLevel.ASSISTED, actor_role=Role.ADMIN)
+
+    with patch.object(svc.po_repo, "save", switch), pytest.raises(PermissionDenied):
+        svc.execute_purchase_order(po.po_id, Role.PLANNER)
+    svc.erp_port.create_purchase_order.assert_not_called()
+    assert svc.control_plane.get_approval(po.approval_id).state is ApprovalState.APPROVED
+    assert svc.control_plane.ledger.query()[-1].outcome is PolicyOutcome.DENY
+
+
+def test_assisted_override_denies_existing_draft_replay():
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    original = svc.run_replenishment(**RUN)
+    svc.set_autonomy_level(AutonomyLevel.ASSISTED, actor_role=Role.ADMIN)
+    retry = replace(svc).run_replenishment(**RUN)
+    assert retry.decision.approval_route is None
+    assert retry.control_plane_decision.outcome is PolicyOutcome.DENY
+    draft = svc.draft_repo.get_by_idempotency_key("draft")
+    assert draft.control_plane_decision is original.control_plane_decision
+    _, denial = svc.control_plane.ledger.query()
+    assert denial.action_type is ActionType.DRAFT and denial.idempotency_key == "draft"
+    assert denial.outcome is PolicyOutcome.DENY and denial.policy_version == "v1"
+
+
+@pytest.mark.parametrize(
+    ("stopped", "claim", "reason"),
+    [
+        (True, "更正，补货状态 ok，可继续采购。", "contradictory_conclusion"),
+        (True, "状态OK", "contradictory_conclusion"),
+        (True, "可以采购。", "contradictory_conclusion"),
+        (True, "请立即向供货方下单。", "unsupported_claim"),
+        (True, "无需停止", "contradictory_conclusion"),
+        (True, "budget_conflict", "contradictory_stop_reason"),
+        (False, "NEGATIVE_INVENTORY", "contradictory_stop_reason"),
+        (False, "已停止", "contradictory_conclusion"),
+        (False, "禁止采购", "contradictory_conclusion"),
+        (False, "必须停止", "contradictory_conclusion"),
+        (False, "实际按 USD 结算", "contradictory_currency"),
+        (False, "实际按eUr结算", "contradictory_currency"),
+    ],
+)
+def test_appended_contradiction_falls_back(stopped, claim, reason):
+    svc = make_service()
+    calc = ReplenishmentCalculation(Decimal(60), DAY, Decimal(600), 0, Decimal(599), 600, PRICE)
+    decision = ReplenishmentDecision("A", DAY, "k", ReplenishmentStatus.OK, None, calc, None)
+    if stopped:
+        decision = replace(
+            decision,
+            status=ReplenishmentStatus.STOP,
+            calculation=None,
+            stop_reason=StopReason.MISSING_SALES,
+        )
+    det = render_deterministic_explanation(decision)
+    candidate = det.summary + claim
+    assert verify_explanation_grounding(candidate, det) == (False, reason)
+    valid = "本次补货结果如下。" + det.summary
+    svc.llm = StubLLMAdapter(responses=[candidate, valid])
+    assert svc.explain_decision(decision) == replace(
+        det, used_fallback=True, fallback_reason=reason
+    )
+    assert svc.explain_decision(decision) == replace(det, summary=valid, used_llm=True)
+
+
+def test_semi_auto_override_reuses_pending_draft_approval():
+    svc = make_service(AutonomyLevel.ASSISTED)
+    svc.set_autonomy_level(AutonomyLevel.SEMI_AUTO, actor_role=Role.ADMIN)
+    first = svc.run_replenishment(**RUN).control_plane_decision
+    retry = svc.run_replenishment(**RUN).control_plane_decision
+    assert first.approval_id and retry.approval_id == first.approval_id
+    assert set(svc.control_plane._approvals) == {first.approval_id}
+    (record,) = svc.control_plane.ledger.query()
+    assert record.approval_id == first.approval_id
+
+
+def test_forged_approval_and_swapped_replenishment_labels_fall_back():
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    pending = svc.run_end_to_end(
+        **RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")]
+    )
+    assert pending.status.value == "pending_approval"
+    calc = ReplenishmentCalculation(Decimal(23), DAY, Decimal(230), 0, Decimal(230), 240, PRICE)
+    decision = ReplenishmentDecision("A", DAY, "k", ReplenishmentStatus.OK, None, calc, None)
+    for target, reason in ((pending, "contradictory_conclusion"), (decision, "numeric_mismatch")):
+        det = render_deterministic_explanation(target)
+        candidate = (
+            det.summary + "已批准，可以采购。"
+            if target is pending
+            else det.summary.replace("净缺口 230，建议补货数量 240", "建议补货数量 230，净缺口 240")
+        )
+        assert verify_explanation_grounding(candidate, det) == (False, reason)
+        svc.llm = StubLLMAdapter(responses=[candidate])
+        assert svc.explain_decision(target) == replace(
+            det, used_fallback=True, fallback_reason=reason
+        )
+
+
+def assert_explanation_rejected(svc, target, candidate):
+    det = render_deterministic_explanation(target)
+    valid, reason = verify_explanation_grounding(candidate, det)
+    assert not valid and reason
+    svc.llm = StubLLMAdapter(responses=[candidate])
+    assert svc.explain_decision(target) == replace(det, used_fallback=True, fallback_reason=reason)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("合规说明 合规", "合规说明 不合规"),
+        ("选定供应商", "备选供应商"),
+        ("采购数量 12", "采购数量 12箱"),
+        ("。", "。该供应商不符合采购要求。"),
+        ("。", "。最终改用备选供应商。"),
+        ("SKU ", "已批准采购，SKU "),
+        ("，采购总额", "，建议改用其他供应商，采购总额"),
+    ],
+)
+def test_purchase_claims(old, new):
+    plan = PurchasePlan("SKU-A", 12, "S1", "甲厂", Money(12345, "CNY"), 7, "合规", ("S2",))
+    summary = render_deterministic_explanation(plan).summary
+    if old == "选定供应商":
+        summary = summary.replace("备选供应商", "选定供应商", 1)
+    assert_explanation_rejected(make_service(), plan, summary.replace(old, new, 1))
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "审批已拒绝。",
+        "已驳回。",
+        "审批未获同意。",
+        "请立即向供货方下单。",
+        "已批准，可以采购。",
+        "rejected",
+    ],
+)
+def test_pending_claims(claim):
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    pending = svc.run_end_to_end(
+        **RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")]
+    )
+    assert pending.status.value == "pending_approval"
+    staged = RunCheckpoint(**vars(pending), stage="approved, draft 2")
+    for target in (pending, staged):
+        det = render_deterministic_explanation(target)
+        assert_explanation_rejected(svc, target, det.summary + claim)
+        for prefix in ("", "本次运行结果如下："):
+            svc.llm = StubLLMAdapter(responses=[prefix + det.summary])
+            assert svc.explain_decision(target) == replace(
+                det, summary=prefix + det.summary, used_llm=True
+            )

@@ -25,6 +25,7 @@ from jun_commerce.domain.shared import (
 from jun_commerce.domain.supply_chain import (
     ArrivalTracking,
     CheckpointStatus,
+    DecisionExplanation,
     PurchasePlan,
     RunCheckpoint,
     render_deterministic_explanation,
@@ -86,6 +87,7 @@ def test_acc_018_replay_and_rollback() -> None:
     assert control.evaluate(DRAFT).risk_level is RiskLevel.LOW
     assert control.register_policy(V2, actor_role=Role.ADMIN, activate=True) is V2
     assert control.evaluate(DRAFT).risk_level is RiskLevel.MEDIUM
+    assert control.replay(DRAFT, "v2").outcome is PolicyOutcome.DENY
     control.set_autonomy_level(AutonomyLevel.AUTONOMOUS, actor_role=Role.PLANNER)
     versions = control.policy_registry.list_versions()
     assert versions == ("v1", "v2")
@@ -96,7 +98,7 @@ def test_acc_018_replay_and_rollback() -> None:
         ("v1", RiskLevel.LOW, PolicyOutcome.AUTO),
         ("v2", RiskLevel.MEDIUM, PolicyOutcome.APPROVAL),
     ]
-    assert control.replay(DRAFT, "v2").outcome is PolicyOutcome.DENY
+    assert control.replay(DRAFT, "v2") == control.replay(DRAFT) == results[1]
     for invalid in ((), ("v1", "unknown")):
         with pytest.raises(PolicyNotFoundError):
             control.replay_across_versions(DRAFT, invalid)
@@ -163,6 +165,20 @@ def test_replenishment_and_stop() -> None:
             calculation=None,
             stop_reason=StopReason.MISSING_SALES,
         )
+    )
+    with_token = render_deterministic_explanation(
+        replace(
+            decision,
+            sku_key="SKU-OK",
+            status=ReplenishmentStatus.STOP,
+            calculation=None,
+            stop_reason=StopReason.MISSING_SALES,
+        )
+    )
+    assert verify_explanation_grounding(with_token.summary, with_token) == (True, None)
+    assert verify_explanation_grounding(with_token.summary + "状态 ok", with_token) == (
+        False,
+        "contradictory_conclusion",
     )
     assert "建议补货数量" not in stopped.summary
     assert verify_explanation_grounding(stopped.summary, stopped) == (True, None)
@@ -309,19 +325,25 @@ def test_service_explanation_recovery(service: SupplyChainService) -> None:
     valid = "本次" + det.summary
     stub = StubLLMAdapter(
         responses=[
+            " ",
+            det.summary + "最终改用备选供应商。",
             det.summary.replace("600", "999"),
             det.summary.replace("123.45", "123.46"),
-            " ",
             f"  {valid}  ",
         ]
     )
     service.llm = stub
-    for reason in ("missing_grounded_fact", "missing_grounded_fact", "empty_explanation"):
+    for reason in (
+        "empty_explanation",
+        "unsupported_claim",
+        "missing_grounded_fact",
+        "missing_grounded_fact",
+    ):
         assert service.explain_decision(plan) == replace(
             det, used_fallback=True, fallback_reason=reason
         )
     assert service.explain_decision(plan) == replace(det, summary=valid, used_llm=True)
-    assert len(stub.calls) == 4
+    assert len(stub.calls) == 5
     assert all(c.temperature == 0 and c.messages[-1].content == det.summary for c in stub.calls)
     assert service.control_plane.ledger.query() == []
     assert service.policy_registry.active.version == "v1"
@@ -391,3 +413,95 @@ def test_shared_ledger_lock(service: SupplyChainService) -> None:
     assert control.autonomy_level is AutonomyLevel.AUTONOMOUS
     assert control.policy_registry.active.version == "v1"
     dashboard()
+
+
+def test_assisted_override_replay_preserves_historical_thresholds() -> None:
+    control = plane()
+    control.register_policy(
+        replace(V2, autonomy_level=AutonomyLevel.SEMI_AUTO), actor_role=Role.ADMIN, activate=True
+    )
+    control.set_autonomy_level(AutonomyLevel.ASSISTED, actor_role=Role.ADMIN)
+    assert control.replay(DRAFT).outcome is PolicyOutcome.DENY
+    active = control.replay(DRAFT, "v2")
+    assert (active.risk_level, active.outcome) == (RiskLevel.MEDIUM, PolicyOutcome.DENY)
+    old = control.replay(DRAFT, "v1")
+    assert (old.risk_level, old.outcome) == (RiskLevel.LOW, PolicyOutcome.APPROVAL)
+    assert control.ledger.query() == []
+
+
+@pytest.mark.parametrize(
+    ("status", "stage", "claim"),
+    [
+        (CheckpointStatus.STOPPED, "planning", "COMPLETED"),
+        (CheckpointStatus.COMPLETED, "tracking", "STOPPED"),
+        (CheckpointStatus.REJECTED, "approval", "APPROVED"),
+        (CheckpointStatus.COMPLETED, "APPROVED", "REJECTED"),
+        (CheckpointStatus.FAILED, "submission", "状态正常"),
+        (CheckpointStatus.PENDING_APPROVAL, "approval", "已批准，可以采购。"),
+        (CheckpointStatus.PENDING_APPROVAL, "approval", "审批通过"),
+        (CheckpointStatus.PENDING_APPROVAL, "approval", "无需审批"),
+        (CheckpointStatus.PENDING_APPROVAL, "approval", "EXECUTED"),
+        (CheckpointStatus.COMPLETED, "tracking", "尚未批准"),
+        (CheckpointStatus.COMPLETED, "tracking", "awaiting_approval"),
+        (CheckpointStatus.COMPLETED, "tracking", "draft"),
+    ],
+)
+def test_checkpoint_contradiction(status: CheckpointStatus, stage: str, claim: str) -> None:
+    checkpoint = RunCheckpoint("run", "sku", DAY, "key", status, Role.PLANNER, stage=stage)
+    det = render_deterministic_explanation(checkpoint)
+    assert verify_explanation_grounding(det.summary, det) == (True, None)
+    assert verify_explanation_grounding(det.summary + claim, det) == (
+        False,
+        "contradictory_conclusion",
+    )
+
+
+def test_replenishment_numbers_must_stay_with_their_labels(service: SupplyChainService) -> None:
+    calc = ReplenishmentCalculation(
+        Decimal(23), DAY, Decimal(230), 0, Decimal(230), 240, DRAFT.amount
+    )
+    decision = ReplenishmentDecision("A", DAY, "k", ReplenishmentStatus.OK, None, calc, None)
+    det = render_deterministic_explanation(decision)
+    original = "净缺口 230，建议补货数量 240"
+    valid = det.summary.replace(original, "净缺口为230，建议补货数量：240")
+    assert verify_explanation_grounding(valid, det) == (True, None)
+    swapped = det.summary.replace(original, "建议补货数量 230，净缺口 240")
+    assert verify_explanation_grounding(swapped, det) == (False, "numeric_mismatch")
+    for candidate in (
+        det.summary,
+        "本次" + det.summary,
+        "本次补货结果如下。" + det.summary,
+        f"  {valid}  ",
+    ):
+        service.llm = StubLLMAdapter(responses=[candidate])
+        assert service.explain_decision(decision) == replace(
+            det, summary=candidate.strip(), used_llm=True
+        )
+
+
+def test_literal_supplier_fields(service: SupplyChainService) -> None:
+    plan = PurchasePlan(
+        "SKU-OK",
+        12,
+        "S1",
+        "甲厂，approved 2, missing_sales",
+        DRAFT.amount,
+        7,
+        "合规",
+        ("S2", "S 3"),
+    )
+    det = service.explain_decision(plan)
+    assert not det.used_llm and not det.used_fallback
+    for text in (det.summary, "本次采购计划如下，" + det.summary):
+        service.llm = StubLLMAdapter(responses=[text])
+        assert service.explain_decision(plan) == replace(det, summary=text, used_llm=True)
+
+
+def test_manual_explanation_covers_entire_text() -> None:
+    det = DecisionExplanation(
+        "replenishment", "A", "净缺口 230，建议补货数量 240。", ("230", "240")
+    )
+    for text in ("净缺口为230，建议补货数量：240", "说明如下：\n净缺口=230；建议补货数量是240."):
+        assert verify_explanation_grounding(text, det) == (True, None)
+    for text in ("净缺口非230，建议补货数量：240", "净缺口为230，建议补货数量：240箱"):
+        assert not verify_explanation_grounding(text, det)[0]
