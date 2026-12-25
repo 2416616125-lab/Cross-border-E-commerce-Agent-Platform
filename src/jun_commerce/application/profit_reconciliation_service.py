@@ -1,27 +1,39 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import date
 
 from jun_commerce.domain.profit_reconciliation import (
+    CaliberPenetrationReport,
     CaliberSummary,
     DiscrepancyItem,
     DiscrepancyStatus,
     ExchangeRateRepository,
+    FeeDisputeInput,
+    FeeDisputeResult,
     MatchRecord,
+    MultiSkuProfitSummary,
     OrderEconomicRecord,
     OrderEconomicsRepository,
     ProfitBridgeResult,
     ReconciliationFeeRatePort,
+    RefundCostReversalInput,
+    RefundCostReversalResult,
+    SensitivityScenario,
     SettlementRepository,
+    analyze_caliber_penetration,
     build_discrepancy_table,
+    compare_single_factor_sensitivities,
+    compute_multi_sku_contribution,
     compute_profit_bridge,
+    evaluate_fee_dispute,
+    evaluate_refund_cost_reversal,
     match_reconciliation_lines,
     rank_discrepancies,
     summarize_four_calibers,
 )
-from jun_commerce.domain.shared import RateConverter, StopReason
+from jun_commerce.domain.shared import Money, RateConverter, StopReason
 
 
 @dataclass(frozen=True)
@@ -96,3 +108,44 @@ class ProfitReconciliationService:
                 i.next_evidence.startswith(StopReason.MISSING_FEE_RATE.value) for i in items
             ),
         )
+
+    def _order_records(self, order_nos: Sequence[str]) -> tuple[OrderEconomicRecord, ...]:
+        records: list[OrderEconomicRecord] = []
+        for order_no in dict.fromkeys(order_nos):
+            lines = self.order_repo.by_order_no(order_no)
+            if not lines:
+                raise ValueError("所选订单缺少经济明细")
+            records.extend(lines)
+        return tuple(records)
+
+    def compute_multi_sku_profit(self, order_nos: Sequence[str]) -> MultiSkuProfitSummary:
+        return compute_multi_sku_contribution(
+            tuple(self._bridge(r) for r in self._order_records(order_nos))
+        )
+
+    def analyze_order_caliber_penetration(
+        self, order_nos: Sequence[str] | None = None
+    ) -> CaliberPenetrationReport:
+        return analyze_caliber_penetration(self._order_records(order_nos or ()))
+
+    def evaluate_dispute(self, item: FeeDisputeInput) -> FeeDisputeResult:
+        version = item.fee_schedule_version
+        if (
+            self.fee_rate_port is not None
+            and version
+            and version.strip()
+            and item.actual_amount != item.expected_amount
+            and not self.fee_rate_port.is_valid(version, item.transaction_date)
+        ):
+            item = replace(item, fee_schedule_version=None)
+        return evaluate_fee_dispute(item)
+
+    def evaluate_refund_reversal(self, item: RefundCostReversalInput) -> RefundCostReversalResult:
+        return evaluate_refund_cost_reversal(item)
+
+    def analyze_order_sensitivity(
+        self, order_no: str, delta: Money
+    ) -> tuple[SensitivityScenario, ...]:
+        bridges = self.compute_order_profit_bridge(order_no)
+        baseline = bridges[0] if len(bridges) == 1 else compute_multi_sku_contribution(bridges)
+        return compare_single_factor_sensitivities(baseline, delta)

@@ -25,6 +25,21 @@ from .models import (
     ReconciliationLine,
     SignSemantics,
 )
+from .p1_analysis import (
+    CostReversalDecision,
+    FeeDisputeInput,
+    FeeDisputeResult,
+    FeeDisputeStatus,
+    RefundCostReversalInput,
+    RefundCostReversalResult,
+    RefundDisposalType,
+    SensitivityFactor,
+    SensitivityScenario,
+    compare_single_factor_sensitivities,
+    evaluate_fee_dispute,
+    evaluate_refund_cost_reversal,
+    run_single_factor_sensitivity,
+)
 from .ports import (
     ExchangeRateRepository,
     OrderEconomicsRepository,
@@ -34,6 +49,19 @@ from .ports import (
 from .reconciliation import build_discrepancy_table, match_reconciliation_lines, rank_discrepancies
 
 __all__ = [
+    "CostReversalDecision",
+    "FeeDisputeInput",
+    "FeeDisputeResult",
+    "FeeDisputeStatus",
+    "RefundCostReversalInput",
+    "RefundCostReversalResult",
+    "RefundDisposalType",
+    "SensitivityFactor",
+    "SensitivityScenario",
+    "compare_single_factor_sensitivities",
+    "evaluate_fee_dispute",
+    "evaluate_refund_cost_reversal",
+    "run_single_factor_sensitivity",
     "CaliberPenetrationReport",
     "MultiSkuProfitSummary",
     "analyze_caliber_penetration",

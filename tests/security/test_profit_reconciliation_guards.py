@@ -129,6 +129,11 @@ def test_read_only_service_api() -> None:
         "compute_order_profit_bridge",
         "summarize_order_calibers",
         "reconcile_period",
+        "compute_multi_sku_profit",
+        "analyze_order_caliber_penetration",
+        "evaluate_dispute",
+        "evaluate_refund_reversal",
+        "analyze_order_sensitivity",
     }
 
 
