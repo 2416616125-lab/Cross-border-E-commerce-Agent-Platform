@@ -40,6 +40,21 @@ from .p1_analysis import (
     evaluate_refund_cost_reversal,
     run_single_factor_sensitivity,
 )
+from .p2_governance import (
+    UNVERIFIED_CAUSAL_PHRASES,
+    EvidenceBackedHypothesisPack,
+    GroundedFinancialExplanation,
+    MonthEndAdjustment,
+    MonthEndAdjustmentType,
+    MonthEndRefreshResult,
+    ReportVersionSnapshot,
+    TestableHypothesis,
+    build_evidence_backed_hypotheses,
+    refresh_month_end_profit,
+    render_deterministic_financial_explanation,
+    sanitize_unverified_causal_claims,
+    verify_financial_explanation_grounding,
+)
 from .ports import (
     ExchangeRateRepository,
     OrderEconomicsRepository,
@@ -49,6 +64,19 @@ from .ports import (
 from .reconciliation import build_discrepancy_table, match_reconciliation_lines, rank_discrepancies
 
 __all__ = [
+    "EvidenceBackedHypothesisPack",
+    "GroundedFinancialExplanation",
+    "MonthEndAdjustment",
+    "MonthEndAdjustmentType",
+    "MonthEndRefreshResult",
+    "ReportVersionSnapshot",
+    "TestableHypothesis",
+    "UNVERIFIED_CAUSAL_PHRASES",
+    "build_evidence_backed_hypotheses",
+    "refresh_month_end_profit",
+    "render_deterministic_financial_explanation",
+    "sanitize_unverified_causal_claims",
+    "verify_financial_explanation_grounding",
     "CostReversalDecision",
     "FeeDisputeInput",
     "FeeDisputeResult",
