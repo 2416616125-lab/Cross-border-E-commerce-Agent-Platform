@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from threading import Event
 from unittest.mock import Mock, patch
 
@@ -8,6 +9,7 @@ import pytest
 
 from jun_commerce.application import SupplyChainService, supply_chain_service
 from jun_commerce.domain.shared import (
+    ActionIntent,
     ActionType,
     ApprovalState,
     AutonomyLevel,
@@ -30,15 +32,19 @@ from jun_commerce.domain.supply_chain import (
     PurchaseOrderStateError,
     PurchaseOrderStatus,
     SupplierCandidate,
+    render_deterministic_explanation,
     transition_purchase_order,
 )
 from jun_commerce.domain.supply_chain.models import (
     InventorySnapshot,
+    ReplenishmentCalculation,
+    ReplenishmentDecision,
     ReplenishmentRule,
     ReplenishmentStatus,
     SalesWindow,
 )
 from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories import (
     InMemoryDraftRepository,
     InMemoryInTransitRepository,
@@ -1308,3 +1314,48 @@ def test_http_erp_same_key_different_approved_orders_cannot_share_confirmation()
                 adapter.create_purchase_order(attempted)
         assert adapter.create_purchase_order(attempted) is done.erp_receipt
         lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("role", [Role.BUYER, Role.VIEWER, Role.FINANCE])
+def test_governance_configuration_requires_permission(role: Role) -> None:
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    svc.register_policy_version(PolicyVersion("v2"), actor_role=Role.ADMIN)
+    with pytest.raises(PermissionDenied):
+        svc.set_autonomy_level(AutonomyLevel.AUTONOMOUS, actor_role=role)
+    with pytest.raises(PermissionDenied):
+        svc.register_policy_version(PolicyVersion("v3"), actor_role=role, activate=True)
+    with pytest.raises(PermissionDenied):
+        svc.rollback_policy_version("v2", actor_role=role)
+    assert svc.policy_registry.list_versions() == ("v1", "v2")
+    assert svc.policy_registry.active.version == "v1"
+    assert svc.control_plane.autonomy_level is AutonomyLevel.SEMI_AUTO
+    assert svc.control_plane.ledger.query() == []
+
+
+def test_autonomy_cannot_bypass_payment_or_irreversible_po_guards() -> None:
+    svc = make_service(AutonomyLevel.ASSISTED)
+    svc.set_autonomy_level(AutonomyLevel.AUTONOMOUS, actor_role=Role.ADMIN)
+    payment = ActionIntent("i", ActionType.PAYMENT, "A", PRICE, True, "key", Role.BUYER)
+    po = replace(payment, action_type=ActionType.PURCHASE_ORDER, reversibility=False)
+    assert svc.control_plane.evaluate(payment).outcome is PolicyOutcome.DENY
+    assert svc.control_plane.evaluate(po).outcome is PolicyOutcome.APPROVAL
+
+
+def test_explanation_rejects_quantity_change_and_hidden_stop() -> None:
+    svc = make_service()
+    calc = ReplenishmentCalculation(Decimal(60), DAY, Decimal(600), 0, Decimal(599), 600, PRICE)
+    decision = ReplenishmentDecision("A", DAY, "k", ReplenishmentStatus.OK, None, calc, None)
+    stopped = replace(
+        decision,
+        status=ReplenishmentStatus.STOP,
+        calculation=None,
+        stop_reason=StopReason.MISSING_SALES,
+    )
+    for target, fact, replacement in ((decision, "600", "999"), (stopped, "missing_sales", "")):
+        det = render_deterministic_explanation(target)
+        assert fact in det.summary
+        svc.llm = StubLLMAdapter(det.summary.replace(fact, replacement))
+        assert svc.explain_decision(target) == replace(
+            det, used_fallback=True, fallback_reason="missing_grounded_fact"
+        )
+    assert svc.control_plane.ledger.query() == []

@@ -1,9 +1,12 @@
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from threading import Barrier, Thread
+from unittest.mock import Mock, patch
 
 import pytest
 
+from jun_commerce.application import SupplyChainService, supply_chain_service
 from jun_commerce.domain.shared import (
     ActionIntent,
     ActionType,
@@ -32,6 +35,7 @@ from jun_commerce.domain.supply_chain.models import (
     ReplenishmentDecision,
     ReplenishmentStatus,
 )
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 
 DAY = date(2026, 6, 1)
 NOW = datetime(2026, 6, 1, tzinfo=UTC)
@@ -211,3 +215,179 @@ def test_run_checkpoint() -> None:
     assert not verify_explanation_grounding(result.summary.replace("scheduled", "arrived"), result)[
         0
     ]
+
+
+@pytest.fixture
+def service() -> SupplyChainService:
+    control = plane()
+    return SupplyChainService(
+        sales_repo=Mock(),
+        inventory_repo=Mock(),
+        in_transit_repo=Mock(),
+        rule_repo=Mock(),
+        draft_repo=Mock(),
+        po_repo=Mock(),
+        erp_port=Mock(),
+        control_plane=control,
+        policy_registry=control.policy_registry,
+    )
+
+
+def test_service_acc_018_shared_policy_history(service: SupplyChainService) -> None:
+    peer = replace(service)
+    control = service.control_plane
+    peer._evaluate(DRAFT, now=NOW)
+    original = control.ledger.query()[0]
+    assert service.register_policy_version(V2, actor_role=Role.ADMIN, activate=True) is V2
+    assert peer._evaluate(DRAFT, now=NOW).risk_level is RiskLevel.MEDIUM
+    history = control.ledger.query()
+    approvals = control._approvals.copy()
+    assert history[0] == original
+    assert [r.policy_version for r in history] == ["v1", "v2"]
+    for _ in range(2):
+        level = AutonomyLevel.AUTONOMOUS
+        assert service.set_autonomy_level(level, actor_role=Role.PLANNER) is level
+        results = peer.replay_policy_versions(DRAFT, ["v1", "v2"], actor_role=Role.VIEWER)
+        assert [(r.risk_level, r.outcome) for r in results] == [
+            (RiskLevel.LOW, PolicyOutcome.AUTO),
+            (RiskLevel.MEDIUM, PolicyOutcome.APPROVAL),
+        ]
+        assert control.policy_registry.active is V2
+    for _ in range(2):
+        assert service.rollback_policy_version("v1", actor_role=Role.ADMIN).version == "v1"
+        assert peer.policy_registry.active.version == "v1"
+    with pytest.raises(ValueError, match="^duplicate policy version$"):
+        peer.register_policy_version(V2, actor_role=Role.ADMIN, activate=True)
+    assert control.ledger.query() == history
+    assert control._approvals == approvals
+    assert peer._evaluate(DRAFT, now=NOW).outcome is PolicyOutcome.AUTO
+    assert control.ledger.query()[:2] == history
+
+
+def test_service_acc_019_snapshot_and_recovery(service: SupplyChainService) -> None:
+    service._evaluate(DRAFT, now=NOW)
+    first = service.control_plane.ledger.query()[0]
+    later = NOW + timedelta(days=1)
+    service.register_policy_version(V2, actor_role=Role.ADMIN, activate=True)
+    service._evaluate(replace(DRAFT, object_ref="other"), now=later)
+    before = service.query_audit_dashboard(actor_role=Role.FINANCE)
+    assert before.by_policy_version == (("v1", 1), ("v2", 1))
+    assert before.by_risk_level == (("low", 1), ("medium", 1))
+    assert before.by_outcome == (("approval", 1), ("deny", 1))
+    with pytest.raises(PolicyNotFoundError):
+        service.rollback_policy_version("unknown", actor_role=Role.ADMIN)
+    with pytest.raises(PolicyNotFoundError):
+        service.replay_policy_versions(DRAFT, ["v1", "unknown"], actor_role=Role.BUYER)
+    with pytest.raises(ValueError):
+        service.query_audit_dashboard(actor_role=Role.VIEWER, start_at=later, end_at=NOW)
+    assert service.policy_registry.active is V2
+    assert service.query_audit_dashboard(actor_role=Role.VIEWER) == before
+    report = service.query_audit_dashboard(
+        actor_role=Role.VIEWER,
+        action_type=ActionType.DRAFT,
+        risk_level=RiskLevel.LOW,
+        outcome=PolicyOutcome.APPROVAL,
+        object_ref="sku",
+        policy_version="v1",
+        start_at=NOW,
+        end_at=NOW,
+    )
+    assert report.records == (first,)
+    assert report.by_outcome == (("approval", 1),)
+
+
+def test_service_explanation_recovery(service: SupplyChainService) -> None:
+    plan = PurchasePlan("SKU-A", 600, "S1", "甲厂", DRAFT.amount, 7, "合规")
+    det = render_deterministic_explanation(plan)
+    assert service.explain_decision(plan) == det
+    failing = Mock()
+    failing.complete.side_effect = TimeoutError
+    service.llm = failing
+    assert service.explain_decision(plan) == replace(
+        det, used_fallback=True, fallback_reason="llm_error"
+    )
+    valid = "本次" + det.summary
+    stub = StubLLMAdapter(
+        responses=[
+            det.summary.replace("600", "999"),
+            det.summary.replace("123.45", "123.46"),
+            " ",
+            f"  {valid}  ",
+        ]
+    )
+    service.llm = stub
+    for reason in ("missing_grounded_fact", "missing_grounded_fact", "empty_explanation"):
+        assert service.explain_decision(plan) == replace(
+            det, used_fallback=True, fallback_reason=reason
+        )
+    assert service.explain_decision(plan) == replace(det, summary=valid, used_llm=True)
+    assert len(stub.calls) == 4
+    assert all(c.temperature == 0 and c.messages[-1].content == det.summary for c in stub.calls)
+    assert service.control_plane.ledger.query() == []
+    assert service.policy_registry.active.version == "v1"
+
+
+def test_service_requires_control_and_read_permission(service: SupplyChainService) -> None:
+    with pytest.raises(ValueError, match="ControlPlane"):
+        replace(service, control_plane=None)
+    with pytest.raises(PermissionDenied):
+        service.query_audit_dashboard(actor_role=None)
+    with pytest.raises(PermissionDenied):
+        service.replay_policy_versions(DRAFT, ["v1"], actor_role=None)
+    with pytest.raises(PermissionDenied):
+        service.explain_decision(Mock(), actor_role=None)
+
+
+def test_shared_ledger_lock(service: SupplyChainService) -> None:
+    peer = replace(service)
+    service._evaluate(DRAFT, now=NOW)
+    before = service.query_audit_dashboard(actor_role=Role.VIEWER)
+    control = service.control_plane
+    lock = supply_chain_service._key_lock(control, "ledger")
+    barrier = Barrier(4, timeout=5)
+    errors = []
+
+    def writer() -> None:
+        service.rollback_policy_version("v1", actor_role=Role.ADMIN)
+
+    def switch() -> None:
+        service.set_autonomy_level(AutonomyLevel.AUTONOMOUS, actor_role=Role.PLANNER)
+
+    def dashboard() -> None:
+        assert peer.query_audit_dashboard(actor_role=Role.VIEWER) == before
+
+    def replay() -> None:
+        results = peer.replay_policy_versions(DRAFT, ["v1", "v2"], actor_role=Role.VIEWER)
+        assert tuple(r.outcome for r in results) in (
+            (PolicyOutcome.DENY, PolicyOutcome.DENY),
+            (PolicyOutcome.APPROVAL, PolicyOutcome.APPROVAL),
+            (PolicyOutcome.AUTO, PolicyOutcome.APPROVAL),
+        )
+
+    def run(operation):
+        try:
+            barrier.wait()
+            operation()
+        except Exception as exc:
+            errors.append(exc)
+
+    with patch.object(
+        supply_chain_service, "_key_lock", wraps=supply_chain_service._key_lock
+    ) as get:
+        service.register_policy_version(V2, actor_role=Role.ADMIN, activate=True)
+        threads = [
+            Thread(target=run, args=(op,), daemon=True)
+            for op in (writer, switch, dashboard, replay)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        assert not errors
+        assert get.call_count == 5
+        assert all(c.args == (control, "ledger") for c in get.call_args_list)
+    assert not lock.locked()
+    assert control.autonomy_level is AutonomyLevel.AUTONOMOUS
+    assert control.policy_registry.active.version == "v1"
+    dashboard()
