@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from jun_commerce.domain.profit_reconciliation import (
@@ -9,10 +9,14 @@ from jun_commerce.domain.profit_reconciliation import (
     CaliberSummary,
     DiscrepancyItem,
     DiscrepancyStatus,
+    EvidenceBackedHypothesisPack,
     ExchangeRateRepository,
     FeeDisputeInput,
     FeeDisputeResult,
+    GroundedFinancialExplanation,
     MatchRecord,
+    MonthEndAdjustment,
+    MonthEndRefreshResult,
     MultiSkuProfitSummary,
     OrderEconomicRecord,
     OrderEconomicsRepository,
@@ -20,10 +24,12 @@ from jun_commerce.domain.profit_reconciliation import (
     ReconciliationFeeRatePort,
     RefundCostReversalInput,
     RefundCostReversalResult,
+    ReportVersionSnapshot,
     SensitivityScenario,
     SettlementRepository,
     analyze_caliber_penetration,
     build_discrepancy_table,
+    build_evidence_backed_hypotheses,
     compare_single_factor_sensitivities,
     compute_multi_sku_contribution,
     compute_profit_bridge,
@@ -31,10 +37,21 @@ from jun_commerce.domain.profit_reconciliation import (
     evaluate_refund_cost_reversal,
     match_reconciliation_lines,
     rank_discrepancies,
+    refresh_month_end_profit,
+    render_deterministic_financial_explanation,
+    sanitize_unverified_causal_claims,
     summarize_four_calibers,
+    verify_financial_explanation_grounding,
 )
 from jun_commerce.domain.profit_reconciliation.ports import DisputeScopePort
-from jun_commerce.domain.shared import Money, RateConverter, StopReason
+from jun_commerce.domain.shared import (
+    ExchangeRate,
+    LLMMessage,
+    LLMPort,
+    Money,
+    RateConverter,
+    StopReason,
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +64,7 @@ class ReconciliationReport:
     row_expansion_count: int
     pending_verification_count: int
     missing_fee_rate_count: int
+    fx_rate: ExchangeRate | None = None
 
 
 @dataclass(frozen=True)
@@ -56,6 +74,7 @@ class ProfitReconciliationService:
     fx_repo: ExchangeRateRepository
     fee_rate_port: ReconciliationFeeRatePort | None = None
     converter: RateConverter | None = None
+    llm: LLMPort | None = None
 
     def _bridge(self, record: OrderEconomicRecord) -> ProfitBridgeResult:
         fallback = None
@@ -101,6 +120,7 @@ class ProfitReconciliationService:
             as_of=as_of,
             matches=matches,
             discrepancies=rank_discrepancies(items, fx_rate=fx),
+            fx_rate=fx,
             row_expansion_count=sum(m.row_expansion_flag for m in matches),
             pending_verification_count=sum(
                 i.status is DiscrepancyStatus.PENDING_VERIFICATION for i in items
@@ -164,3 +184,78 @@ class ProfitReconciliationService:
         bridges = self.compute_order_profit_bridge(order_no)
         baseline = bridges[0] if len(bridges) == 1 else compute_multi_sku_contribution(bridges)
         return compare_single_factor_sensitivities(baseline, delta)
+
+    def refresh_month_end_report(
+        self,
+        *,
+        prior: ReportVersionSnapshot,
+        adjustments: Sequence[MonthEndAdjustment],
+        new_caliber_version: str,
+        new_as_of: date,
+    ) -> MonthEndRefreshResult:
+        return refresh_month_end_profit(
+            prior, adjustments, new_caliber_version=new_caliber_version, new_as_of=new_as_of
+        )
+
+    def explain_financial_result(
+        self,
+        *,
+        order_nos: Sequence[str],
+        period: str | None = None,
+        store_id: str | None = None,
+        as_of: date | None = None,
+        evidence_refs: Sequence[str] = (),
+        candidate_text: str | None = None,
+    ) -> GroundedFinancialExplanation:
+        bridges = tuple(self._bridge(r) for r in self._order_records(order_nos))
+        bridge = bridges[0] if len(bridges) == 1 else compute_multi_sku_contribution(bridges)
+        discrepancies: tuple[DiscrepancyItem, ...] = ()
+        if period is not None and store_id is not None and as_of is not None:
+            discrepancies = self.reconcile_period(period, store_id, as_of=as_of).discrepancies
+        det = render_deterministic_financial_explanation(
+            bridge=bridge, discrepancies=discrepancies, evidence_refs=evidence_refs
+        )
+        from_llm = candidate_text is None
+        if candidate_text is None:
+            if self.llm is None:
+                return det
+            try:
+                candidate_text = self.llm.complete(
+                    (
+                        LLMMessage(
+                            "system", "仅润色财务解释，保留全部字段、顺序和原值，禁止新增结论。"
+                        ),
+                        LLMMessage("user", det.summary),
+                    ),
+                    temperature=0.0,
+                ).content
+            except Exception:
+                return replace(det, used_fallback=True, fallback_reason="llm_error")
+
+        _, flags = sanitize_unverified_causal_claims(candidate_text)
+        valid, reason = verify_financial_explanation_grounding(candidate_text, det)
+        if not valid:
+            return replace(
+                det, used_fallback=True, fallback_reason=reason, flagged_causal_phrases=flags
+            )
+        return replace(det, summary=candidate_text.strip(), used_llm=from_llm)
+
+    def propose_discrepancy_hypotheses(
+        self,
+        period: str,
+        store_id: str,
+        *,
+        as_of: date,
+        resolution_deadlines: Mapping[str, date] | None = None,
+        finance_owner: str = "财务负责人",
+    ) -> EvidenceBackedHypothesisPack:
+        report = self.reconcile_period(
+            period, store_id, as_of=as_of, resolution_deadlines=resolution_deadlines
+        )
+        return build_evidence_backed_hypotheses(
+            subject_id=f"{store_id}:{period}",
+            as_of=as_of,
+            discrepancies=report.discrepancies,
+            fx_rate=report.fx_rate,
+            finance_owner=finance_owner,
+        )

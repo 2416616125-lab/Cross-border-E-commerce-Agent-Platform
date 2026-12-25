@@ -3,7 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date
 from unittest import TestCase
+from unittest.mock import patch
 
+from jun_commerce.application import ProfitReconciliationService
 from jun_commerce.domain.profit_reconciliation import (
     DiscrepancyItem,
     DiscrepancyStatus,
@@ -21,6 +23,13 @@ from jun_commerce.domain.profit_reconciliation import (
     verify_financial_explanation_grounding,
 )
 from jun_commerce.domain.shared import CurrencyMismatchError, Money
+from jun_commerce.infrastructure.llm import StubLLMAdapter
+from jun_commerce.infrastructure.repositories import (
+    InMemoryExchangeRateRepository,
+    InMemoryOrderEconomicsRepository,
+    InMemorySettlementRepository,
+    load_reconciliation_cases,
+)
 
 DAY = date(2026, 1, 1)
 END = date(2026, 1, 31)
@@ -221,3 +230,101 @@ class TestHypotheses(TestCase):
         ):
             with self.assertRaises(ValueError):
                 replace(pack, **{key: not getattr(pack, key)})
+
+
+class TestProfitGovernanceService(TestCase):
+    def setUp(self):
+        self.service = ProfitReconciliationService(
+            InMemoryOrderEconomicsRepository([ORDER]),
+            InMemorySettlementRepository(),
+            InMemoryExchangeRateRepository(),
+        )
+
+    def test_refresh_keeps_history(self):
+        result = self.service.refresh_month_end_report(
+            prior=PRIOR, adjustments=[REFUND], new_caliber_version="v2", new_as_of=END
+        )
+        self.assertIs(result.prior_snapshot, PRIOR)
+        self.assertEqual(
+            result.refreshed_snapshot,
+            replace(
+                PRIOR,
+                caliber_version="v2",
+                as_of=END,
+                contribution_profit=usd(29877),
+                note=result.change_summary,
+            ),
+        )
+
+    def test_single_and_multi_line_baselines(self):
+        det = self.service.explain_financial_result(order_nos=["O1"], evidence_refs=["流水"])
+        self.assertEqual(
+            det, render_deterministic_financial_explanation(bridge=BRIDGE, evidence_refs=["流水"])
+        )
+        for number in ("O1", "O2"):
+            other = replace(ORDER, order_no=number, sku_key="K2")
+            service = replace(
+                self.service, order_repo=InMemoryOrderEconomicsRepository([ORDER, other])
+            )
+            result = service.explain_financial_result(order_nos=["O1", number])
+            self.assertEqual(result.subject_id, "multi_sku")
+            self.assertIn("贡献利润：600.00 USD", result.summary)
+
+    def test_draft_priority_and_recovery(self):
+        det = self.service.explain_financial_result(order_nos=["O1"])
+        good = " 本次财务分析如下。" + det.summary.replace("：", "为") + " "
+        bad = det.summary.replace("300.00 USD", "999.00 USD")
+        llm = StubLLMAdapter(responses=[bad, det.summary + "由于平台错误", good])
+        service = replace(self.service, llm=llm)
+        for draft in (good, bad):
+            result = service.explain_financial_result(order_nos=["O1"], candidate_text=draft)
+            self.assertEqual(result.summary, good.strip() if draft == good else det.summary)
+            self.assertEqual(result.used_fallback, draft == bad)
+            self.assertFalse(result.used_llm)
+        self.assertFalse(llm.calls)
+        with patch.object(llm, "complete", side_effect=RuntimeError):
+            failed = service.explain_financial_result(order_nos=["O1"])
+            self.assertEqual(failed, replace(det, used_fallback=True, fallback_reason="llm_error"))
+        for reason in ("missing_grounded_fact", "unverified_causal_claim"):
+            result = service.explain_financial_result(order_nos=["O1"])
+            self.assertEqual(result.summary, det.summary)
+            self.assertTrue(result.used_fallback)
+            self.assertEqual(result.fallback_reason, reason)
+        recovered = service.explain_financial_result(order_nos=["O1"])
+        self.assertEqual(recovered, replace(det, summary=good.strip(), used_llm=True))
+        self.assertEqual([call.temperature for call in llm.calls], [0.0] * 3)
+
+    def test_period_evidence_and_ranked_hypotheses(self):
+        case = load_reconciliation_cases()["acc_041_missing_fee_rate_pending"]
+        batch = (case.period, case.store_id)
+        lines = [
+            replace(
+                case.expected_lines[0],
+                order_no=key,
+                record_id=key,
+                amount=usd(amount),
+                currency="USD",
+            )
+            for key, amount in (("small", 100), ("large", 500))
+        ]
+        service = replace(
+            self.service, settlement_repo=InMemorySettlementRepository({batch: lines})
+        )
+        report = service.reconcile_period(*batch, as_of=case.as_of)
+        result = service.explain_financial_result(
+            order_nos=["O1"], period=case.period, store_id=case.store_id, as_of=case.as_of
+        )
+        self.assertEqual(
+            result,
+            render_deterministic_financial_explanation(
+                bridge=BRIDGE, discrepancies=report.discrepancies
+            ),
+        )
+        pack = service.propose_discrepancy_hypotheses(
+            *batch, as_of=case.as_of, finance_owner="复核员"
+        )
+        self.assertEqual(pack.subject_id, f"{case.store_id}:{case.period}")
+        self.assertEqual([h.impact_amount for h in pack.hypotheses], [usd(500), usd(100)])
+        for hypothesis, item in zip(pack.hypotheses, report.discrepancies, strict=True):
+            self.assertIn(item.next_evidence, hypothesis.evidence_checklist)
+            self.assertEqual(hypothesis.finance_owner, "复核员")
