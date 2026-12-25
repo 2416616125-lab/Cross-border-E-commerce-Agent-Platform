@@ -6,6 +6,7 @@ from .golden_loader import (
     load_golden_fee_schedules,
     load_golden_research_provider,
     load_golden_research_scenarios,
+    load_p1_data,
 )
 from .in_memory import InMemoryResearchDataProvider
 from .parsers import (
@@ -19,6 +20,7 @@ from .parsers import (
 )
 
 __all__ = [
+    "load_p1_data",
     "DEFAULT_PRODUCT_RESEARCH_GOLDEN_DIR",
     "GoldenProfitCase",
     "GoldenResearchScenarios",

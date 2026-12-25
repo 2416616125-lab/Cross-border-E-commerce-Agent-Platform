@@ -629,3 +629,289 @@ class ResearchResponse:
     answer: str = ""
     fallback_from: ResearchIntent | None = None
     fallback_reason: str | None = None
+
+
+def _required(*values: str) -> None:
+    if any(not isinstance(v, str) or not v.strip() for v in values):
+        raise ValueError("nonempty text required")
+
+
+def _price(value: Money, currency: str | None = None) -> None:
+    check_money(value, currency)
+    check_count(value.cents)
+
+
+def _items_of(values: tuple[T, ...], kind: type[T]) -> None:
+    if not isinstance(values, tuple) or any(not isinstance(v, kind) for v in values):
+        raise TypeError("typed tuple required")
+    if kind is str:
+        for value in values:
+            if isinstance(value, str):
+                _required(value)
+
+
+@dataclass(frozen=True)
+class CategoryNode:
+    node_id: str
+    name: str
+    level: int
+    bsr_baseline: int
+    estimated_size: int
+    children: tuple[CategoryNode, ...] = ()
+
+    def __post_init__(self) -> None:
+        _required(self.node_id, self.name)
+        for n in (self.level, self.bsr_baseline, self.estimated_size):
+            check_count(n)
+        _items_of(self.children, CategoryNode)
+        if any(c.level != self.level + 1 for c in self.children):
+            raise ValueError("invalid category level")
+
+
+@dataclass(frozen=True)
+class CategoryTreeAnalysis:
+    root_query: str | None
+    max_depth: int
+    nodes: tuple[CategoryNode, ...]
+    is_estimated: bool = True
+
+    def __post_init__(self) -> None:
+        if self.root_query is not None:
+            _required(self.root_query)
+        check_count(self.max_depth, 1)
+        _items_of(self.nodes, CategoryNode)
+        if self.is_estimated is not True:
+            raise ValueError("estimated category data required")
+
+
+@dataclass(frozen=True)
+class ReviewSample:
+    asin: str
+    rating: Decimal
+    text: str
+    marketplace: Marketplace
+
+    def __post_init__(self) -> None:
+        _required(self.asin, self.text)
+        _decimal(self.rating, 5)
+        if self.rating < 1 or self.rating != int(self.rating):
+            raise ValueError("whole stars from 1 to 5 required")
+        if not isinstance(self.marketplace, Marketplace):
+            raise TypeError("marketplace required")
+
+
+@dataclass(frozen=True)
+class ReviewAnalysis:
+    asins: tuple[str, ...]
+    total_reviews: int
+    average_rating: Decimal | None
+    rating_distribution: Mapping[int, int]
+    positive_ratio: Decimal | None
+    neutral_ratio: Decimal | None
+    negative_ratio: Decimal | None
+    praise_points: tuple[str, ...]
+    pain_points: tuple[str, ...]
+    improvement_suggestions: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for values in (
+            self.asins,
+            self.praise_points,
+            self.pain_points,
+            self.improvement_suggestions,
+        ):
+            _items_of(values, str)
+        check_count(self.total_reviews)
+        counts = self.rating_distribution
+        for star, count in counts.items():
+            check_count(star, 1)
+            check_count(count)
+        if set(counts) != set(range(1, 6)) or sum(counts.values()) != self.total_reviews:
+            raise ValueError("invalid rating distribution")
+        object.__setattr__(self, "rating_distribution", _Snapshot(tuple(counts.items())))
+        for value in (
+            self.positive_ratio,
+            self.neutral_ratio,
+            self.negative_ratio,
+            self.average_rating,
+        ):
+            if (value is None) != (self.total_reviews == 0):
+                raise ValueError("missing or unexpected review statistic")
+        if self.average_rating is not None:
+            _decimal(self.average_rating, 5)
+            if self.average_rating < 1:
+                raise ValueError("invalid average")
+        for ratio in (self.positive_ratio, self.neutral_ratio, self.negative_ratio):
+            if ratio is not None:
+                _decimal(ratio, 1)
+
+
+class KeywordCompetition(str, Enum):  # noqa: UP042
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+@dataclass(frozen=True)
+class KeywordTemplate:
+    text: str
+    search_volume: int
+    suggested_cpc: Money
+
+    def __post_init__(self) -> None:
+        _required(self.text)
+        check_count(self.search_volume)
+        _price(self.suggested_cpc)
+
+
+@dataclass(frozen=True)
+class KeywordMetric:
+    keyword: str
+    word_count: int
+    search_volume: int
+    competition: KeywordCompetition
+    suggested_cpc: Money
+    is_long_tail: bool
+
+    def __post_init__(self) -> None:
+        _required(self.keyword)
+        check_count(self.word_count, 1)
+        check_count(self.search_volume)
+        _price(self.suggested_cpc)
+        if (
+            self.word_count != len(self.keyword.split())
+            or not isinstance(self.competition, KeywordCompetition)
+            or type(self.is_long_tail) is not bool
+        ):
+            raise ValueError("invalid keyword metric")
+
+
+@dataclass(frozen=True)
+class KeywordResearchAnalysis:
+    seed_keyword: str
+    marketplace: Marketplace
+    keywords: tuple[KeywordMetric, ...]
+    core_keywords: tuple[str, ...]
+    long_tail_keywords: tuple[str, ...]
+    low_competition_keywords: tuple[str, ...]
+    used_fallback: bool = False
+
+    def __post_init__(self) -> None:
+        _required(self.seed_keyword)
+        _items_of(self.keywords, KeywordMetric)
+        for group in (self.core_keywords, self.long_tail_keywords, self.low_competition_keywords):
+            _items_of(group, str)
+        if not isinstance(self.marketplace, Marketplace) or type(self.used_fallback) is not bool:
+            raise ValueError("invalid keyword analysis")
+
+
+@dataclass(frozen=True)
+class SupplierOffer:
+    supplier_name: str
+    platform: str
+    unit_price: Money
+    moq: int
+    store_rating: Decimal
+    revenue_estimate: Money
+    contact_info: str
+    url: str
+
+    def __post_init__(self) -> None:
+        _required(self.supplier_name, self.platform, self.contact_info, self.url)
+        _price(self.unit_price)
+        _price(self.revenue_estimate)
+        check_count(self.moq, 1)
+        _decimal(self.store_rating, 5)
+
+
+@dataclass(frozen=True)
+class SupplierSourcingAnalysis:
+    product_name: str
+    platforms: tuple[str, ...]
+    offers: tuple[SupplierOffer, ...]
+    min_price: Money | None
+    max_price: Money | None
+
+    def __post_init__(self) -> None:
+        _required(self.product_name)
+        _items_of(self.platforms, str)
+        _items_of(self.offers, SupplierOffer)
+        for bound in (self.min_price, self.max_price):
+            if (bound is None) != (not self.offers):
+                raise ValueError("inconsistent price bounds")
+            if bound is not None:
+                _price(bound, self.offers[0].unit_price.currency)
+        if (
+            self.min_price is not None
+            and self.max_price is not None
+            and self.max_price < self.min_price
+        ):
+            raise ValueError("invalid price range")
+
+
+class ScoreGrade(str, Enum):  # noqa: UP042
+    A = "A"
+    B = "B"
+    C = "C"
+    D = "D"
+
+
+class RecommendationAction(str, Enum):  # noqa: UP042
+    GO = "go"
+    CAUTION = "caution"
+    ABANDON = "abandon"
+
+
+@dataclass(frozen=True)
+class CompositeScoreInput:
+    keyword: str
+    demand_score: Decimal
+    trend_score: Decimal
+    competition_score: Decimal
+    profit_score: Decimal
+    supply_chain_score: Decimal
+
+    @property
+    def dimensions(self) -> dict[str, Decimal]:
+        return {
+            "demand": self.demand_score,
+            "trend": self.trend_score,
+            "competition": self.competition_score,
+            "profit": self.profit_score,
+            "supply_chain": self.supply_chain_score,
+        }
+
+    def __post_init__(self) -> None:
+        _required(self.keyword)
+        for value in self.dimensions.values():
+            _decimal(value, 100)
+
+
+@dataclass(frozen=True)
+class CompositeScoreAnalysis:
+    keyword: str
+    total_score: Decimal
+    dimension_scores: Mapping[str, Decimal]
+    weights: Mapping[str, Decimal]
+    grade: ScoreGrade
+    recommended_action: RecommendationAction
+    advice: str
+
+    def __post_init__(self) -> None:
+        _required(self.keyword, self.advice)
+        _decimal(self.total_score, 100)
+        if not isinstance(self.grade, ScoreGrade) or not isinstance(
+            self.recommended_action, RecommendationAction
+        ):
+            raise ValueError("invalid recommendation")
+        for name, values, limit in (
+            ("dimension_scores", self.dimension_scores, 100),
+            ("weights", self.weights, 1),
+        ):
+            if set(values) != {"demand", "trend", "competition", "profit", "supply_chain"}:
+                raise ValueError("five dimensions required")
+            for value in values.values():
+                _decimal(value, limit)
+            object.__setattr__(self, name, _Snapshot(tuple(values.items())))
+        if sum(self.weights.values()) != 1:
+            raise ValueError("invalid weights")

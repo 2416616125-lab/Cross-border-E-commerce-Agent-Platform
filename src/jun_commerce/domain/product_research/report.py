@@ -11,13 +11,19 @@ from jun_commerce.domain.shared.money import Money
 
 from .models import (
     PIPELINE_STAGE_ORDER,
+    CategoryNode,
+    CategoryTreeAnalysis,
     CompetitorAnalysis,
+    CompositeScoreAnalysis,
     EarlyStopDecision,
+    KeywordResearchAnalysis,
     MarketOverview,
     Marketplace,
     PipelineStage,
     ProfitBreakdown,
+    ReviewAnalysis,
     SnapshotLimit,
+    SupplierSourcingAnalysis,
     ToolResult,
     TrendAnalysis,
     _renderable_integer,
@@ -163,6 +169,81 @@ def _describe(data: object, en: bool) -> str:
     def show(value: object) -> str:
         return str(_plain(value, strict=True)) if value is not None else missing
 
+    if isinstance(data, CategoryTreeAnalysis):
+
+        def branch(node: CategoryNode) -> str:
+            size = "size" if en else "规模"
+            label = (
+                f"{node.name} ({node.node_id}, BSR {node.bsr_baseline}, "
+                f"{size} {node.estimated_size})"
+            )
+            if node.children:
+                label += " → (" + ", ".join(branch(c) for c in node.children) + ")"
+            return label
+
+        return " / ".join(branch(n) for n in data.nodes) or "—"
+    if isinstance(data, ReviewAnalysis):
+        review_labels = (
+            (
+                "Reviews",
+                "Mean",
+                "Stars",
+                "Positive / neutral / negative",
+                "Praise",
+                "Issues",
+                "Improvements",
+            )
+            if en
+            else ("评论数", "均分", "星级分布", "正面 / 中性 / 负面", "卖点", "痛点", "改进")
+        )
+        ratios = " / ".join(
+            f"{v:.1%}" if v is not None else "—"
+            for v in (data.positive_ratio, data.neutral_ratio, data.negative_ratio)
+        )
+        review_values = (
+            str(data.total_reviews),
+            show(data.average_rating),
+            ", ".join(f"{star}★ {count}" for star, count in data.rating_distribution.items()),
+            ratios,
+            ", ".join(data.praise_points),
+            ", ".join(data.pain_points),
+            ", ".join(data.improvement_suggestions),
+        )
+        return " · ".join(
+            f"{k} {v or '—'}" for k, v in zip(review_labels, review_values, strict=True)
+        )
+    if isinstance(data, KeywordResearchAnalysis):
+        volume = "volume" if en else "搜索量"
+        tail = "long tail" if en else "长尾"
+        core = "core" if en else "核心"
+        return (
+            " / ".join(
+                f"{m.keyword} ({tail if m.is_long_tail else core}, {volume} {m.search_volume}, "
+                f"{m.competition.value}, CPC {show(m.suggested_cpc)})"
+                for m in data.keywords
+            )
+            or "—"
+        )
+    if isinstance(data, SupplierSourcingAnalysis):
+        revenue = "est. revenue" if en else "预估营收"
+        return (
+            " / ".join(
+                f"{o.supplier_name} ({o.platform}) {show(o.unit_price)} MOQ {o.moq} "
+                f"★{o.store_rating} {revenue} {show(o.revenue_estimate)} "
+                f"{o.contact_info} {o.url}"
+                for o in data.offers
+            )
+            or "—"
+        )
+    if isinstance(data, CompositeScoreAnalysis):
+        factors = ", ".join(
+            f"{k} {v} × {data.weights[k]:.0%}" for k, v in data.dimension_scores.items()
+        )
+        advice = _english_evidence(data.advice) if en else data.advice
+        return (
+            f"{data.total_score} · {data.grade.value} · "
+            f"{data.recommended_action.value} · {advice} · {factors}"
+        )
     if isinstance(data, TrendAnalysis):
         ev = data.trend_evidence
         if not ev:
@@ -244,6 +325,20 @@ def _describe(data: object, en: bool) -> str:
 
 
 _EN_EVIDENCE = {
+    "类目树，BSR 与规模为估计值": "Category tree with estimated BSR and size",
+    "未找到类目": "No matching category",
+    "按星级统计情感并匹配评论关键词": "Sentiment by rating and review keyword matches",
+    "无匹配评论数据": "No matching reviews",
+    "使用预设扩展词估算": "Estimated from fallback terms",
+    "搜索建议，按词长估算竞争度": "Search suggestions with competition by word count",
+    "无建议词及扩展词": "No suggestions or fallback terms",
+    "按平台、价格与起订量筛选报价": "Offers filtered by platform, price and MOQ",
+    "无匹配供应商": "No matching suppliers",
+    "需求、趋势、竞争、利润与供应链五维加权": "Five weighted scores",
+    "强烈推荐": "Strongly recommended",
+    "推荐": "Recommended",
+    "谨慎": "Proceed with caution",
+    "不建议": "Not recommended",
     "扩展工具返回不受支持的数据类型": "Extension tool returned unsupported data",
     "缺少唯一适用费率表": "No unique fee schedule available",
     "无有效商品样本": "No valid product samples",

@@ -9,12 +9,16 @@ from pathlib import Path
 from typing import NoReturn
 
 from jun_commerce.domain.product_research.models import (
+    CategoryNode,
     FeeSchedule,
     FulfillmentTierFee,
+    KeywordTemplate,
     MarketListingSample,
     Marketplace,
     ProfitInput,
+    ReviewSample,
     SizeTier,
+    SupplierOffer,
     TrendPoint,
 )
 from jun_commerce.domain.shared.money import Money
@@ -274,4 +278,78 @@ def load_golden_research_provider(
             s.keyword, s.marketplace, s.trend, "golden.trends", timeframe=s.timeframe
         )
         provider.set_competitors(s.keyword, s.marketplace, s.competitors, "golden.competitors")
+    if any(
+        (directory / name).exists()
+        for name in ("categories.json", "keyword_fallbacks.json", "p1_scenarios.json")
+    ):
+        load_p1_data(provider, directory)
     return provider
+
+
+def _category(raw: object) -> CategoryNode:
+    r = _row(raw, "node_id name level bsr_baseline estimated_size children")
+    children = r["children"]
+    if not isinstance(children, list):
+        raise ValueError("Expected category children")
+    return CategoryNode(
+        _text(r["node_id"]),
+        _text(r["name"]),
+        _int(r["level"]),
+        _int(r["bsr_baseline"]),
+        _int(r["estimated_size"]),
+        tuple(_category(c) for c in children),
+    )
+
+
+def _offer(raw: object, currency: str) -> SupplierOffer:
+    r = _row(
+        raw, "supplier_name platform unit_price moq store_rating revenue_estimate contact_info url"
+    )
+    return SupplierOffer(
+        _text(r["supplier_name"]),
+        _text(r["platform"]),
+        _money(r["unit_price"], currency),
+        _int(r["moq"]),
+        _number(r["store_rating"]),
+        _money(r["revenue_estimate"], currency),
+        _text(r["contact_info"]),
+        _text(r["url"]),
+    )
+
+
+def load_p1_data(
+    provider: InMemoryResearchDataProvider, directory: Path = DEFAULT_PRODUCT_RESEARCH_GOLDEN_DIR
+) -> None:
+    provider.categories = tuple(_category(v) for v in _items(_read(directory / "categories.json")))
+    for code, raw in _row(_read(directory / "keyword_fallbacks.json")).items():
+        site = Marketplace(code)
+        row = _row(raw, "suffixes search_volume cpc")
+        cpc = _money(row["cpc"], marketplace_currency(site))
+        volume = int(_text(row["search_volume"]))
+        provider.fallbacks[site] = tuple(
+            KeywordTemplate(_text(v), volume, cpc) for v in _items(row["suffixes"])
+        )
+    for raw in _items(_read(directory / "p1_scenarios.json")):
+        row = _row(raw, "keyword marketplace reviews suggestions offers")
+        site = Marketplace(_text(row["marketplace"]))
+        currency = marketplace_currency(site)
+        name = _text(row["keyword"]).casefold()
+        if name in provider.offers:
+            raise ValueError("duplicate supplier product")
+        for sample in _items(row["reviews"]):
+            review = _row(sample, "asin rating text")
+            provider.reviews.append(
+                ReviewSample(
+                    _text(review["asin"]), _number(review["rating"]), _text(review["text"]), site
+                )
+            )
+        suggestions = []
+        for sample in _items(row["suggestions"]):
+            item = _row(sample, "text search_volume cpc")
+            suggestions.append(
+                KeywordTemplate(
+                    _text(item["text"]), _int(item["search_volume"]), _money(item["cpc"], currency)
+                )
+            )
+        provider.suggestions[name, site] = tuple(suggestions)
+        provider.offers[name] = tuple(_offer(v, currency) for v in _items(row["offers"]))

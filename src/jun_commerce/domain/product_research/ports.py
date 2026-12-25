@@ -4,11 +4,17 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol, TypeVar
 
+from jun_commerce.domain.shared.money import Money
+
 from .models import (
+    CategoryNode,
     FeeSchedule,
+    KeywordTemplate,
     MarketListingSample,
     Marketplace,
     ParsedIntent,
+    ReviewSample,
+    SupplierOffer,
     ToolResult,
     TrendPoint,
 )
@@ -48,3 +54,34 @@ class ResearchFeeSchedulePort(Protocol):
 
 class ResearchToolPort(Protocol[T]):
     def run(self, request: ParsedIntent) -> ToolResult[T]: ...
+
+
+class CategoryDataPort(Protocol):
+    def fetch_category_tree(
+        self, category_name: str | None = None, max_depth: int = 3
+    ) -> tuple[Sequence[CategoryNode], str, datetime]: ...
+
+
+class ReviewDataPort(Protocol):
+    def fetch_reviews(
+        self, asins: Sequence[str], marketplace: Marketplace, max_reviews: int = 100
+    ) -> tuple[Sequence[ReviewSample], str, datetime]: ...
+
+
+class KeywordDataPort(Protocol):
+    def fetch_keyword_suggestions(
+        self, seed_keyword: str, marketplace: Marketplace, max_keywords: int = 20
+    ) -> tuple[Sequence[KeywordTemplate], str, datetime]: ...
+
+    def get_keyword_fallbacks(self, marketplace: Marketplace) -> Sequence[KeywordTemplate]: ...
+
+
+class SupplierSourcingPort(Protocol):
+    def fetch_suppliers(
+        self,
+        product_name: str,
+        platforms: Sequence[str] = ("1688", "Alibaba"),
+        min_price: Money | None = None,
+        max_price: Money | None = None,
+        max_moq: int | None = None,
+    ) -> tuple[Sequence[SupplierOffer], str, datetime]: ...
