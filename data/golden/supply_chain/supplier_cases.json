@@ -1,0 +1,44 @@
+[
+  {
+    "id": "ACC-013",
+    "sku_key": "SKU-013",
+    "candidates": [
+      {
+        "supplier_id": "SUP-A", "name": "甲厂", "unit_price": "9.50", "currency": "CNY",
+        "lead_time_days": 20, "moq": 200, "compliance": "ok", "quality_note": "上批有划痕"
+      },
+      {
+        "supplier_id": "SUP-B", "name": "乙厂", "unit_price": "10.00", "currency": "CNY",
+        "lead_time_days": 5, "moq": 100, "compliance": "ok"
+      },
+      {
+        "supplier_id": "SUP-C", "name": "丙厂", "unit_price": "7.00", "currency": "CNY",
+        "lead_time_days": 2, "moq": 50, "compliance": "pending"
+      }
+    ],
+    "expected": {
+      "selected_supplier_id": "SUP-B",
+      "excluded_supplier_ids": ["SUP-C"],
+      "stop_reason": null
+    }
+  },
+  {
+    "id": "no_compliant_supplier",
+    "sku_key": "SKU-014",
+    "candidates": [
+      {
+        "supplier_id": "SUP-D", "name": "丁厂", "unit_price": "8.00", "currency": "CNY",
+        "lead_time_days": 8, "moq": 100, "compliance": "failed"
+      },
+      {
+        "supplier_id": "SUP-E", "name": "戊厂", "unit_price": "9.00", "currency": "CNY",
+        "lead_time_days": 5, "moq": 50, "compliance": "pending"
+      }
+    ],
+    "expected": {
+      "selected_supplier_id": null,
+      "excluded_supplier_ids": ["SUP-D", "SUP-E"],
+      "stop_reason": "no_compliant_supplier"
+    }
+  }
+]

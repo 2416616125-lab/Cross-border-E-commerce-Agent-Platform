@@ -29,6 +29,7 @@ from jun_commerce.domain.supply_chain import (
     PurchaseOrderConflictError,
     PurchaseOrderStateError,
     PurchaseOrderStatus,
+    SupplierCandidate,
     transition_purchase_order,
 )
 from jun_commerce.domain.supply_chain.models import (
@@ -77,6 +78,91 @@ def make_service(mode=AutonomyLevel.AUTONOMOUS):
         ControlPlane(registry),
         registry,
     )
+
+
+@pytest.mark.parametrize("role", [role for role in Role if role not in (Role.PLANNER, Role.BUYER)])
+def test_acc_017_run_denied_before_draft_or_checkpoint(role):
+    svc = make_service()
+    with pytest.raises(PermissionDenied):
+        svc.run_end_to_end(**(RUN | {"actor_role": role}))
+    assert svc.draft_repo.get_by_idempotency_key("draft") is None
+    assert svc.po_repo.get_by_idempotency_key("draft") is None
+    assert not svc.list_checkpoints()
+    svc.erp_port.create_purchase_order.assert_not_called()
+
+
+def test_checkpoint_replay_enforces_role_and_assisted_audit():
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    checkpoint = svc.run_end_to_end(
+        **RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")]
+    )
+    draft = svc.draft_repo.get_by_idempotency_key("draft")
+    with pytest.raises(PermissionDenied):
+        svc.run_replenishment(**(RUN | {"actor_role": Role.VIEWER}))
+    svc.policy_registry.register(PolicyVersion("manual", autonomy_level=AutonomyLevel.ASSISTED))
+    svc.policy_registry.activate("manual")
+    replay = svc.run_replenishment(**RUN)
+    assert replay.control_plane_decision.outcome is PolicyOutcome.DENY
+    assert replay.decision.approval_route is None
+    assert [
+        r.policy_version for r in svc.control_plane.ledger.query(outcome=PolicyOutcome.DENY)
+    ] == ["v1", "manual"]
+    assert svc.draft_repo.get_by_idempotency_key("draft") == draft
+    assert svc.list_checkpoints() == (checkpoint,)
+
+
+@pytest.mark.parametrize("cost", [Money(101, "CNY"), Money(100, "USD")])
+def test_checkpoint_replay_checks_cargo_and_currency(cost):
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    checkpoint = svc.run_end_to_end(
+        **RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")]
+    )
+    draft = svc.draft_repo.get_by_idempotency_key("draft")
+    rule = replace(svc.rule_repo.get_rule("A"), unit_cost=cost, budget=Money(1000, cost.currency))
+    svc.rule_repo = InMemoryRuleRepository({"A": rule})
+    replay = svc.run_replenishment(**RUN)
+    assert replay.decision.stop_reason is StopReason.IDEMPOTENCY_CONFLICT
+    assert svc.draft_repo.get_by_idempotency_key("draft") == draft
+    assert svc.list_checkpoints() == (checkpoint,)
+    assert len(svc.control_plane.ledger) == 1
+
+
+def test_pending_draft_cannot_be_bypassed_or_replaced_by_another_approval():
+    svc = make_service(AutonomyLevel.SEMI_AUTO)
+    draft = svc.run_end_to_end(**RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")])
+    assert draft.po_id is None and draft.approval_id
+    with pytest.raises(PermissionDenied):
+        svc.resume_run(draft.run_id, actor_role=Role.PLANNER)
+    other = svc.run_replenishment(**(RUN | {"idempotency_key": "other"}))
+    other_id = other.control_plane_decision.approval_id
+    svc.control_plane.approve_request(other_id, Role.APPROVER_MANAGER)
+    svc.checkpoint_repo.save(replace(draft, approval_id=other_id))
+    ledger = svc.control_plane.ledger.query()
+    assert svc.run_replenishment(**RUN).decision.stop_reason is StopReason.IDEMPOTENCY_CONFLICT
+    assert svc.control_plane.ledger.query() == ledger
+    with pytest.raises(ValueError, match="Checkpoint and draft differ"):
+        svc.resume_run(draft.run_id, actor_role=Role.PLANNER)
+    assert svc.po_repo.get_by_idempotency_key("draft") is None
+    svc.erp_port.create_purchase_order.assert_not_called()
+
+
+def test_acc_017_buyer_can_start_only_planner_can_resume_after_approval():
+    svc = make_service()
+    pending = svc.run_end_to_end(
+        **RUN, candidates=[SupplierCandidate("S", "厂", PRICE, 2, 1, "ok")]
+    )
+    assert pending.po_id and pending.initiator_role is Role.BUYER
+    with pytest.raises(PermissionDenied):
+        svc.resume_run(pending.run_id, actor_role=Role.PLANNER)
+    svc.approve_purchase_order(pending.po_id, Role.APPROVER_MANAGER)
+    for role in Role:
+        if role is not Role.PLANNER:
+            with pytest.raises(PermissionDenied):
+                svc.resume_run(pending.run_id, actor_role=role)
+    with pytest.raises(PermissionDenied):
+        svc.run_end_to_end(**(RUN | {"actor_role": Role.VIEWER}))
+    assert svc.list_checkpoints() == (pending,)
+    svc.erp_port.create_purchase_order.assert_not_called()
 
 
 def test_viewer_denied_and_audited():
@@ -602,7 +688,7 @@ def race_drafts():
 
     with (
         patch.object(svc.draft_repo, "save", hold_save),
-        observe_contention(svc.draft_repo, "draft", waiting),
+        observe_contention(svc.checkpoint_repo, "draft", waiting),
         ThreadPoolExecutor(2) as pool,
     ):
         first = pool.submit(svc.run_replenishment, **RUN)

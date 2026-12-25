@@ -16,7 +16,8 @@ from jun_commerce.application.service_compliance_service import ServiceComplianc
 from jun_commerce.config import Settings
 from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER
 from jun_commerce.domain.service_compliance.models import RetrievalTrace
-from jun_commerce.domain.shared.control_plane import Role
+from jun_commerce.domain.shared.control_plane import PolicyVersion, Role
+from jun_commerce.infrastructure.erp import ERPStubAdapter
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
@@ -24,6 +25,8 @@ from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container
 
 SUPPLY = "/api/v1/supply-chain/replenish"
+RUNS = "/api/v1/supply-chain/runs"
+MANAGER = {"X-API-Key": "procurement-manager-key"}
 PLANNER = {"X-API-Key": "planner-key"}
 CHAT = "/api/v1/product-research/chat"
 TREND = "ergonomic wireless mouse trend timeframe=16m"
@@ -86,6 +89,136 @@ def test_chat_and_stream(client: TestClient) -> None:
         end = json.loads(events[-1].split("data: ", 1)[1])
         assert end["early_stop"] is (count == 2)
         assert end["early_stop_reason"] == ("trend_down" if count == 2 else None)
+
+
+def test_stopped_run_replay_cannot_create_orphan_draft() -> None:
+    app = create_app()
+    service = app.state.container.supply_chain_service
+    plane = service.control_plane
+    key = "stopped-replay"
+    body = {"idempotency_key": key, "case_id": "missing_sales_empty"}
+    with TestClient(app) as client:
+        stopped = client.post(RUNS, headers=PLANNER, json=body).json()
+        assert stopped["status"] == "stopped" and stopped["stop_reason"] == "missing_sales"
+        approvals = set(plane._approvals)
+        ledger_size = len(plane.ledger)
+        assert client.post(RUNS, headers=PLANNER, json=body).json() == stopped
+        conflict = client.post(
+            RUNS, headers=PLANNER, json={**body, "case_id": "srs_main_230_to_240"}
+        ).json()
+        assert conflict["status"] == "stopped"
+        assert conflict["stop_reason"] == "idempotency_conflict"
+        assert conflict["suggested_qty"] == 240
+        replay = client.post(SUPPLY, headers=PLANNER, json={"idempotency_key": key}).json()
+        assert replay["stop_reason"] == "idempotency_conflict"
+        assert service.draft_repo.get_by_idempotency_key(key) is None
+        assert set(plane._approvals) == approvals
+        assert len(plane.ledger) == ledger_size
+        assert service.checkpoint_repo.get_by_idempotency_key(key).run_id == stopped["run_id"]
+
+
+def test_supply_run_approval_and_resume(client: TestClient) -> None:
+    body = {"idempotency_key": "api-run", "claimed_role": "planner"}
+    for auth in ({}, {"X-API-Key": "invalid"}, {"X-API-Key": "viewer-key"}):
+        assert client.post(RUNS, headers=auth, json=body).status_code == 403
+    response = client.post(RUNS, headers=PLANNER, json=body)
+    assert response.status_code == 200
+    run = response.json()
+    assert run["status"] == "pending_approval" and run["erp_po_no"] is None
+    assert run["po_id"] is None and run["approval_id"]
+    service = client.app.state.container.supply_chain_service
+    plane = service.control_plane
+    draft = service.draft_repo.get_by_idempotency_key("api-run")
+    assert draft.control_plane_decision.approval_id == run["approval_id"]
+    ledger = plane.ledger.query()
+    approvals = set(plane._approvals)
+    service.policy_registry.register(PolicyVersion("v2"))
+    service.policy_registry.activate("v2")
+    replay = client.post(SUPPLY, headers=PLANNER, json=body).json()
+    assert replay["requires_approval"] and replay["stop_reason"] is None
+    assert replay["suggested_qty"] == run["suggested_qty"]
+    assert service.draft_repo.get_by_idempotency_key("api-run") == draft
+    assert draft.control_plane_decision.policy_version != "v2"
+    assert set(plane._approvals) == approvals and plane.ledger.query() == ledger
+    conflict = client.post(
+        RUNS, headers=PLANNER, json={**body, "case_id": "idempotency_conflict_changed_qty"}
+    ).json()
+    assert conflict["status"] == "stopped" and conflict["stop_reason"] == "idempotency_conflict"
+    assert conflict["suggested_qty"] == 280
+    assert run["suggested_qty"] == 240 and run["selected_supplier_id"] == "SUP-B"
+    assert "降缺货风险" in run["supplier_rationale"]
+    assert client.post(RUNS, headers=PLANNER, json=body).json() == run
+    resume = f"{RUNS}/{run['run_id']}/resume"
+    decide = f"/api/v1/approvals/{run['approval_id']}/decide"
+    assert client.post(resume, headers=PLANNER).status_code == 403
+    approve = {"decision": "approve", "claimed_role": "approver_manager"}
+    for auth in ({}, {"X-API-Key": "invalid"}, PLANNER, {"X-API-Key": "finance-key"}):
+        assert client.post(decide, headers=auth, json=approve).status_code == 403
+    decision = client.post(decide, headers=MANAGER, json=approve)
+    assert decision.status_code == 200
+    assert decision.json() == {
+        "approval_id": run["approval_id"],
+        "state": "approved",
+        "approvals_received": ["采购经理"],
+        "required_approvers": ["采购经理"],
+    }
+    for key in (None, "invalid", "buyer-key", "viewer-key"):
+        assert client.post(resume, headers={"X-API-Key": key} if key else {}).status_code == 403
+    pending = client.post(resume, headers=PLANNER).json()
+    assert pending["status"] == "pending_approval" and pending["po_id"]
+    assert pending["approval_id"] != run["approval_id"] and pending["erp_po_no"] is None
+    assert client.post(resume, headers=PLANNER).status_code == 403
+    po_decide = f"/api/v1/approvals/{pending['approval_id']}/decide"
+    assert client.post(po_decide, headers=MANAGER, json=approve).json()["state"] == "approved"
+    with patch.object(
+        service.erp_port, "create_purchase_order", wraps=service.erp_port.create_purchase_order
+    ) as submit:
+        response = client.post(resume, headers=PLANNER)
+        assert response.status_code == 200
+        done = response.json()
+        assert done["status"] == "completed" and done["erp_po_no"]
+        assert done["arrival_tracking"]["eta_date"] == "2026-09-21"
+        assert done["arrival_tracking"]["status"] == "scheduled" and done["detail"] == ""
+        assert client.post(resume, headers=PLANNER).json() == done
+        arrived = client.post(resume, headers=PLANNER, json={"as_of": "2026-09-21"}).json()
+        assert arrived["arrival_tracking"]["status"] == "arrived"
+        assert arrived["erp_po_no"] == done["erp_po_no"]
+        assert client.post(resume, headers=PLANNER).json() == arrived
+        submit.assert_called_once()
+
+
+@pytest.mark.parametrize("reject_po", [True, False])
+def test_supply_po_rejection_and_erp_failure(reject_po: bool) -> None:
+    container = build_default_container(Settings(_env_file=None, llm_provider="stub"))
+    container.supply_chain_service.erp_port = ERPStubAdapter([])
+    with TestClient(create_app(container)) as client:
+        draft = client.post(RUNS, headers=PLANNER, json={}).json()
+        resume = f"{RUNS}/{draft['run_id']}/resume"
+        decide = f"/api/v1/approvals/{draft['approval_id']}/decide"
+        assert client.post(decide, headers=MANAGER, json={"decision": "approve"}).status_code == 200
+        po = client.post(resume, headers=PLANNER).json()
+        assert po["po_id"]
+        decide = f"/api/v1/approvals/{po['approval_id']}/decide"
+        decision = (
+            {"decision": "reject", "reason": "预算复核"} if reject_po else {"decision": "approve"}
+        )
+        assert client.post(decide, headers=MANAGER, json=decision).status_code == 200
+        result = client.post(resume, headers=PLANNER).json()
+        assert result["status"] == ("rejected" if reject_po else "failed")
+        assert result["detail"] == ("预算复核" if reject_po else "Unknown supplier")
+        assert result["erp_po_no"] is None and result["arrival_tracking"] is None
+
+
+def test_supply_run_stop_and_rejection(client: TestClient) -> None:
+    stopped = client.post(RUNS, headers=PLANNER, json={"case_id": "missing_sales_empty"}).json()
+    assert stopped["status"] == "stopped" and stopped["stop_reason"] == "missing_sales"
+    run = client.post(RUNS, headers=PLANNER, json={}).json()
+    decide = f"/api/v1/approvals/{run['approval_id']}/decide"
+    rejected = client.post(decide, headers=MANAGER, json={"decision": "reject", "reason": "复核"})
+    assert rejected.json()["state"] == "rejected"
+    result = client.post(f"{RUNS}/{run['run_id']}/resume", headers=PLANNER).json()
+    assert result["detail"] == "复核" and result["po_id"] is None
+    assert result["status"] == "rejected" and result["erp_po_no"] is None
 
 
 def test_supply_and_ledger(client: TestClient) -> None:

@@ -1,11 +1,13 @@
 from datetime import date
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, StringConstraints
 
 from jun_commerce.domain.product_research.models import Marketplace
+from jun_commerce.domain.shared import ApprovalState, StopReason
 from jun_commerce.domain.shared.tools import ToolDescriptor
+from jun_commerce.domain.supply_chain.models import ArrivalTracking, CheckpointStatus
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
@@ -54,6 +56,37 @@ class SupplyChainReplenishRequest(RequestModel):
     as_of: date | None = None
     idempotency_key: Text | None = None
     case_id: Text | None = None
+
+
+class SupplyChainResumeRequest(RequestModel):
+    as_of: date | None = None
+
+
+class SupplyChainRunResponse(BaseModel):
+    run_id: str
+    status: CheckpointStatus
+    detail: str = ""
+    suggested_qty: int | None
+    selected_supplier_id: str | None
+    supplier_rationale: str
+    po_id: str | None
+    approval_id: str | None
+    stop_reason: StopReason | None
+    erp_po_no: str | None
+    arrival_tracking: ArrivalTracking | None
+
+
+class ApprovalDecisionRequest(RequestModel):
+    claimed_role: object = Field(default=None, exclude=True)
+    decision: Literal["approve", "reject"]
+    reason: str = ""
+
+
+class ApprovalDecisionResponse(BaseModel):
+    approval_id: str
+    state: ApprovalState
+    approvals_received: tuple[str, ...]
+    required_approvers: tuple[str, ...]
 
 
 class SupplyChainReplenishResponse(BaseModel):

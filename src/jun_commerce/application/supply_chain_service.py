@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from threading import Lock
 from typing import Generic, TypeVar
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
+from jun_commerce.application.checkpoint import InMemoryCheckpointStore
 from jun_commerce.domain.shared.control_plane import (
     ActionIntent,
     ActionLedgerRecord,
@@ -31,15 +32,22 @@ from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
 from jun_commerce.domain.supply_chain import (
+    ArrivalTracking,
+    CheckpointRepository,
+    CheckpointStatus,
     ERPReceipt,
     ERPReceiptStatus,
     PurchaseOrder,
     PurchaseOrderConflictError,
     PurchaseOrderStateError,
     PurchaseOrderStatus,
+    SupplierCandidate,
+    SupplierCatalogRepository,
+    WorkflowCheckpoint,
     build_purchase_order_intent,
     evaluate_replenishment,
     mark_erp_submission_attempted,
+    select_supplier,
     transition_purchase_order,
 )
 from jun_commerce.domain.supply_chain.models import (
@@ -169,11 +177,326 @@ class SupplyChainService:
     erp_port: ERPPort
     control_plane: ControlPlane
     policy_registry: PolicyRegistry
+    supplier_catalog: SupplierCatalogRepository | None = None
+    checkpoint_repo: CheckpointRepository | None = None
 
     def __post_init__(self) -> None:
+        if self.checkpoint_repo is None:
+            self.checkpoint_repo = InMemoryCheckpointStore()
         if self.policy_registry is not self.control_plane.policy_registry:
             raise ValueError(
                 "SupplyChainService and ControlPlane must share the same PolicyRegistry"
+            )
+
+    def get_checkpoint(self, run_id: str) -> WorkflowCheckpoint | None:
+        assert self.checkpoint_repo is not None
+        return self.checkpoint_repo.get(run_id)
+
+    def list_checkpoints(self) -> tuple[WorkflowCheckpoint, ...]:
+        assert self.checkpoint_repo is not None
+        return self.checkpoint_repo.list_all()
+
+    def _save_checkpoint(self, checkpoint: WorkflowCheckpoint) -> WorkflowCheckpoint:
+        assert self.checkpoint_repo is not None
+        self.checkpoint_repo.save(checkpoint)
+        return checkpoint
+
+    def run_end_to_end(
+        self,
+        sku_key: str,
+        as_of: date,
+        *,
+        actor_role: Role,
+        idempotency_key: str,
+        budget_limit: Money | None = None,
+        candidates: Sequence[SupplierCandidate] | None = None,
+    ) -> WorkflowCheckpoint:
+        if actor_role is not Role.PLANNER and actor_role is not Role.BUYER:
+            raise PermissionDenied("Planner or buyer required")
+        assert self.checkpoint_repo is not None
+        with _key_lock(self.checkpoint_repo, idempotency_key):
+            existing = self.checkpoint_repo.get_by_idempotency_key(idempotency_key)
+            if existing is not None:
+                policy = self.policy_registry.active
+                stopped = existing.status is CheckpointStatus.STOPPED
+                decision = self._preview_replenishment(
+                    sku_key,
+                    as_of,
+                    idempotency_key,
+                    policy,
+                    existing_draft=self.draft_repo.get_by_idempotency_key(idempotency_key)
+                    if stopped
+                    else None,
+                )
+                qty = decision.calculation.suggested_qty if decision.calculation else None
+                reason = decision.stop_reason
+                if stopped:
+                    if policy.autonomy_level is AutonomyLevel.ASSISTED:
+                        decision = replace(decision, approval_route=None)
+                    reason = self._plan_checkpoint(
+                        decision, actor_role, budget_limit, candidates
+                    ).stop_reason
+                if (
+                    sku_key == existing.sku_key
+                    and as_of == existing.as_of
+                    and qty == existing.suggested_qty
+                    and reason is existing.stop_reason
+                ):
+                    return existing
+                return WorkflowCheckpoint(
+                    uuid4().hex,
+                    sku_key,
+                    as_of,
+                    idempotency_key,
+                    CheckpointStatus.STOPPED,
+                    actor_role,
+                    suggested_qty=qty,
+                    stop_reason=StopReason.IDEMPOTENCY_CONFLICT,
+                )
+
+            outcome = self._replenish_under_checkpoint_lock(
+                sku_key=sku_key,
+                as_of=as_of,
+                actor_role=actor_role,
+                idempotency_key=idempotency_key,
+            )
+            checkpoint = self._plan_checkpoint(
+                outcome.decision, actor_role, budget_limit, candidates
+            )
+            if (
+                checkpoint.stop_reason is not None
+                or checkpoint.status is CheckpointStatus.COMPLETED
+            ):
+                return self._save_checkpoint(checkpoint)
+            routing = outcome.control_plane_decision
+            if routing is None:
+                return self._save_checkpoint(
+                    replace(checkpoint, stop_reason=StopReason.PERMISSION_DENIED)
+                )
+            if routing.approval_id:
+                return self._save_checkpoint(
+                    replace(
+                        checkpoint,
+                        status=CheckpointStatus.PENDING_APPROVAL,
+                        approval_id=routing.approval_id,
+                    )
+                )
+            if routing.outcome is not PolicyOutcome.AUTO:
+                return self._save_checkpoint(
+                    replace(checkpoint, stop_reason=StopReason.PERMISSION_DENIED)
+                )
+            return self._submit_po(checkpoint, actor_role)
+
+    def _plan_checkpoint(
+        self,
+        decision: ReplenishmentDecision,
+        actor_role: Role,
+        budget_limit: Money | None,
+        candidates: Sequence[SupplierCandidate] | None,
+    ) -> WorkflowCheckpoint:
+        """Read-only planning shared by first execution and stopped retries."""
+        sku_key = decision.sku_key
+        as_of = decision.as_of
+        idempotency_key = decision.idempotency_key
+        calc = decision.calculation
+        checkpoint = WorkflowCheckpoint(
+            uuid4().hex,
+            sku_key,
+            as_of,
+            idempotency_key,
+            CheckpointStatus.STOPPED,
+            actor_role,
+            suggested_qty=calc.suggested_qty if calc else None,
+        )
+
+        def stop(reason: StopReason, detail: str = "") -> WorkflowCheckpoint:
+            return replace(checkpoint, stop_reason=reason, detail=detail)
+
+        if decision.stop_reason is not None:
+            return stop(decision.stop_reason, decision.stop_message or "")
+        if decision.approval_route is None:
+            return stop(StopReason.PERMISSION_DENIED)
+        assert calc is not None
+        if not calc.suggested_qty:
+            return replace(
+                checkpoint,
+                status=CheckpointStatus.COMPLETED,
+                detail="No replenishment needed",
+            )
+        reason = calc.budget_stop_reason(budget_limit)
+        if reason is not None:
+            return stop(reason)
+        if candidates is None:
+            candidates = (
+                self.supplier_catalog.list_candidates(sku_key) if self.supplier_catalog else ()
+            )
+        selection = select_supplier(candidates)
+        winner = selection.selected
+        if winner is None:
+            return stop(StopReason.NO_COMPLIANT_SUPPLIER, selection.rationale)
+        checkpoint = replace(
+            checkpoint,
+            selected_supplier_id=winner.supplier_id,
+            supplier_lead_time_days=winner.lead_time_days,
+            supplier_unit_price=winner.unit_price,
+            supplier_rationale=selection.rationale,
+        )
+        rule = self.rule_repo.get_rule(sku_key)
+        if rule is None:
+            return stop(StopReason.RULE_CONFLICT)
+        reason = calc.budget_stop_reason(rule.budget, budget_limit, unit_price=winner.unit_price)
+        if reason is not None:
+            return stop(reason)
+        return checkpoint
+
+    def _submit_po(self, checkpoint: WorkflowCheckpoint, actor_role: Role) -> WorkflowCheckpoint:
+        if (
+            not checkpoint.selected_supplier_id
+            or not checkpoint.suggested_qty
+            or checkpoint.supplier_unit_price is None
+        ):
+            raise ValueError("Incomplete supplier selection")
+        try:
+            po = self.create_purchase_order(
+                sku_key=checkpoint.sku_key,
+                supplier_id=checkpoint.selected_supplier_id,
+                qty=checkpoint.suggested_qty,
+                unit_price=checkpoint.supplier_unit_price,
+                idempotency_key=checkpoint.idempotency_key,
+                actor_role=actor_role,
+            ).po
+        except PurchaseOrderConflictError:
+            reason = StopReason.IDEMPOTENCY_CONFLICT
+        else:
+            if po is not None:
+                return self._save_checkpoint(
+                    replace(
+                        checkpoint,
+                        status=CheckpointStatus.PENDING_APPROVAL,
+                        po_id=po.po_id,
+                        approval_id=po.approval_id,
+                    )
+                )
+            reason = StopReason.PERMISSION_DENIED
+        return self._save_checkpoint(
+            replace(
+                checkpoint,
+                status=CheckpointStatus.STOPPED,
+                stop_reason=reason,
+            )
+        )
+
+    def resume_run(
+        self, run_id: str, *, actor_role: Role, as_of: date | None = None
+    ) -> WorkflowCheckpoint:
+        if actor_role is not Role.PLANNER:
+            raise PermissionDenied("Planner required")
+        initial = self.get_checkpoint(run_id)
+        if initial is None:
+            raise ValueError("Unknown run")
+        assert self.checkpoint_repo is not None
+        with _key_lock(self.checkpoint_repo, initial.idempotency_key):
+            checkpoint = self.get_checkpoint(run_id)
+            if checkpoint is None:
+                raise ValueError("Unknown run")
+            if checkpoint.status is CheckpointStatus.COMPLETED:
+                current = checkpoint.arrival_tracking
+                if current and as_of:
+                    updated = current.observe(as_of)
+                    if updated != current:
+                        return self._save_checkpoint(replace(checkpoint, arrival_tracking=updated))
+                return checkpoint
+            if (
+                checkpoint.status is not CheckpointStatus.PENDING_APPROVAL
+                or not checkpoint.approval_id
+            ):
+                raise ValueError("Run cannot be resumed")
+            approval = self.control_plane.get_approval(checkpoint.approval_id)
+            if checkpoint.po_id is None:
+                draft = self.draft_repo.get_by_idempotency_key(checkpoint.idempotency_key)
+                if (
+                    draft is None
+                    or draft.control_plane_decision is None
+                    or draft.control_plane_decision.approval_id != checkpoint.approval_id
+                    or draft.sku_key != checkpoint.sku_key
+                    or draft.suggested_qty != checkpoint.suggested_qty
+                ):
+                    raise ValueError("Checkpoint and draft differ")
+                if approval.state is ApprovalState.REJECTED:
+                    return self._save_checkpoint(
+                        replace(
+                            checkpoint,
+                            status=CheckpointStatus.REJECTED,
+                            detail=approval.reason or "",
+                        )
+                    )
+                if approval.state is ApprovalState.APPROVED:
+                    self.control_plane.execute_approved(checkpoint.approval_id, actor_role)
+                elif approval.state is not ApprovalState.EXECUTED:
+                    raise PermissionDenied("Draft approval incomplete")
+                return self._submit_po(checkpoint, actor_role)
+            po = self.po_repo.get(checkpoint.po_id)
+            if (
+                po is None
+                or po.po_id != checkpoint.po_id
+                or approval.intent_id != po.po_id
+                or po.approval_id != checkpoint.approval_id
+                or po.idempotency_key != checkpoint.idempotency_key
+                or po.sku_key != checkpoint.sku_key
+                or po.qty != checkpoint.suggested_qty
+                or po.supplier_id != checkpoint.selected_supplier_id
+            ):
+                raise ValueError("Checkpoint and purchase order differ")
+            if approval.state is ApprovalState.REJECTED:
+                return self._save_checkpoint(
+                    replace(
+                        checkpoint, status=CheckpointStatus.REJECTED, detail=approval.reason or ""
+                    )
+                )
+            # An ERP confirmation may have persisted before the checkpoint save failed.
+            if approval.state is not ApprovalState.APPROVED and not (
+                approval.state is ApprovalState.EXECUTED and po.erp_submission_attempted
+            ):
+                raise PermissionDenied("Approval incomplete")
+            days = checkpoint.supplier_lead_time_days
+            if days is None:
+                rule = self.rule_repo.get_rule(checkpoint.sku_key)
+                days = rule.lead_time_days if rule else None
+            if days is None or days <= 0:
+                raise ValueError("Missing positive lead time")
+            eta = checkpoint.as_of + timedelta(days=days)
+            if po.status is not PurchaseOrderStatus.CONFIRMED and (
+                po.status is not PurchaseOrderStatus.FAILED or approval.execution_locked
+            ):
+                po = self.execute_purchase_order(po.po_id, actor_role=actor_role)
+            receipt = po.erp_receipt
+            if po.status is PurchaseOrderStatus.FAILED:
+                return self._save_checkpoint(
+                    replace(
+                        checkpoint,
+                        status=CheckpointStatus.FAILED,
+                        detail=po.failure_reason or "ERP rejected order",
+                    )
+                )
+            if receipt is None or not receipt.po_number:
+                raise PurchaseOrderStateError("Missing ERP confirmation")
+            tracking = ArrivalTracking(
+                po.po_id,
+                receipt.po_number,
+                po.sku_key,
+                po.supplier_id,
+                po.qty,
+                checkpoint.as_of,
+                days,
+                eta,
+            ).observe(as_of or checkpoint.as_of)
+            return self._save_checkpoint(
+                replace(
+                    checkpoint,
+                    status=CheckpointStatus.COMPLETED,
+                    erp_po_no=receipt.po_number,
+                    arrival_tracking=tracking,
+                )
             )
 
     def _evaluate(
@@ -254,6 +577,31 @@ class SupplyChainService:
         )
         return ReplenishmentRunOutcome(replace(decision, approval_route=None), denial)
 
+    def _preview_replenishment(
+        self,
+        sku_key: str,
+        as_of: date,
+        idempotency_key: str,
+        policy: PolicyVersion,
+        *,
+        existing_draft: ReplenishmentDraft | None = None,
+        fx: ExchangeRate | None = None,
+    ) -> ReplenishmentDecision:
+        return evaluate_replenishment(
+            sku_key=sku_key,
+            as_of=as_of,
+            idempotency_key=idempotency_key,
+            sales_windows=self.sales_repo.get_sales_windows(sku_key, as_of),
+            inventory=self.inventory_repo.get_inventory(sku_key, as_of),
+            rule=self.rule_repo.get_rule(sku_key),
+            shipments=self.in_transit_repo.list_in_transit(sku_key, as_of),
+            existing_draft=existing_draft,
+            low_threshold=policy.low_threshold,
+            high_threshold=policy.high_threshold,
+            policy_currency=policy.currency,
+            fx=fx,
+        )
+
     def run_replenishment(
         self,
         *,
@@ -265,6 +613,30 @@ class SupplyChainService:
         now: datetime | None = None,
     ) -> ReplenishmentRunOutcome:
         self._require_run(actor_role, ActionType.DRAFT, sku_key, idempotency_key, now)
+        # Both entry points take the checkpoint key before the draft and PO keys.
+        assert self.checkpoint_repo is not None
+        with _key_lock(self.checkpoint_repo, idempotency_key):
+            return self._replenish_under_checkpoint_lock(
+                sku_key=sku_key,
+                as_of=as_of,
+                actor_role=actor_role,
+                idempotency_key=idempotency_key,
+                fx=fx,
+                now=now,
+                checkpoint=self.checkpoint_repo.get_by_idempotency_key(idempotency_key),
+            )
+
+    def _replenish_under_checkpoint_lock(
+        self,
+        *,
+        sku_key: str,
+        as_of: date,
+        idempotency_key: str,
+        actor_role: Role,
+        checkpoint: WorkflowCheckpoint | None = None,
+        fx: ExchangeRate | None = None,
+        now: datetime | None = None,
+    ) -> ReplenishmentRunOutcome:
         with _request_locks(self.draft_repo, self.po_repo, idempotency_key):
             existing_po = self.po_repo.get_by_idempotency_key(
                 idempotency_key
@@ -286,21 +658,38 @@ class SupplyChainService:
             pending = _pending_drafts.get(self.draft_repo, self.control_plane, idempotency_key)
             existing = pending or self.draft_repo.get_by_idempotency_key(idempotency_key)
             policy = self.control_plane.policy_registry.active
-            decision = evaluate_replenishment(
-                sku_key=sku_key,
-                as_of=as_of,
-                idempotency_key=idempotency_key,
-                sales_windows=self.sales_repo.get_sales_windows(sku_key, as_of),
-                inventory=self.inventory_repo.get_inventory(sku_key, as_of),
-                rule=self.rule_repo.get_rule(sku_key),
-                shipments=self.in_transit_repo.list_in_transit(sku_key, as_of),
-                existing_draft=existing,
-                low_threshold=policy.low_threshold,
-                high_threshold=policy.high_threshold,
-                policy_currency=policy.currency,
-                fx=fx,
+            decision = self._preview_replenishment(
+                sku_key, as_of, idempotency_key, policy, existing_draft=existing, fx=fx
             )
             calc = decision.calculation
+            if checkpoint is not None:
+                previous = existing.control_plane_decision if existing else None
+                if (
+                    checkpoint.status is CheckpointStatus.STOPPED
+                    or checkpoint.sku_key != sku_key
+                    or checkpoint.as_of != as_of
+                    or existing is None
+                    or existing.as_of != as_of
+                    or previous is None
+                    or calc is None
+                    or checkpoint.suggested_qty != calc.suggested_qty
+                    or not existing.matches(sku_key, calc.suggested_qty, calc.cargo_value)
+                    or (
+                        checkpoint.status is CheckpointStatus.PENDING_APPROVAL
+                        and not checkpoint.approval_id
+                    )
+                    or (checkpoint.po_id is None and checkpoint.approval_id != previous.approval_id)
+                ):
+                    return ReplenishmentRunOutcome(
+                        replace(
+                            decision,
+                            status=ReplenishmentStatus.STOP,
+                            approval_route=None,
+                            stop_reason=StopReason.IDEMPOTENCY_CONFLICT,
+                            stop_message="Request differs from checkpoint",
+                            reused_draft=False,
+                        )
+                    )
             if (
                 calc is not None
                 and existing_po is not None
@@ -317,7 +706,8 @@ class SupplyChainService:
                     )
                 )
             if decision.status is ReplenishmentStatus.STOP:
-                if pending is not None and decision.stop_reason is StopReason.MISSING_FX:
+                protected = existing if checkpoint is not None else pending
+                if protected is not None and decision.stop_reason is StopReason.MISSING_FX:
                     current_policy = (
                         policy
                         if policy.autonomy_level is AutonomyLevel.ASSISTED
@@ -325,7 +715,7 @@ class SupplyChainService:
                     )
                     if current_policy.autonomy_level is AutonomyLevel.ASSISTED:
                         return self._deny_pending_draft(
-                            current_policy, pending, decision, fx=fx, now=now
+                            current_policy, protected, decision, fx=fx, now=now
                         )
                 return ReplenishmentRunOutcome(decision)
             assert calc is not None and decision.approval_route is not None
@@ -346,6 +736,12 @@ class SupplyChainService:
                     now=now,
                 )
                 return ReplenishmentRunOutcome(replace(decision, approval_route=None), denial)
+            if checkpoint is not None:
+                assert existing is not None and existing.control_plane_decision is not None
+                return ReplenishmentRunOutcome(
+                    replace(decision, approval_route=existing.approval_route),
+                    existing.control_plane_decision,
+                )
             intent = ActionIntent(
                 uuid4().hex,
                 ActionType.DRAFT,
