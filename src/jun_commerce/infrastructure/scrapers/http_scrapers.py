@@ -6,19 +6,21 @@ import logging
 import re
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from html.parser import HTMLParser
+from http.cookiejar import CookieJar
 from itertools import pairwise
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener, urlopen
 
+from jun_commerce.config import validate_trends_proxy
 from jun_commerce.domain.product_research.calculators import compute_supplier_sourcing
 from jun_commerce.domain.product_research.models import (
     CategoryNode,
@@ -76,12 +78,19 @@ class _CollectionError(Exception):
     pass
 
 
-def _sample(rows: Sequence[T], source: str, failures: dict[str, str] | None = None) -> Sample[T]:
+def _sample(
+    rows: Sequence[T],
+    source: str,
+    failures: dict[str, str] | None = None,
+    *,
+    updated_at: datetime | None = None,
+) -> Sample[T]:
+    stamp = updated_at or datetime.now(UTC)
     if failures:
-        return IncompleteRows(rows, failures), source + "（采集失败）", datetime.now(UTC)
+        return IncompleteRows(rows, failures), source + "（采集失败）", stamp
     if failures is not None:
-        return tuple(rows), source, datetime.now(UTC)
-    return tuple(rows), source if rows else source + "（采集失败或无样本）", datetime.now(UTC)
+        return tuple(rows), source, stamp
+    return tuple(rows), source if rows else source + "（采集失败或无样本）", stamp
 
 
 class _Cards(HTMLParser):
@@ -213,27 +222,49 @@ def _records(
     return raw
 
 
+_CURRENCY_MARKERS = {
+    "CA$": "CAD",
+    "C$": "CAD",
+    "AU$": "AUD",
+    "A$": "AUD",
+    "US$": "USD",
+    "$": "USD",
+    "£": "GBP",
+    "€": "EUR",
+    "¥": "CNY",
+    "￥": "CNY",
+    "元": "CNY",
+    "RMB": "CNY",
+}
+_PRICE_CODES = {"EUR", "GBP", "CNY", "USD", "CAD", "AUD", "JPY", "HKD"}
+
+
+def _price_parts(price: str, currency: str = "", *, strict_dollar: bool = False) -> tuple[str, str]:
+    # 完整匹配金额两侧，避免把未知代码的尾部误认成已知币种。
+    match = re.fullmatch(r"([^\d\s]*)\s*(\d+(?:[.,]\d+)*)\s*([^\d\s]*)", price.strip())
+    if not match:
+        raise ValueError("invalid offer price")
+    prefix, amount, suffix = match.groups()
+    for marker in (prefix.upper(), suffix.upper()):
+        if not marker:
+            continue
+        if marker == "$" and currency and (not strict_dollar or currency in {"USD", "CAD", "AUD"}):
+            continue
+        inferred = marker if marker in _PRICE_CODES else _CURRENCY_MARKERS.get(marker)
+        if not inferred:
+            raise ValueError("unknown currency marker")
+        if currency and currency != inferred:
+            raise ValueError("currency mismatch")
+        currency = inferred
+    if re.fullmatch(r"\d+,\d{1,2}", amount):
+        amount = amount.replace(",", ".")
+    return amount, currency
+
+
 def _offer(row: dict[str, Any], platform: str, base: str) -> SupplierOffer:
     price = str(row.get("unit_price", row.get("price", ""))).strip()
     currency = (row.get("currency") or "").strip().upper()
-    symbols = {
-        "CA$": "CAD",
-        "C$": "CAD",
-        "US$": "USD",
-        "£": "GBP",
-        "€": "EUR",
-        "¥": "CNY",
-        "￥": "CNY",
-        "$": "USD",
-    }
-    amount = price
-    for prefix, inferred in symbols.items():
-        if price.startswith(prefix):
-            if currency and prefix != "$" and currency != inferred:
-                raise ValueError("currency mismatch")
-            currency = currency or inferred
-            amount = price.removeprefix(prefix).strip()
-            break
+    amount, currency = _price_parts(price, "CNY" if currency == "RMB" else currency)
     currency = currency or ("CNY" if platform == "1688" else "USD")
     if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?", amount):
         raise ValueError("invalid offer price")
@@ -265,6 +296,27 @@ def _offer(row: dict[str, Any], platform: str, base: str) -> SupplierOffer:
         row.get("contact_info") or url,
         url,
     )
+
+
+def _search_offer(item: dict[str, Any], platform: str) -> SupplierOffer:
+    supplier = item.get("supplier")
+    name = supplier.get("name") if isinstance(supplier, dict) else None
+    price = str(item["price"]).strip() if item.get("price") is not None else ""
+    currency = (item.get("currency") or "").strip().upper()
+    if currency == "RMB":
+        currency = "CNY"
+    # extracted_price 不带币种。先核验原价，区间两端的币种必须一致。
+    if price:
+        for part in re.split(r"\s*[-–—~～]\s*", price, maxsplit=1):
+            _, currency = _price_parts(part, currency, strict_dollar=True)
+    row: dict[str, Any] = {"price": price, "currency": currency}
+    row["supplier_name"] = name or item.get("title")
+    row["url"] = item["link"]
+    if item.get("extracted_price") is not None:
+        row["unit_price"] = item["extracted_price"]
+    row["moq"] = item.get("extracted_minimum_order") or item.get("minimum_order")
+    row["store_rating"] = item.get("store_rating") or item.get("rating") or "0"
+    return _offer(row, platform, "")
 
 
 def _matches_product(row: dict[str, Any], product: str) -> bool:
@@ -409,7 +461,7 @@ def _timeline_series(timeline: object, source: str, *, native: bool) -> Sample[T
     if (
         len(dates) == len(data) >= 2
         and len({(day.year, day.month) for day in dates}) == len(dates)
-        and all((later - earlier).days >= 28 for earlier, later in pairwise(sorted(dates)))
+        and all(28 <= (later - earlier).days <= 31 for earlier, later in pairwise(sorted(dates)))
     ):
         for row in data:
             row["date"] = row["date"][:7]
@@ -419,6 +471,104 @@ def _timeline_series(timeline: object, source: str, *, native: bool) -> Sample[T
 def _trend_api_series(body: str, source: str) -> Sample[TrendPoint]:
     timeline = json.loads(body, parse_float=Decimal)["interest_over_time"]["timeline_data"]
     return _timeline_series(timeline, source, native=False)
+
+
+_PRODUCT_SOURCE = "SearchApi (Amazon Product)"
+_Product = tuple[list[MarketListingSample], list[ReviewSample]]
+
+
+@dataclass(frozen=True)
+class _CachedProduct:
+    rows: _Product
+    updated_at: tuple[datetime, datetime]
+
+    def fresh(self, now: datetime, ttl: float) -> _Product:
+        return (
+            self.rows[0] if (now - self.updated_at[0]).total_seconds() < ttl else [],
+            self.rows[1] if (now - self.updated_at[1]).total_seconds() < ttl else [],
+        )
+
+
+_PRODUCT_LIMIT = 256
+_PRODUCTS: dict[tuple[Marketplace, str], _CachedProduct] = {}
+_CACHE_LOCK = Lock()
+_PRODUCT_LOCKS = tuple(Lock() for _ in range(64))
+
+
+def _listing(
+    row: dict[str, Any], market: Marketplace, asin: str = ""
+) -> MarketListingSample | None:
+    data = dict(row)
+    data.setdefault("asin", row.get("ASIN", asin))
+    if "评论数" in row:
+        data.setdefault("review_count", row["评论数"])
+    if row.get("extracted_price") is not None:
+        data["price"] = row["extracted_price"]
+    data.setdefault(
+        "review_count",
+        row.get("reviews_count", row.get("ratings_total", row.get("reviews", row.get("ratings")))),
+    )
+    data.setdefault("product_url", row.get("link") or row.get("商品链接"))
+    if isinstance(data.get("brand"), dict):
+        data["brand"] = data["brand"].get("name")
+    images = row.get("images") or []
+    first = images[0] if isinstance(images, list) and images else None
+    data.setdefault(
+        "image_url",
+        row.get("thumbnail")
+        or row.get("image")
+        or row.get("商品图片")
+        or (first.get("link") if isinstance(first, dict) else first),
+    )
+    for field, items in (
+        ("image_count", images),
+        (
+            "bullet_count",
+            row.get("bullet_points") or row.get("features") or row.get("about_this_item"),
+        ),
+    ):
+        if isinstance(items, list):
+            data.setdefault(field, len(items))
+    data.setdefault("has_video", bool(row.get("videos")))
+    data.setdefault("has_a_plus", bool(row.get("a_plus_content") or row.get("a_plus")))
+    ranks = row.get("best_sellers_rank") or row.get("best_seller_rank")
+    if isinstance(ranks, list) and ranks:
+        ranks = ranks[0]
+    data.setdefault("bsr", ranks.get("rank") if isinstance(ranks, dict) else ranks)
+    try:
+        return parse_amazon_crawler_record(data, market)
+    except (ArithmeticError, ValueError, TypeError):
+        return None
+
+
+def _review(row: dict[str, Any], market: Marketplace, asin: str) -> ReviewSample | None:
+    rating = parse_amazon_rating(row.get("rating"))
+    body = (
+        row.get("text")
+        or row.get("body")
+        or row.get("review")
+        or row.get("snippet")
+        or row.get("content")
+    )
+    if rating and rating >= 1 and rating == int(rating) and isinstance(body, str) and body.strip():
+        return ReviewSample(asin, rating, body, market)
+    return None
+
+
+def _trends_session(proxy: str | None) -> Transport:
+    validate_trends_proxy(proxy)
+    cookies = HTTPCookieProcessor(CookieJar())
+    opener = (
+        build_opener(ProxyHandler({"https": proxy, "http": proxy}), cookies)
+        if proxy
+        else build_opener(cookies)
+    )
+
+    def send(url: str, headers: dict[str, str], timeout: float) -> tuple[int, str]:
+        with opener.open(Request(url, headers=headers), timeout=timeout) as response:
+            return int(response.status), response.read().decode("utf-8", errors="replace")
+
+    return send
 
 
 class HttpResearchDataProvider:
@@ -433,7 +583,13 @@ class HttpResearchDataProvider:
         serpapi_api_key: str | None = None,
         supplier_catalog_path: Path | None = None,
         erp_supplier_fetcher: Callable[[str], Sequence[SupplierOffer]] | None = None,
+        trends_proxy: str | None = None,
+        product_cache_ttl_seconds: float = 6 * 3600,
     ) -> None:
+        validate_trends_proxy(trends_proxy)
+        if not 0 <= product_cache_ttl_seconds < float("inf"):
+            raise ValueError("invalid product cache TTL")
+        self.product_cache_ttl_seconds = product_cache_ttl_seconds
         if delay_seconds < 0 or max_retries < 0 or timeout_seconds <= 0:
             raise ValueError("invalid request settings")
         self.delay_seconds = delay_seconds
@@ -446,10 +602,18 @@ class HttpResearchDataProvider:
         self._transport = transport or _transport
         self._sleep = sleep_fn or time.sleep
         self._lock = Lock()
+        self._trends_proxy = trends_proxy
         self._reference = InMemoryResearchDataProvider()
         load_p1_data(self._reference)
 
-    def _get(self, url: str, *, bearer: str | None = None, once: bool = False) -> str:
+    def _get(
+        self,
+        url: str,
+        *,
+        bearer: str | None = None,
+        once: bool = False,
+        transport: Transport | None = None,
+    ) -> str:
         headers = {"User-Agent": "JunCommerce/1.0"}
         if bearer:
             headers["Authorization"] = "Bearer " + bearer
@@ -459,7 +623,9 @@ class HttpResearchDataProvider:
                 with self._lock:
                     if self.delay_seconds:
                         self._sleep(self.delay_seconds)
-                    status, body = self._transport(url, headers, self.timeout_seconds)
+                    status, body = (transport or self._transport)(
+                        url, headers, self.timeout_seconds
+                    )
                 if status == 200:
                     if is_anti_bot_html(body):
                         raise _CollectionError("反爬页面")
@@ -509,90 +675,202 @@ class HttpResearchDataProvider:
     ) -> Sample[MarketListingSample]:
         return self.fetch_competitors(keyword, marketplace)
 
+    def _search(self, engine: str, **params: str) -> dict[str, Any]:
+        url = "https://www.searchapi.io/api/v1/search?" + urlencode({"engine": engine, **params})
+        body = self._get(url, bearer=self._searchapi_api_key, once=True)
+        payload = json.loads(body, parse_float=Decimal)
+        if not isinstance(payload, dict) or payload.get("error"):
+            raise _CollectionError("查询失败")
+        return payload
+
+    def _product(self, market: Marketplace, asin: str) -> _Product:
+        domain = "amazon." + _SITES[market][0]
+        payload = self._search("amazon_product", asin=asin, amazon_domain=domain)
+        product = payload.get("product", payload)
+        if not isinstance(product, dict):
+            raise _CollectionError("商品不匹配")
+        record = {**payload, **product}
+        if str(record.get("asin", record.get("ASIN", asin))).upper() != asin:
+            raise _CollectionError("商品不匹配")
+        record.setdefault("product_url", record.get("link") or f"https://www.{domain}/dp/{asin}")
+        listing = _listing(record, market, asin)
+        reviews = []
+        for key in ("top_reviews", "reviews"):
+            items = payload.get(key)
+            if not isinstance(items, list):
+                items = product.get(key)
+            if isinstance(items, list):
+                for row in items:
+                    if isinstance(row, dict) and str(row.get("asin", asin)).upper() == asin:
+                        review = _review(row, market, asin)
+                        if review:
+                            reviews.append(review)
+            if reviews:
+                break
+        return ([listing] if listing else [], reviews)
+
+    @staticmethod
+    def clear_product_cache() -> None:
+        with _CACHE_LOCK:
+            _PRODUCTS.clear()
+
+    def _asin_rows(
+        self, market: Marketplace, asin: str, failures: dict[str, str], *, reviews: bool
+    ) -> tuple[_Product, bool, datetime]:
+        key = (market, asin.upper())
+        # 查询与填充同一临界区，详情和评论并发回退只扣一次额度。
+        with _PRODUCT_LOCKS[hash(key) % len(_PRODUCT_LOCKS)]:
+            index = int(reviews)
+            with _CACHE_LOCK:
+                cached = _PRODUCTS.get(key) if self._searchapi_api_key else None
+            if cached and cached.fresh(datetime.now(UTC), self.product_cache_ttl_seconds)[index]:
+                return cached.rows, True, cached.updated_at[index]
+            url = f"https://www.amazon.{_SITES[market][0]}/dp/{asin}"
+            direct: _Product = ([], [])
+            for row in self._rows(
+                url,
+                asin,
+                failures,
+                "" if reviews else asin,
+                reviews=reviews,
+                currency=marketplace_currency(market),
+            ):
+                if reviews:
+                    if str(row.get("asin", asin)).upper() != key[1]:
+                        continue
+                    review = _review(row, market, asin)
+                    if review:
+                        direct[1].append(review)
+                    else:
+                        failures[asin] = "评论解析失败"
+                else:
+                    listing = _listing(row, market, asin)
+                    if listing is None:
+                        failures[asin] = "商品解析失败"
+                    elif listing.asin.upper() == key[1]:
+                        direct[0].append(listing)
+            if any(direct) or not self._searchapi_api_key:
+                return direct, False, datetime.now(UTC)
+            try:
+                result = self._product(*key)
+                now = datetime.now(UTC)
+                if any(result) and self.product_cache_ttl_seconds:
+                    # 补齐缺失部分时保留另一部分的采集时间，避免延长旧数据的有效期。
+                    old: _Product = (
+                        cached.fresh(now, self.product_cache_ttl_seconds) if cached else ([], [])
+                    )
+                    entry = _CachedProduct(
+                        (old[0] or result[0], old[1] or result[1]),
+                        (
+                            cached.updated_at[0] if cached and old[0] else now,
+                            cached.updated_at[1] if cached and old[1] else now,
+                        ),
+                    )
+                    with _CACHE_LOCK:
+                        _PRODUCTS.pop(key, None)
+                        _PRODUCTS[key] = entry
+                        if len(_PRODUCTS) > _PRODUCT_LIMIT:
+                            _PRODUCTS.pop(next(iter(_PRODUCTS)))
+                failures.pop(asin, None)
+                return result, True, now
+            except Exception:
+                failures[asin] = "商品查询失败"
+                return direct, True, datetime.now(UTC)
+
     def fetch_competitors(
         self, keyword: str, marketplace: Marketplace, asins: Sequence[str] = ()
     ) -> Sample[MarketListingSample]:
-        base = f"https://www.amazon.{_SITES[marketplace][0]}"
-        rows = []
+        rows: list[MarketListingSample] = []
         failures: dict[str, str] = {}
-        for asin in dict.fromkeys(asins or ("",)):
-            if asins and not re.fullmatch("[A-Za-z0-9]+", asin):
-                continue
-            url = base + ("/dp/" + asin if asin else "/s?" + urlencode({"k": keyword}))
-            name = asin or "Amazon"
-            for record in self._rows(
-                url, name, failures, asin, currency=marketplace_currency(marketplace)
-            ):
-                if asin:
-                    record.setdefault("asin", record.get("ASIN", asin))
-                try:
-                    sample = parse_amazon_crawler_record(record, marketplace)
-                except (ArithmeticError, ValueError, TypeError):
-                    sample = None
-                if sample is None:
-                    failures[name] = "商品解析失败"
-                elif not asin or sample.asin.upper() == asin.upper():
+        if asins:
+            sources = []
+            stamps: list[datetime] = []
+            for asin in dict.fromkeys(asins):
+                if not re.fullmatch("[A-Za-z0-9]+", asin):
+                    continue
+                product, paid, stamp = self._asin_rows(marketplace, asin, failures, reviews=False)
+                if product[0]:
+                    stamps.append(stamp)
+                rows.extend(product[0])
+                sources.append(_PRODUCT_SOURCE if paid else "Amazon 详情")
+            return _sample(
+                rows,
+                " / ".join(dict.fromkeys(sources)) or "Amazon 详情",
+                failures,
+                updated_at=min(stamps, default=None),
+            )
+
+        domain = "amazon." + _SITES[marketplace][0]
+        url = f"https://www.{domain}/s?" + urlencode({"k": keyword})
+        for record in self._rows(
+            url, "Amazon", failures, currency=marketplace_currency(marketplace)
+        ):
+            sample = _listing(record, marketplace)
+            if sample:
+                rows.append(sample)
+            else:
+                failures["Amazon"] = "商品解析失败"
+        if rows or not self._searchapi_api_key:
+            return _sample(rows, "Amazon 搜索", failures)
+        failures.clear()
+        try:
+            for item in self._search("amazon_search", q=keyword, amazon_domain=domain)[
+                "organic_results"
+            ]:
+                if isinstance(item, dict) and (sample := _listing(item, marketplace)):
                     rows.append(sample)
-        return _sample(rows, "Amazon 详情" if asins else "Amazon 搜索", failures)
+        except Exception:
+            failures["Amazon"] = "搜索失败"
+        return _sample(rows, "SearchApi (Amazon Search)", failures)
 
     def fetch_reviews(
         self, asins: Sequence[str], marketplace: Marketplace, max_reviews: int = 100
     ) -> Sample[ReviewSample]:
-        rows = []
+        rows: list[ReviewSample] = []
         failures: dict[str, str] = {}
+        sources = []
+        stamps: list[datetime] = []
         for asin in dict.fromkeys(asins):
             if not re.fullmatch("[A-Za-z0-9]+", asin):
                 continue
-            url = f"https://www.amazon.{_SITES[marketplace][0]}/dp/{asin}"
-            for row in self._rows(url, asin, failures, reviews=True):
-                if row.get("asin", asin) != asin:
-                    continue
-                rating = parse_amazon_rating(row.get("rating"))
-                body = row.get("text") or row.get("body")
-                if (
-                    rating
-                    and rating >= 1
-                    and rating == int(rating)
-                    and isinstance(body, str)
-                    and body.strip()
-                ):
-                    rows.append(ReviewSample(asin, rating, body, marketplace))
-                    if len(rows) >= max_reviews:
-                        return _sample(rows, "Amazon 评论", failures)
-                else:
-                    failures[asin] = "评论解析失败"
-        return _sample(rows, "Amazon 评论", failures)
+            product, paid, stamp = self._asin_rows(marketplace, asin, failures, reviews=True)
+            if product[1]:
+                stamps.append(stamp)
+            rows.extend(product[1])
+            sources.append(_PRODUCT_SOURCE if paid else "Amazon 评论")
+            if len(rows) >= max_reviews:
+                break
+        return _sample(
+            rows[:max_reviews],
+            " / ".join(dict.fromkeys(sources)) or "Amazon 评论",
+            failures,
+            updated_at=min(stamps, default=None),
+        )
 
     def fetch_trend_series(
         self, keyword: str, marketplace: Marketplace, timeframe: str = "12m"
     ) -> Sample[TrendPoint]:
+        session = self._transport
+        root = "https://trends.google.com/trends/"
+
         def request(path: str, req: object, token: str = "") -> Any:
             params = {"hl": "en-US", "tz": "0", "req": json.dumps(req)}
             if token:
                 params["token"] = token
             body = self._get(
-                "https://trends.google.com/trends/api/" + path + "?" + urlencode(params)
+                root + "api/" + path + "?" + urlencode(params),
+                transport=session,
+                once=bool(self._searchapi_api_key or self._serpapi_api_key),
             )
             return json.loads(body.lstrip(")]}', \n"), parse_float=Decimal)
 
         source = "Google Trends"
+        geo = "GB" if marketplace == Marketplace.UK else marketplace.value
+        period = "today " + timeframe[:-1] + "-" + timeframe[-1:]
         try:
-            geo = "GB" if marketplace == Marketplace.UK else marketplace.value
-            period = "today " + timeframe[:-1] + "-" + timeframe[-1]
-            if self._searchapi_api_key or self._serpapi_api_key:
-                params = dict(
-                    engine="google_trends", q=keyword, geo=geo, date=period, data_type="TIMESERIES"
-                )
-                if self._searchapi_api_key:
-                    source = "SearchApi (Google Trends)"
-                    endpoint = "https://www.searchapi.io/api/v1/search"
-                else:
-                    source = "SerpApi (Google Trends)"
-                    endpoint = "https://serpapi.com/search.json"
-                    params["api_key"] = self._serpapi_api_key or ""
-                body = self._get(endpoint + "?" + urlencode(params), bearer=self._searchapi_api_key)
-                result = _trend_api_series(body, source)
-                return result if result[0] else _sample((), source)
+            if session is _transport:
+                session = _trends_session(self._trends_proxy)
+                self._get(root, transport=session, once=True)
             payload = request(
                 "explore",
                 {
@@ -612,6 +890,26 @@ class HttpResearchDataProvider:
                 return result
         except Exception:
             _LOG.warning("趋势序列不可用")
+        if self._searchapi_api_key or self._serpapi_api_key:
+            params = dict(
+                engine="google_trends", q=keyword, geo=geo, date=period, data_type="TIMESERIES"
+            )
+            try:
+                if self._searchapi_api_key:
+                    source = "SearchApi (Google Trends)"
+                    endpoint = "https://www.searchapi.io/api/v1/search"
+                else:
+                    source = "SerpApi (Google Trends)"
+                    endpoint = "https://serpapi.com/search.json"
+                    params["api_key"] = self._serpapi_api_key or ""
+                body = self._get(
+                    endpoint + "?" + urlencode(params), bearer=self._searchapi_api_key, once=True
+                )
+                result = _trend_api_series(body, source)
+                if result[0]:
+                    return result
+            except Exception:
+                _LOG.warning("趋势备用查询失败")
         return _sample((), source)
 
     def fetch_category_tree(
@@ -671,7 +969,7 @@ class HttpResearchDataProvider:
                 except (KeyError, ValueError, TypeError, InvalidOperation, AttributeError):
                     failures[platform] = "报价解析失败"
         source = "1688 / Alibaba（缺失营收以 0 占位）"
-        if failures and not offers and (self._supplier_catalog_path or self._erp_supplier_fetcher):
+        if not offers and (self._supplier_catalog_path or self._erp_supplier_fetcher):
             sources = []
             fallback_failures = {}
             if self._supplier_catalog_path:
@@ -690,6 +988,26 @@ class HttpResearchDataProvider:
                     fallback_failures["ERP 供应商库"] = "读取失败"
             source = " / ".join(sources) + "（缺失营收以 0 占位）"
             failures = fallback_failures
+            offers = [o for o in offers if o.platform in platforms]
+        if not offers and self._searchapi_api_key:
+            source = "SearchApi (1688 / Alibaba)"
+            failures = {}
+            for platform, engine in (("1688", "search_1688"), ("Alibaba", "alibaba_search")):
+                if platform not in platforms:
+                    continue
+                try:
+                    results = self._search(engine, q=product_name)["organic_results"]
+                    if not isinstance(results, list):
+                        raise ValueError("invalid results")
+                    for item in results:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            offers.append(_search_offer(item, platform))
+                        except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
+                            failures[platform] = "报价解析失败"
+                except Exception:
+                    failures[platform] = "报价查询失败"
         # 无汇率时按币种分别筛选，禁止跨币种比较。
         filtered: list[SupplierOffer] = []
         for currency in dict.fromkeys(o.unit_price.currency for o in offers):
@@ -729,6 +1047,8 @@ def build_research_data_provider(
         serpapi_api_key=settings.serpapi_api_key.get_secret_value()
         if settings.serpapi_api_key
         else None,
+        product_cache_ttl_seconds=settings.cache_ttl_hours * 3600,
+        trends_proxy=settings.trends_proxy.get_secret_value() if settings.trends_proxy else None,
         supplier_catalog_path=settings.supplier_catalog_path,
         erp_supplier_fetcher=fetcher,
         delay_seconds=settings.scraper_delay_seconds,

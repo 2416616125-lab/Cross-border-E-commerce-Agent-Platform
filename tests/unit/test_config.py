@@ -150,3 +150,34 @@ def test_research_data_mode(monkeypatch):
     monkeypatch.setenv("RESEARCH_DATA_MODE", "invalid")
     with pytest.raises(ValidationError):
         get_settings()
+
+
+def test_trends_proxy_secret(monkeypatch):
+    proxy = "http://user:private-marker@127.0.0.1:7897"
+    monkeypatch.setenv("TRENDS_PROXY", proxy)
+    settings = get_settings()
+    assert isinstance(settings.trends_proxy, SecretStr)
+    assert settings.trends_proxy.get_secret_value() == proxy
+    assert "trends_proxy" not in settings.safe_summary()
+    assert "private-marker" not in repr(settings) + settings.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "proxy",
+    [
+        "ftp://user:private-marker@host",
+        "https://user:private-marker@localhost:7897",
+        "socks5://private-marker@localhost:7897",
+        "socks5h://private-marker@localhost:7897",
+        "https:///private-marker",
+        "http://user:private-marker@:1234",
+        "socks5://private-marker:65536",
+        "http://private-marker bad",
+        "https://[private-marker",
+        "private-marker",
+    ],
+)
+def test_trends_proxy_invalid(proxy):
+    with pytest.raises(ValidationError, match="http://") as error:
+        Settings(trends_proxy=proxy)
+    assert "private-marker" not in str(error.value)

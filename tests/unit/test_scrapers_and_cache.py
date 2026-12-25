@@ -1,9 +1,10 @@
 import json
 from calendar import timegm
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -96,7 +97,10 @@ def test_http_sources():
             return 200, """[{"title":"Light","price":3.14,"rating":4.8,"moq":5,"url":"/lamp"}]"""
         return 200, SEARCH
 
-    provider = HttpResearchDataProvider(transport=serve, delay_seconds=0, timeout_seconds=4)
+    transport = Mock(side_effect=serve)
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, timeout_seconds=4, searchapi_api_key="test"
+    )
     listing = provider.fetch_market_listings("desk lamp", US)[0][0]
     assert listing.price == Money(1234, "USD")
     assert listing.rating == Decimal("4.5") and listing.review_count == 1234
@@ -107,6 +111,7 @@ def test_http_sources():
     assert provider.fetch_keyword_suggestions("lamp", US)[0][0].text == "lamp for desk"
     offers = provider.fetch_suppliers("lamp")[0]
     assert [o.unit_price for o in offers] == [Money(701, "CNY"), Money(314, "USD")]
+    assert all("searchapi.io" not in call.args[0] for call in transport.call_args_list)
     assert offers[0].moq == 20 and offers[1].store_rating == Decimal("4.8")
     assert provider.fetch_category_tree()[0] and provider.get_keyword_fallbacks(US)
 
@@ -216,7 +221,7 @@ def test_trends_api_factory_and_redaction(search, caplog):
     body = """{"interest_over_time":{"timeline_data":[
         {"timestamp":"1704067200","values":[{"extracted_value":0,"value":"<1"}]},
         {"date":"2024-01-02","values":[{"value":42.75}]}]}}"""
-    transport = Mock(return_value=(200, body))
+    transport = Mock(side_effect=[(429, ""), (200, body)])
     provider._transport = transport
     points, source, _ = provider.fetch_trend_series("desk lamp", Marketplace.UK)
     assert source == ("SearchApi" if search else "SerpApi") + " (Google Trends)"
@@ -224,6 +229,7 @@ def test_trends_api_factory_and_redaction(search, caplog):
         TrendPoint("2024-01-01", Decimal(0)),
         TrendPoint("2024-01-02", Decimal("42.75")),
     )
+    assert "trends.google.com/trends/api/explore" in transport.call_args_list[0].args[0]
     url, headers, _ = transport.call_args.args
     query = parse_qs(urlsplit(url).query)
     if search:
@@ -270,6 +276,7 @@ Other,1688,10,CNY,1,5,https://example.org/b,Chair""",
             _env_file=None,
             research_data_mode="http",
             supplier_catalog_path=path,
+            searchapi_api_key="test",
             scraper_delay_seconds=0,
             erp_mode="stub",
         )
@@ -283,7 +290,8 @@ Other,1688,10,CNY,1,5,https://example.org/b,Chair""",
     assert not provider.fetch_suppliers("lamp", max_price=Money(1200, "CNY"))[0]
     assert not provider.fetch_suppliers("lamp", max_price=Money(1500, "USD"))[0]
     transport.return_value = (200, "[]")
-    assert not provider.fetch_suppliers("lamp")[0]
+    assert provider.fetch_suppliers("lamp")[0] == offers[:1]
+    assert all("searchapi.io" not in c.args[0] for c in transport.call_args_list[-2:])
     erp = Mock(return_value=offers[:1])
     provider = HttpResearchDataProvider(
         transport=transport, delay_seconds=0, erp_supplier_fetcher=erp
@@ -397,7 +405,7 @@ def test_incomplete_trends_never_stop_or_cache(backend, missing):
         assert not result.cached
         assert run.early_stop is None or run.early_stop.reason_code != "trend_down"
         assert service.cache_stats()["entries"] == 0
-    assert transport.call_count == 5
+    assert transport.call_count == (5 if native else 10)
 
 
 @pytest.mark.parametrize("flags", [[], [False], [1], [None]])
@@ -562,3 +570,367 @@ def test_zero_price_is_replaced_by_first_valid_nonzero_price(detail, zero):
     )
     rows = http.fetch_competitors("lamp", US, ["B001"] if detail else ())[0]
     assert rows[0].price == Money(1234, "USD")
+
+
+def test_searchapi_search_and_no_autocomplete_fallback():
+    body = """{"organic_results":[{"title":"Desk","asin":"X1","extracted_price":19.95,
+    "rating":4.8,"reviews":123,"link":"https://example.org/desk"}]}"""
+    transport = Mock(side_effect=[(200, "[]"), (200, body), (403, "")])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    rows, source, _ = provider.fetch_market_listings("desk", Marketplace.UK)
+    assert source == "SearchApi (Amazon Search)"
+    assert rows[0].price == Money(1995, "GBP") and rows[0].review_count == 123
+    url, headers, _ = transport.call_args.args
+    assert parse_qs(urlsplit(url).query) == dict(
+        engine=["amazon_search"], q=["desk"], amazon_domain=["amazon.co.uk"]
+    )
+    assert headers["Authorization"] == "Bearer test"
+    assert not provider.fetch_keyword_suggestions("desk", US)[0]
+    assert transport.call_count == 3
+
+
+PRODUCT = """{"product":{"title":"Full","asin":"X2","brand":"Lamp","extracted_price":22.05,
+"rating":4.7,"reviews":25,"best_sellers_rank":[{"rank":42}],"images":["image"],
+"bullet_points":["a","b"],"videos":["video"],"a_plus_content":true,"link":"url"},
+"top_reviews":[{"rating":5,"body":"Bright"}]}"""
+
+
+@patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
+def test_reviews_upgrade_direct_product():
+    transport = Mock(side_effect=[(200, '{"title":"Basic"}'), (200, "[]"), (200, PRODUCT)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    assert provider.fetch_competitors("", US, ["X2"])[0][0].title == "Basic"
+    reviews, source, _ = provider.fetch_reviews(["x2"], US)
+    assert reviews[0].text == "Bright"
+    rows, origin, _ = provider.fetch_competitors("", US, ["X2"])
+    assert source == origin == "SearchApi (Amazon Product)"
+    item = rows[0]
+    assert item.title == "Full" and item.price == Money(2205, "USD")
+    assert (item.bsr, item.brand, item.rating, item.review_count) == (
+        42,
+        "Lamp",
+        Decimal("4.7"),
+        25,
+    )
+    assert item.has_video and item.has_a_plus and item.bullet_count == 2 and item.image_count == 1
+    assert (item.image_url, item.product_url) == ("image", "url")
+    assert transport.call_count == 3
+    url, headers, _ = transport.call_args.args
+    assert parse_qs(urlsplit(url).query) == dict(
+        engine=["amazon_product"], asin=["X2"], amazon_domain=["amazon.com"]
+    )
+    assert headers["Authorization"] == "Bearer test"
+
+
+@patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
+def test_concurrent_product_fallback_and_market_isolation():
+    transport = Mock(side_effect=[(403, ""), (200, PRODUCT), (200, '{"title":"UK"}')])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: provider.fetch_competitors("", US, ["X2"]), range(4)))
+    assert all(result[0][0].title == "Full" for result in results)
+    other = HttpResearchDataProvider(transport=transport, delay_seconds=0, searchapi_api_key="test")
+    assert other.fetch_reviews(["X2"], US)[0][0].text == "Bright"
+    assert transport.call_count == 2
+    assert provider.fetch_competitors("", Marketplace.UK, ["X2"])[0][0].title == "UK"
+
+
+def test_searchapi_suppliers():
+    def serve(url, headers, timeout):
+        if "searchapi.io" not in url:
+            return 200, "[]"
+        engine = parse_qs(urlsplit(url).query)["engine"][0]
+        if engine == "search_1688":
+            return (
+                200,
+                """{"organic_results":[{"supplier":{"name":"A"},"extracted_price":3.29,
+            "extracted_minimum_order":10,"link":"https://example.org/a"}]}""",
+            )
+        return (
+            200,
+            """{"organic_results":[{"title":"B","price":"$2","minimum_order":"3 pieces",
+        "link":"https://example.org/b","rating":4.5},{"title":"C","currency":"EUR",
+        "price":"4.11","minimum_order":5,"link":"https://example.org/c"}]}""",
+        )
+
+    transport = Mock(side_effect=serve)
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    offers, source, _ = provider.fetch_suppliers("lamp")
+    assert source == "SearchApi (1688 / Alibaba)"
+    assert [o.unit_price for o in offers] == [
+        Money(329, "CNY"),
+        Money(200, "USD"),
+        Money(411, "EUR"),
+    ]
+    assert offers[0].supplier_name == "A" and offers[0].moq == 10
+    assert [
+        parse_qs(urlsplit(c.args[0]).query)["engine"][0] for c in transport.call_args_list[2:]
+    ] == ["search_1688", "alibaba_search"]
+    assert provider.fetch_suppliers("lamp", max_price=Money(500, "USD"))[0] == offers[1:2]
+    transport.side_effect = None
+    transport.return_value = (
+        200,
+        '{"organic_results":[{"title":"bad","price":1,"minimum_order":1,"link":"/bad"}]}',
+    )
+    assert not provider.fetch_suppliers("lamp", platforms=["Alibaba"])[0]
+
+
+def test_quarterly_timestamps_keep_dates():
+    days = [datetime(2024, m, 1, tzinfo=UTC) for m in (1, 4, 7, 10)] + [
+        datetime(2025, 1, 1, tzinfo=UTC)
+    ]
+    timeline = [{"time": timegm(day.utctimetuple()), "value": [10]} for day in days]
+    transport = Mock(return_value=(200, json.dumps({"default": {"timelineData": timeline}})))
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    assert [p.label for p in provider.fetch_trend_series("lamp", US)[0]] == [
+        d.date().isoformat() for d in days
+    ]
+
+
+def test_trends_cookie_session_and_proxy():
+    proxy = "http://localhost:1234"
+    provider = build_research_data_provider(
+        Settings(
+            _env_file=None,
+            research_data_mode="http",
+            trends_proxy=proxy,
+            scraper_delay_seconds=0,
+            cache_ttl_hours=2,
+        )
+    )
+    assert provider.product_cache_ttl_seconds == 7200
+    opener = MagicMock()
+    response = opener.open.return_value.__enter__.return_value
+    response.status = 200
+    response.read.side_effect = [
+        b"home",
+        b'{"default":{"timelineData":[{"time":"1704067200","value":[10]}]}}',
+    ]
+    with patch(
+        "jun_commerce.infrastructure.scrapers.http_scrapers.build_opener", return_value=opener
+    ) as build:
+        assert provider.fetch_trend_series("lamp", US)[0][0].value == 10
+    handler, cookies = build.call_args.args
+    assert handler.proxies["https"] == proxy and cookies.cookiejar is not None
+    assert [c.args[0].host for c in opener.open.call_args_list] == ["trends.google.com"] * 2
+    assert opener.open.call_args_list[0].args[0].selector == "/trends/"
+    assert opener.open.call_args_list[1].args[0].selector.startswith("/trends/api/explore?")
+
+
+@patch.dict("jun_commerce.infrastructure.scrapers.http_scrapers._PRODUCTS", clear=True)
+def test_product_failed_lookup_can_retry():
+    transport = Mock(
+        side_effect=[
+            (200, "[]"),
+            (503, ""),
+            (200, "[]"),
+            (200, PRODUCT.replace("top_reviews", "reviews")),
+        ]
+    )
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    assert not provider.fetch_reviews(["X2"], US)[0]
+    assert provider.fetch_reviews(["X2"], US)[0][0].text == "Bright"
+    assert provider.fetch_competitors("", US, ["X2"])[0][0].review_count == 25
+    assert transport.call_count == 4
+
+
+def test_trends_empty_native_fallback():
+    body = '{"interest_over_time":{"timeline_data":[{"date":"2024-01","values":[{"value":10}]}]}}'
+    transport = Mock(side_effect=[(200, '{"data":[]}'), (200, body)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    points, source, _ = provider.fetch_trend_series("lamp", US)
+    assert source == "SearchApi (Google Trends)" and points[0].value == 10
+    assert transport.call_count == 2
+
+
+_SCRAPER = "jun_commerce.infrastructure.scrapers.http_scrapers"
+
+
+@pytest.mark.parametrize("reviews_first", [False, True])
+@patch.dict(_SCRAPER + "._PRODUCTS", clear=True)
+def test_partial_product_recovers_missing_half(reviews_first):
+    details = '{"product":{"asin":"X2","title":"Original"}}'
+    reviews = '{"top_reviews":[{"rating":4,"body":"Original review"}]}'
+    transport = Mock(
+        side_effect=[
+            (200, "[]"),
+            (200, reviews if reviews_first else details),
+            (200, "[]"),
+            (200, PRODUCT),
+        ]
+    )
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+
+    def listing():
+        return provider.fetch_competitors("", US, ["X2"])
+
+    def comments():
+        return provider.fetch_reviews(["X2"], US)
+
+    first, second = (comments, listing) if reviews_first else (listing, comments)
+    with patch(_SCRAPER + ".datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 1, 1, tzinfo=UTC)
+        original = first()
+        clock.now.return_value += timedelta(seconds=20)
+        recovered = second()
+        assert original[0] and recovered[0]
+        assert first() == original and second() == recovered
+        assert original[2] < recovered[2]
+    assert transport.call_count == 4
+
+
+@patch.dict(_SCRAPER + "._PRODUCTS", clear=True)
+def test_product_cache_ttl_and_clear():
+    transport = Mock(side_effect=[(200, "[]"), (200, PRODUCT)] * 3)
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test", product_cache_ttl_seconds=60
+    )
+    with patch(_SCRAPER + ".datetime", wraps=datetime) as clock:
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        clock.now.return_value = start
+        assert provider.fetch_reviews(["X2"], US)[2] == start
+        clock.now.return_value = start + timedelta(seconds=59)
+        assert provider.fetch_competitors("", US, ["X2"])[2] == start
+        assert transport.call_count == 2
+        clock.now.return_value = start + timedelta(seconds=60)
+        assert provider.fetch_reviews(["X2"], US)[2] == clock.now.return_value
+        assert transport.call_count == 4
+        provider.clear_product_cache()
+        assert provider.fetch_competitors("", US, ["X2"])[0]
+        assert transport.call_count == 6
+
+
+@patch.dict(_SCRAPER + "._PRODUCTS", clear=True)
+def test_product_cache_evicts_oldest():
+    transport = Mock(
+        side_effect=lambda url, *_: (
+            200,
+            '{"product":{"title":"Lamp"}}' if "searchapi.io" in url else "[]",
+        )
+    )
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    with patch(_SCRAPER + "._PRODUCT_LIMIT", 2):
+        for asin in ("A", "B", "C", "B", "A"):
+            assert provider.fetch_competitors("", US, [asin])[0]
+    assert transport.call_count == 8
+
+
+@pytest.mark.parametrize("scheme", ["socks5", "socks5h", "https"])
+def test_provider_rejects_unsupported_proxy(scheme):
+    with pytest.raises(ValueError, match="http://") as error:
+        HttpResearchDataProvider(trends_proxy=f"{scheme}://user:private-marker@localhost:7897")
+    assert "private-marker" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "currency"),
+    [
+        ("€", "EUR"),
+        ("£", "GBP"),
+        ("CA$", "CAD"),
+        ("C$", "CAD"),
+        ("¥", "CNY"),
+        ("￥", "CNY"),
+        ("US$", "USD"),
+        ("$", "USD"),
+    ],
+)
+def test_extracted_price_keeps_original_currency(symbol, currency):
+    body = """{"organic_results":[{"title":"Lamp","price":"SYMBOL4.11","extracted_price":4.11,
+    "minimum_order":2,"link":"https://example.org/lamp"}]}""".replace("SYMBOL", symbol)
+    conflict = "EUR" if currency == "USD" else "USD"
+    bad = body.replace('"title"', f'"currency":"{conflict}","title"')
+    transport = Mock(side_effect=[(200, "[]"), (200, body)] * 2 + [(200, "[]"), (200, bad)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, searchapi_api_key="test"
+    )
+    rows = provider.fetch_suppliers("lamp", ["Alibaba"])[0]
+    assert rows[0].unit_price == Money(411, currency)
+    assert not provider.fetch_suppliers("lamp", ["Alibaba"], max_price=Money(500, conflict))[0]
+    assert not provider.fetch_suppliers("lamp", ["Alibaba"])[0]
+
+
+def _alibaba_price_provider(price, extracted, currency=None):
+    item = dict(title="Lamp", price=price, minimum_order=2, link="https://example.org/lamp")
+    if currency:
+        item["currency"] = currency
+    body = json.dumps({"organic_results": [item]})
+    if extracted is not None:
+        body = body.replace('"title"', f'"extracted_price":{extracted},"title"')
+
+    def serve(url, headers, timeout):
+        return (200, body) if "searchapi.io" in url else (200, "[]")
+
+    return HttpResearchDataProvider(transport=serve, delay_seconds=0, searchapi_api_key="test")
+
+
+@pytest.mark.parametrize(
+    ("price", "extracted", "expected"),
+    [
+        ("4.11 €", "4.11", Money(411, "EUR")),
+        ("4,11 €", "4.11", Money(411, "EUR")),
+        ("4,11 €", None, Money(411, "EUR")),
+        ("4.11 EUR", "4.11", Money(411, "EUR")),
+        ("EUR 4.11", "4.11", Money(411, "EUR")),
+        ("eur4.11", "4.11", Money(411, "EUR")),
+        ("4.11gbp", "4.11", Money(411, "GBP")),
+        ("11.80 ¥", "11.80", Money(1180, "CNY")),
+        ("5.00 £", "5.00", Money(500, "GBP")),
+        ("4.11元", "4.11", Money(411, "CNY")),
+        ("4.11 rMb", "4.11", Money(411, "CNY")),
+        ("4.11AU$", "4.11", Money(411, "AUD")),
+        ("A$4.11", "4.11", Money(411, "AUD")),
+        ("4.11 CA$", "4.11", Money(411, "CAD")),
+        ("4.11 HKD", "4.11", Money(411, "HKD")),
+        ("JPY411", "411", Money(41100, "JPY")),
+        ("4.11 - 4.80", "4.11", Money(411, "USD")),
+        ("4.11 – 4.80 €", "4.11", Money(411, "EUR")),
+    ],
+)
+def test_alibaba_price_markers_and_usd_limit(price, extracted, expected):
+    provider = _alibaba_price_provider(price, extracted)
+    rows = provider.fetch_suppliers("lamp", ["Alibaba"])[0]
+    assert [o.unit_price for o in rows] == [expected]
+    limited = provider.fetch_suppliers("lamp", ["Alibaba"], max_price=Money(500, "USD"))[0]
+    assert bool(limited) == (expected.currency == "USD" and expected.cents <= 500)
+
+
+@pytest.mark.parametrize(
+    ("price", "currency"),
+    [
+        ("4.11 kr", None),
+        ("CHF 4.11", None),
+        ("4.11 €", "USD"),
+        ("4.11 EUR", "USD"),
+        ("4.11 AU$", "USD"),
+        ("€4.11 - 5.00 USD", None),
+        ("4.11 - 5.00 kr", None),
+    ],
+)
+def test_alibaba_rejects_unknown_or_conflicting_currency(price, currency):
+    provider = _alibaba_price_provider(price, "4.11", currency)
+    rows, source, _ = provider.fetch_suppliers("lamp", ["Alibaba"])
+    assert not rows and "报价解析失败" in dict(rows.failures).values()
+
+
+@pytest.mark.parametrize("currency", ["USD", "AUD", "CAD"])
+def test_alibaba_explicit_dollar_currency(currency):
+    provider = _alibaba_price_provider("4.11 $", "4.11", currency)
+    rows = provider.fetch_suppliers("lamp", ["Alibaba"])[0]
+    assert rows[0].unit_price == Money(411, currency)
