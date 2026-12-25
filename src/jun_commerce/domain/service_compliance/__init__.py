@@ -45,6 +45,7 @@ from .ports import (
     RMARepository,
     SafetyKeywordCatalogPort,
 )
+from .prompts import build_query_rewrite_system_prompt, build_service_intent_system_prompt
 from .returns_and_rma import (
     compute_return_rate,
     summarize_after_sales_four_numbers,
@@ -52,6 +53,8 @@ from .returns_and_rma import (
 )
 
 __all__ = [
+    "build_service_intent_system_prompt",
+    "build_query_rewrite_system_prompt",
     "AfterSalesFourNumbers",
     "AfterSalesMetric",
     "ApiKeyRoleResolverPort",

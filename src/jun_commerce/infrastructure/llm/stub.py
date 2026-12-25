@@ -22,7 +22,9 @@ class StubLLMAdapter(LLMPort):
         default_response: str = "",
         responses: Sequence[str] = (),
         keyword_responses: Mapping[str, str] | None = None,
+        record_calls: bool = True,
     ) -> None:
+        self._record_calls = record_calls
         self.default_response = default_response
         self._queue = deque(responses)
         self._keywords = dict(keyword_responses or {})
@@ -35,7 +37,8 @@ class StubLLMAdapter(LLMPort):
         temperature: float = 0.3,
         max_tokens: int | None = None,
     ) -> LLMResponse:
-        self.calls.append(StubCall(tuple(messages), temperature, max_tokens))
+        if self._record_calls:
+            self.calls.append(StubCall(tuple(messages), temperature, max_tokens))
         if self._queue:
             return LLMResponse(self._queue.popleft())
         for word, reply in self._keywords.items():

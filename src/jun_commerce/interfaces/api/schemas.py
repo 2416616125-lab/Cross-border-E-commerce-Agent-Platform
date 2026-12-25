@@ -1,0 +1,212 @@
+from datetime import date
+from decimal import Decimal
+from typing import Annotated
+
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, StringConstraints
+
+from jun_commerce.domain.product_research.models import Marketplace
+from jun_commerce.domain.shared.tools import ToolDescriptor
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
+
+
+class RequestModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class HealthResponse(BaseModel):
+    status: str = "ok"
+    settings: dict[str, object]
+    modules: list[str]
+    tools_count: int
+    golden_ready: bool = True
+
+
+class ToolListResponse(BaseModel):
+    tools: tuple[ToolDescriptor, ...]
+
+
+class ProductResearchChatRequest(RequestModel):
+    query: Text = Field(validation_alias=AliasChoices("query", "user_input", "message"))
+
+
+class ProductResearchChatResponse(BaseModel):
+    intent: str
+    mode: str
+    answer: str
+    tool_result: dict[str, object] | None = None
+    early_stop_reason: str | None
+    pipeline_stages: list[str]
+    report_markdown: str
+
+
+class ProductResearchPipelineRequest(RequestModel):
+    keyword: Text
+    marketplace: Marketplace = Marketplace.US
+    timeframe: Text | None = None
+    additional_params: dict[str, str] = Field(default_factory=dict)
+
+
+class SupplyChainReplenishRequest(RequestModel):
+    claimed_role: object = Field(default=None, exclude=True)
+    sku: Text | None = None
+    as_of: date | None = None
+    idempotency_key: Text | None = None
+    case_id: Text | None = None
+
+
+class SupplyChainReplenishResponse(BaseModel):
+    sku: str
+    as_of: date
+    status: str
+    net_gap: Decimal | None
+    suggested_qty: int | None
+    stop_reason: str | None
+    requires_approval: bool
+
+
+class LedgerEntry(BaseModel):
+    record_id: str
+    policy_version: str
+    action_type: str
+    decision: str
+
+
+class ProfitBridgeRequest(RequestModel):
+    order_no: Text = "P1"
+
+
+class Projection(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class Deduction(Projection):
+    item_name: str
+    status: str
+    amount: Decimal | None = Field(
+        validation_alias=AliasPath("amount", "amount_decimal"), default=None
+    )
+    currency: str | None = Field(validation_alias=AliasPath("amount", "currency"), default=None)
+    source: str
+    note: str
+
+
+class Scope(Projection):
+    caliber: str
+    items: list[Deduction]
+
+
+class Caliber(Projection):
+    caliber: str
+    definition: str
+    amount: Decimal | None = Field(
+        validation_alias=AliasPath("amount", "amount_decimal"), default=None
+    )
+    currency: str | None = Field(validation_alias=AliasPath("amount", "currency"), default=None)
+    deduction_scope: Scope
+    note: str | None
+
+
+class ProfitBridgeResponse(Projection):
+    order_no: str
+    currency: str
+    as_of: date
+    business_date: date
+    caliber_version: str
+    net_sales: Decimal = Field(validation_alias=AliasPath("net_sales", "amount_decimal"))
+    contribution_profit: Decimal | None = Field(
+        validation_alias=AliasPath("contribution_profit", "amount_decimal"), default=None
+    )
+    contribution_rate: Decimal | None
+    contribution_rate_display: str | None
+    deduction_scope: Scope
+    stop_reason: str | None
+    note: str | None
+    calibers: list[Caliber] = Field(default_factory=list)
+
+
+class AdsFunnelRequest(RequestModel):
+    case_id: Text | None = None
+    store_id: Text | None = None
+    observation_cutoff: date | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    campaign_id: Text | None = None
+
+
+class FunnelGroup(Projection):
+    currency: str = Field(validation_alias=AliasPath("group_key", "currency"))
+    attribution_window_days: int = Field(
+        validation_alias=AliasPath("group_key", "attribution_window_days")
+    )
+    fact_count: int
+    impressions: int
+    clicks: int
+    attributed_orders: int
+    spend: Decimal = Field(validation_alias=AliasPath("spend", "amount_decimal"))
+    attributed_sales: Decimal = Field(
+        validation_alias=AliasPath("attributed_sales", "amount_decimal")
+    )
+    ctr: Decimal | None
+    cpc: Decimal | None
+    cvr: Decimal | None
+    acos: Decimal | None
+    acos_display: str | None
+    roas: Decimal | None
+
+
+class BlockedRecord(Projection):
+    fact_id: str
+    stop_reason: str
+
+
+class AdsFunnelResponse(Projection):
+    observation_cutoff: date
+    groups: list[FunnelGroup]
+    blocked_records: list[BlockedRecord]
+    is_partial: bool
+
+
+class KnowledgeContext(RequestModel):
+    claimed_role: str | None = None
+    as_of: date | None = None
+    region: Text | None = None
+    category: Text | None = None
+
+
+class ServiceInquiryRequest(KnowledgeContext):
+    message: Text = Field(validation_alias=AliasChoices("message", "raw_message"))
+    session_id: Text = "demo"
+    model: str = ""
+    batch: str = ""
+    usage_context: str = ""
+
+
+class ServiceInquiryResponse(BaseModel):
+    isolated_message: str
+    injection_detected: bool
+    safety_escalated: bool
+    handoff_required: bool
+    handoff_reason: str | None
+    hits_count: int
+    rule_conflicts: tuple[str, ...]
+
+
+class KnowledgeSearchRequest(KnowledgeContext):
+    query: Text
+    limit: int = Field(default=5, ge=1, le=100, strict=True)
+
+
+class Hit(Projection):
+    rule_id: str = Field(validation_alias=AliasPath("rule", "rule_id"))
+    source: str = Field(validation_alias=AliasPath("rule", "source"))
+    section: str = Field(validation_alias=AliasPath("rule", "section"))
+    score: Decimal
+    rerank_score: Decimal | None
+    match_channel: str
+
+
+class KnowledgeSearchResponse(Projection):
+    hits: list[Hit]
+    filtered_out_rule_ids: tuple[str, ...]
+    rule_conflicts: tuple[str, ...]

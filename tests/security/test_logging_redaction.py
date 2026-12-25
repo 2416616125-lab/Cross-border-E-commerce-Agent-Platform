@@ -224,3 +224,32 @@ def test_structured_and_free_text_redaction_parity():
         result = redact_sensitive_data(None, "info", event)
         assert result[key] == "[REDACTED]"
         assert result["event"] == f"{key}: [REDACTED]) sku=ABC"
+
+
+def test_deepseek_transport_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    import traceback
+
+    from jun_commerce.config import Settings
+    from jun_commerce.infrastructure.llm import LLMProviderError, OpenAICompatibleLLMAdapter
+
+    marker = "synthetic-private-marker"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", marker)
+    key = Settings(_env_file=None).deepseek_api_key
+    assert key is not None
+
+    def fail(
+        url: str, headers: dict[str, str], payload: dict[str, object], timeout: float
+    ) -> tuple[int, str]:
+        raise TimeoutError(str(headers))
+
+    adapter = OpenAICompatibleLLMAdapter(
+        key.get_secret_value(), "https://example.invalid", "test", transport=fail
+    )
+    with pytest.raises(LLMProviderError) as caught:
+        adapter.complete([])
+    rendered = (
+        repr(adapter) + repr(caught.value) + "".join(traceback.format_exception(caught.value))
+    )
+    assert marker not in rendered
+    assert "Authorization" not in rendered
+    assert caught.value.__context__ is None

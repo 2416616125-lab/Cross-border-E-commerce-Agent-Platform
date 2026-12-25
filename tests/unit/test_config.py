@@ -94,3 +94,23 @@ def test_safe_summary():
     summary = settings.safe_summary()
     assert summary["default_currency"] == "USD"
     assert "private-marker" not in str(summary)
+
+
+def test_deepseek_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert get_settings().deepseek_model == "deepseek-chat"
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "custom-chat")
+    for name in (
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_BASE_URL",
+        "OPENAI_BASE_URL",
+        "CS_SFT_BASE_MODEL_PATH",
+    ):
+        monkeypatch.setenv(name, "private-marker")
+    settings = get_settings()
+    assert settings.llm_provider == "deepseek"
+    assert settings.deepseek_model == "custom-chat"
+    summary = settings.safe_summary()
+    assert summary["deepseek_model"] == "custom-chat"
+    assert "private-marker" not in str(summary)
+    assert not any(k.endswith(("_api_key", "_base_url", "_path")) for k in summary)

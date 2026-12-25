@@ -1,0 +1,307 @@
+import asyncio
+import json
+import logging
+import re
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import fields, is_dataclass
+from datetime import date
+from decimal import Decimal
+from enum import Enum
+from typing import Annotated
+
+from fastapi import FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from jun_commerce.domain.product_research.models import PipelineRunResult, PipelineStage
+from jun_commerce.domain.shared.control_plane import PermissionDenied, PolicyOutcome
+from jun_commerce.domain.supply_chain.models import ApprovalRoute
+from jun_commerce.logging import redact_sensitive_data
+
+from . import schemas as s
+from .deps import (
+    DEFAULT_ADS_CASE,
+    AppContainer,
+    ConcurrencyLimitExceeded,
+    build_default_container,
+    stage_listener,
+)
+
+KeyHeader = Annotated[str | None, Header(alias="X-API-Key")]
+
+
+def _json_value(value: object) -> object:
+    if isinstance(value, Enum):
+        return _json_value(value.value)
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(_json_value(k)): _json_value(v) for k, v in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _json_value(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted(map(_json_value, value), key=lambda item: json.dumps(item, sort_keys=True))
+    return value
+
+
+def _redact_isolated(message: str) -> str:
+    start, end = "<untrusted_customer_text>", "</untrusted_customer_text>"
+    content = message.removeprefix(start).removesuffix(end)
+    cleaned = redact_sensitive_data(None, "info", {"text": content})["text"]
+    masked = re.sub(r"[\w.%+-]+@[\w.-]+|\+?\d(?:[ .()\-]*\d){6,}", "[REDACTED]", cleaned)
+    return f"{start}{masked}{end}"
+
+
+def _event(name: str, **data: object) -> str:
+    return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+async def _stream(c: AppContainer, body: s.ProductResearchPipelineRequest) -> AsyncIterator[str]:
+    loop = asyncio.get_running_loop()
+    stages: asyncio.Queue[PipelineStage | None] = asyncio.Queue()
+    params = body.additional_params.copy()
+    if body.timeframe:
+        params["timeframe"] = body.timeframe
+
+    def emit(stage: PipelineStage) -> None:
+        loop.call_soon_threadsafe(stages.put_nowait, stage)
+
+    def run() -> PipelineRunResult:
+        token = stage_listener.set(emit)
+        try:
+            return c.product_research_service.run_full_pipeline(
+                body.keyword, body.marketplace, additional_params=params
+            )
+        finally:
+            stage_listener.reset(token)
+            loop.call_soon_threadsafe(stages.put_nowait, None)
+
+    task = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        sent = 0
+        while (stage := await stages.get()) is not None:
+            sent += 1
+            yield _event("stage", index=sent, stage=stage.value)
+        result = await task
+        # Injected services may only expose the completed run.
+        for index, item in enumerate(result.executed_stages[sent:], sent + 1):
+            yield _event("stage", index=index, stage=item.value)
+        stop = result.early_stop
+        yield _event(
+            "complete",
+            early_stop=stop is not None,
+            early_stop_reason=stop.reason_code if stop else None,
+            report_markdown=result.report_markdown,
+        )
+    except Exception:
+        yield _event("error", detail="Research failed")
+    finally:
+        task.cancel()
+
+
+def create_app(
+    container: AppContainer | None = None,
+    *,
+    knowledge_max_concurrent: int = 2,
+    knowledge_queue_timeout_seconds: float = 5.0,
+) -> FastAPI:
+    c = container or build_default_container(
+        knowledge_max_concurrent=knowledge_max_concurrent,
+        knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
+    )
+    api = FastAPI()
+    api.state.container = c
+
+    @api.exception_handler(PermissionDenied)
+    async def forbidden(request: Request, exc: PermissionDenied) -> JSONResponse:
+        return JSONResponse({"detail": "Forbidden"}, 403)
+
+    @api.exception_handler(ConcurrencyLimitExceeded)
+    async def busy(request: Request, exc: ConcurrencyLimitExceeded) -> JSONResponse:
+        return JSONResponse(
+            {"detail": "Too many requests"},
+            429,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
+    @api.exception_handler(RequestValidationError)
+    @api.exception_handler(ValueError)
+    async def invalid(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": "Invalid request"}, 422)
+
+    def authenticate(key: str | None) -> str:
+        if not key:
+            raise PermissionDenied("Missing credential")
+        c.service_compliance_service.api_key_resolver.resolve_role(key)
+        return key
+
+    @api.get("/health")
+    def health() -> s.HealthResponse:
+        tools = c.tool_registry.list_all()
+        return s.HealthResponse(
+            settings=c.settings.safe_summary(),
+            modules=list(dict.fromkeys(t.module for t in tools)),
+            tools_count=len(tools),
+        )
+
+    @api.get("/api/v1/tools")
+    def catalog(module: str | None = None) -> s.ToolListResponse:
+        registry = c.tool_registry
+        return s.ToolListResponse(
+            tools=registry.list_all() if module is None else registry.list_by_module(module)
+        )
+
+    @api.post("/api/v1/product-research/chat")
+    def chat(body: s.ProductResearchChatRequest) -> s.ProductResearchChatResponse:
+        response = c.product_research_service.handle_query(body.query)
+        run = response.pipeline_result
+        tool = _json_value(response.tool_result)
+        if tool is not None and not isinstance(tool, dict):
+            raise TypeError("Expected a structured tool result")
+        return s.ProductResearchChatResponse(
+            intent=response.parsed_intent.intent.value,
+            mode=response.route,
+            answer=response.answer,
+            tool_result=tool,
+            early_stop_reason=run.early_stop.reason_code if run and run.early_stop else None,
+            pipeline_stages=[stage.value for stage in run.executed_stages] if run else [],
+            report_markdown=run.report_markdown if run else "",
+        )
+
+    @api.post("/api/v1/product-research/pipeline/stream")
+    async def stream(body: s.ProductResearchPipelineRequest) -> StreamingResponse:
+        return StreamingResponse(
+            _stream(c, body),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @api.post("/api/v1/supply-chain/replenish")
+    def replenish(
+        body: s.SupplyChainReplenishRequest, key: KeyHeader = None
+    ) -> s.SupplyChainReplenishResponse:
+        if not key:
+            raise PermissionDenied("Missing credential")
+        actor_role = c.api_key_resolver.resolve_role(key)
+        case = (
+            c.supply_cases.get(body.case_id)
+            if body.case_id
+            else next((v for v in c.supply_cases.values() if body.sku in (None, v.sku)), None)
+        )
+        if case is None or body.sku not in (None, case.sku):
+            raise ValueError("Unknown scenario")
+        service = (
+            c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
+        )
+        run = service.run_replenishment(
+            sku_key=case.sku,
+            as_of=body.as_of or case.as_of,
+            idempotency_key=body.idempotency_key or case.key,
+            actor_role=actor_role,
+        )
+        logging.getLogger(__name__).info("Replenishment actor_role=%s", actor_role.value)
+        d = run.decision
+        calc = d.calculation
+        policy = run.control_plane_decision
+        approval = (
+            policy.outcome in (PolicyOutcome.APPROVAL, PolicyOutcome.MULTI_APPROVAL)
+            if policy
+            else d.approval_route in (ApprovalRoute.APPROVAL, ApprovalRoute.MULTI_APPROVAL)
+        )
+        return s.SupplyChainReplenishResponse(
+            sku=d.sku_key,
+            as_of=d.as_of,
+            status=d.status.value,
+            net_gap=calc.net_gap if calc else None,
+            suggested_qty=calc.suggested_qty if calc else None,
+            stop_reason=d.stop_reason.value if d.stop_reason else None,
+            requires_approval=approval,
+        )
+
+    @api.get("/api/v1/audit/ledger")
+    def ledger() -> list[s.LedgerEntry]:
+        return [
+            s.LedgerEntry(
+                record_id=r.record_id,
+                policy_version=r.policy_version,
+                action_type=r.action_type.value,
+                decision=r.outcome.value,
+            )
+            for r in c.control_plane.ledger.query()
+        ]
+
+    @api.post("/api/v1/profit/bridge")
+    def bridge(body: s.ProfitBridgeRequest) -> s.ProfitBridgeResponse:
+        results = c.profit_service.compute_order_profit_bridge(body.order_no)
+        if len(results) != 1:
+            raise ValueError("Expected a single golden order")
+        response = s.ProfitBridgeResponse.model_validate(results[0])
+        (summaries,) = c.profit_service.summarize_order_calibers(body.order_no)
+        response.calibers = [s.Caliber.model_validate(item) for item in summaries]
+        return response
+
+    @api.post("/api/v1/ads/funnel")
+    def funnel(body: s.AdsFunnelRequest) -> s.AdsFunnelResponse:
+        name = body.case_id or DEFAULT_ADS_CASE
+        case = c.ads_cases.get(name)
+        if case is None:
+            raise ValueError("Unknown scenario")
+        service = c.ads_service if name == DEFAULT_ADS_CASE else case.service
+        result = service.analyze_funnel(
+            body.store_id or case.store_id,
+            observation_cutoff=body.observation_cutoff or case.cutoff,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            campaign_id=body.campaign_id,
+        )
+        return s.AdsFunnelResponse.model_validate(result)
+
+    @api.post("/api/v1/service/inquiry")
+    def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:
+        credential = authenticate(key)
+        state = c.service_compliance_service.handle_customer_inquiry(
+            body.message,
+            session_id=body.session_id,
+            api_key=credential,
+            as_of=body.as_of or c.knowledge_date,
+            region=body.region or c.region,
+            category=body.category or c.category,
+            model=body.model,
+            batch=body.batch,
+            usage_context=body.usage_context,
+        )
+        trace = state.retrieval_trace
+        return s.ServiceInquiryResponse(
+            isolated_message=_redact_isolated(state.isolated_message),
+            injection_detected=bool(
+                state.injection_assessment and state.injection_assessment.injection_detected
+            ),
+            safety_escalated=bool(state.safety_escalation and state.safety_escalation.escalated),
+            handoff_required=state.handoff_required,
+            handoff_reason=state.handoff_reason,
+            hits_count=len(trace.hits) if trace else 0,
+            rule_conflicts=trace.rule_conflicts if trace else (),
+        )
+
+    @api.post("/data-lab/knowledge/search")
+    def search(body: s.KnowledgeSearchRequest, key: KeyHeader = None) -> s.KnowledgeSearchResponse:
+        credential = authenticate(key)
+        with c.knowledge_limiter.acquire_slot():
+            trace = c.service_compliance_service.search_knowledge(
+                body.query,
+                api_key=credential,
+                as_of=body.as_of or c.knowledge_date,
+                region=body.region or c.region,
+                category=body.category or c.category,
+                limit=body.limit,
+            )
+            return s.KnowledgeSearchResponse.model_validate(trace)
+
+    return api
+
+
+app = create_app()

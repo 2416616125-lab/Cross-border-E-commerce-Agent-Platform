@@ -1,0 +1,208 @@
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from datetime import date
+from math import ceil, isfinite
+from threading import BoundedSemaphore
+
+from jun_commerce.application.ads_operations_service import AdsOperationsService
+from jun_commerce.application.product_research_service import ProductResearchService
+from jun_commerce.application.profit_reconciliation_service import ProfitReconciliationService
+from jun_commerce.application.service_compliance_service import ServiceComplianceService
+from jun_commerce.application.supply_chain_service import SupplyChainService
+from jun_commerce.config import Settings
+from jun_commerce.domain.product_research.models import (
+    ParsedIntent,
+    PipelineStage,
+    ProfitInput,
+    ToolResult,
+)
+from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
+from jun_commerce.domain.shared.control_plane import ControlPlane, Role
+from jun_commerce.domain.shared.ports import LLMPort
+from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
+from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
+from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
+    build_service_compliance_from_golden,
+    load_golden_service_cases,
+)
+from jun_commerce.infrastructure.llm.openai_compatible import build_llm_adapter
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
+from jun_commerce.infrastructure.repositories.ads_operations_golden import (
+    build_ads_service_from_golden,
+    load_ad_traffic_cases,
+)
+from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
+    build_profit_service_from_golden,
+)
+from jun_commerce.infrastructure.repositories.supply_chain_golden import (
+    GoldenMainScenario,
+    GoldenStopCase,
+    build_service_from_golden,
+    load_main_scenarios,
+    load_stop_cases,
+)
+from jun_commerce.infrastructure.scrapers.golden_loader import load_golden_research_provider
+
+
+class ConcurrencyLimitExceeded(Exception):  # noqa: N818
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__("Knowledge search busy")
+        self.retry_after_seconds = retry_after_seconds
+
+
+class ConcurrencySlotLimiter:
+    def __init__(self, max_concurrent: int = 2, queue_timeout_seconds: float = 5.0) -> None:
+        if max_concurrent < 1 or not isfinite(queue_timeout_seconds) or queue_timeout_seconds < 0:
+            raise ValueError("Invalid concurrency settings")
+        self._slots = BoundedSemaphore(max_concurrent)
+        self.queue_timeout_seconds = queue_timeout_seconds
+
+    @contextmanager
+    def acquire_slot(self) -> Iterator[None]:
+        if not self._slots.acquire(timeout=self.queue_timeout_seconds):
+            raise ConcurrencyLimitExceeded(max(1, ceil(self.queue_timeout_seconds)))
+        try:
+            yield
+        finally:
+            self._slots.release()
+
+
+# The application owns the loop and early stops. Observe completed stages per request.
+stage_listener: ContextVar[Callable[[PipelineStage], None] | None] = ContextVar(
+    "stage_listener", default=None
+)
+
+
+class StreamingResearchService(ProductResearchService):
+    def _execute(
+        self, stage: PipelineStage, request: ParsedIntent, profit: ProfitInput | None
+    ) -> ToolResult[object]:
+        result = super()._execute(stage, request, profit)
+        listener = stage_listener.get()
+        if listener is not None:
+            listener(stage)
+        return result
+
+
+@dataclass(frozen=True)
+class SupplyScenario:
+    service: SupplyChainService
+    sku: str
+    as_of: date
+    key: str
+
+
+@dataclass(frozen=True)
+class AdsScenario:
+    service: AdsOperationsService
+    store_id: str
+    cutoff: date
+
+
+@dataclass
+class AppContainer:
+    settings: Settings
+    api_key_resolver: ApiKeyRoleResolverPort
+    llm: LLMPort
+    tool_registry: ToolRegistry
+    control_plane: ControlPlane
+    product_research_service: ProductResearchService
+    supply_chain_service: SupplyChainService
+    profit_service: ProfitReconciliationService
+    ads_service: AdsOperationsService
+    service_compliance_service: ServiceComplianceService
+    knowledge_limiter: ConcurrencySlotLimiter
+    supply_cases: dict[str, SupplyScenario]
+    ads_cases: dict[str, AdsScenario]
+    knowledge_date: date
+    region: str
+    category: str
+
+
+DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
+
+
+def build_default_container(
+    settings: Settings | None = None,
+    *,
+    llm: LLMPort | None = None,
+    knowledge_max_concurrent: int = 2,
+    knowledge_queue_timeout_seconds: float = 5.0,
+) -> AppContainer:
+    if settings is None:
+        # Only trusted defaults here. Skip environment and dotenv sources for offline use.
+        settings = Settings.model_construct(llm_provider="stub")
+    if llm is None:
+        llm = (
+            StubLLMAdapter(record_calls=False)
+            if settings.llm_provider == "stub"
+            else build_llm_adapter(settings)
+        )
+    provider = load_golden_research_provider()
+    main_scenarios = load_main_scenarios()
+    main = main_scenarios[0]
+    supply = build_service_from_golden(main)
+    plane = supply.control_plane
+    cases: dict[str, SupplyScenario] = {}
+    scenarios: list[GoldenMainScenario | GoldenStopCase] = list(main_scenarios)
+    scenarios.extend(load_stop_cases())
+    for case in scenarios:
+        if isinstance(case, GoldenStopCase) and case.existing_draft is not None:
+            supply.draft_repo.save(case.existing_draft)
+        service = (
+            supply
+            if case is main
+            else replace(
+                build_service_from_golden(case),
+                draft_repo=supply.draft_repo,
+                control_plane=plane,
+                policy_registry=plane.policy_registry,
+            )
+        )
+        inputs = case.inputs
+        cases[case.id] = SupplyScenario(
+            service, inputs.sku_key, inputs.as_of, inputs.idempotency_key
+        )
+    ads = {
+        name: AdsScenario(
+            build_ads_service_from_golden(name, plane), data.store_id, data.observation_cutoff
+        )
+        for name, data in load_ad_traffic_cases().items()
+    }
+    knowledge = load_golden_service_cases()
+    return AppContainer(
+        settings=settings,
+        api_key_resolver=InMemoryApiKeyRoleResolver(
+            {
+                **knowledge.api_keys,
+                "planner-key": Role.PLANNER,
+                "buyer-key": Role.BUYER,
+                "viewer-key": Role.VIEWER,
+            }
+        ),
+        llm=llm,
+        tool_registry=build_default_tool_registry(),
+        control_plane=plane,
+        product_research_service=StreamingResearchService(
+            provider,
+            provider,
+            provider,
+            provider,
+            llm,
+            target_profit_margin=settings.default_target_profit_margin,
+        ),
+        supply_chain_service=supply,
+        profit_service=build_profit_service_from_golden(),
+        ads_service=ads[DEFAULT_ADS_CASE].service,
+        service_compliance_service=build_service_compliance_from_golden(llm),
+        knowledge_limiter=ConcurrencySlotLimiter(
+            knowledge_max_concurrent, knowledge_queue_timeout_seconds
+        ),
+        supply_cases=cases,
+        ads_cases=ads,
+        knowledge_date=knowledge.as_of,
+        region=knowledge.region,
+        category=knowledge.category,
+    )
