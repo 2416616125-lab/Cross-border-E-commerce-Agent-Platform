@@ -1,10 +1,38 @@
+import re
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def validate_trends_proxy(raw: str | None) -> None:
+    if raw is None:
+        return
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname or ""
+        if (
+            parts.scheme == "http"
+            and host
+            and parts.port != 0
+            and not parts.netloc.endswith(":")
+            and not re.search(r"[\s\x00-\x1f]", raw)
+            and (
+                ":" in host
+                or all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.removesuffix(".").split(".")
+                )
+            )
+        ):
+            return
+    except ValueError:
+        pass
+    raise ValueError("仅支持 http:// 代理，请提供有效主机名")
 
 
 class Settings(BaseSettings):
@@ -39,6 +67,11 @@ class Settings(BaseSettings):
     erp_demo_as_of: date | None = None
     erp_demo_sku: str | None = None
     data_lab_base_url: str | None = None
+    trends_proxy: SecretStr | None = None
+    searchapi_api_key: SecretStr | None = None
+    serpapi_api_key: SecretStr | None = None
+    supplier_catalog_path: Path | None = None
+
     data_lab_api_key: SecretStr | None = None
 
     database_url: SecretStr | None = None
@@ -57,6 +90,12 @@ class Settings(BaseSettings):
     scraper_max_retries: int = Field(default=3, ge=0)
     scraper_timeout_seconds: float = Field(default=15.0, gt=0)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+
+    @field_validator("trends_proxy")
+    @classmethod
+    def validate_proxy(cls, value: SecretStr | None) -> SecretStr | None:
+        validate_trends_proxy(value.get_secret_value() if value is not None else None)
+        return value
 
     @field_validator("erp_budget_cny", mode="before")
     @classmethod
