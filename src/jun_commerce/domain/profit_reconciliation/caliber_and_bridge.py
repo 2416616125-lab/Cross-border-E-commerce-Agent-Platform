@@ -50,6 +50,12 @@ def convert_cny_cost_to_usd(
     return amount, exact, FxMetadata.from_exchange_rate(fx_rate)
 
 
+@dataclass(frozen=True)
+class SettlementProfitBridge(ProfitBridgeResult):
+    exact_cost_cents_ratio: tuple[int, int] | None = None
+    settlement_amount: Money | None = None
+
+
 def compute_profit_bridge(
     record: OrderEconomicRecord,
     *,
@@ -129,7 +135,9 @@ def compute_profit_bridge(
     if net.cents <= 0:
         notes.append("净销售非正，无法计算贡献率")
 
-    return ProfitBridgeResult(
+    return SettlementProfitBridge(
+        exact_cost_cents_ratio=cost_ratio,
+        settlement_amount=record.settlement_amount,
         order_no=record.order_no,
         sku_key=record.sku_key,
         currency=net.currency,
@@ -173,6 +181,47 @@ def meets_contribution_rate_threshold(
     return profit_num * denom >= num * profit_den * result.net_sales.cents
 
 
+def _validate_snapshot(record: OrderEconomicRecord, bridge: ProfitBridgeResult) -> None:
+    message = "利润桥快照与当前订单经济明细不一致"
+    if (
+        bridge.net_sales != record.gross_sales - record.discount - record.refund
+        or getattr(bridge, "settlement_amount", None) != record.settlement_amount
+    ):
+        raise ValueError(message)
+    shared_fields = (
+        "order_no",
+        "sku_key",
+        "caliber_version",
+        "business_date",
+        "as_of",
+        "gross_sales",
+        "discount",
+        "refund",
+        "cogs_cny",
+        "platform_fee",
+        "fulfillment_fee",
+        "ad_fee",
+    )
+    if any(getattr(record, key) != getattr(bridge, key) for key in shared_fields):
+        raise ValueError(message)
+    check_usd = record.cogs_cny is None or (
+        record.cogs_usd is not None and bridge.stop_reason is None
+    )
+    if check_usd and record.cogs_usd != bridge.cogs_usd:
+        raise ValueError(message)
+    if (
+        record.cogs_cny is not None
+        and record.fx_rate is not None
+        and not (
+            record.fx_rate.fx_date > record.as_of
+            and bridge.stop_reason is StopReason.MISSING_FX
+            and bridge.fx_metadata is None
+        )
+        and bridge.fx_metadata != FxMetadata.from_exchange_rate(record.fx_rate)
+    ):
+        raise ValueError(message)
+
+
 def summarize_four_calibers(
     record: OrderEconomicRecord,
     *,
@@ -185,38 +234,7 @@ def summarize_four_calibers(
             record, fallback_fx_rate=fallback_fx_rate, converter=converter
         )
     else:
-        shared_fields = (
-            "order_no",
-            "sku_key",
-            "caliber_version",
-            "business_date",
-            "as_of",
-            "gross_sales",
-            "discount",
-            "refund",
-            "cogs_cny",
-            "platform_fee",
-            "fulfillment_fee",
-            "ad_fee",
-        )
-        if any(getattr(record, key) != getattr(bridge, key) for key in shared_fields):
-            raise ValueError("bridge belongs to a different order or snapshot")
-        check_usd = record.cogs_cny is None or (
-            record.cogs_usd is not None and bridge.stop_reason is None
-        )
-        if check_usd and record.cogs_usd != bridge.cogs_usd:
-            raise ValueError("bridge cost differs from order")
-        if (
-            record.cogs_cny is not None
-            and record.fx_rate is not None
-            and not (
-                record.fx_rate.fx_date > record.as_of
-                and bridge.stop_reason is StopReason.MISSING_FX
-                and bridge.fx_metadata is None
-            )
-            and bridge.fx_metadata != FxMetadata.from_exchange_rate(record.fx_rate)
-        ):
-            raise ValueError("bridge does not use the saved rate")
+        _validate_snapshot(record, bridge)
 
     source = record.source_system
     items = bridge.deduction_scope.items
@@ -315,6 +333,8 @@ def _merged_scope(bridges: Sequence[ProfitBridgeResult]) -> tuple[DeductionScope
 @dataclass(frozen=True)
 class ExactMultiSkuSummary(MultiSkuProfitSummary):
     exact_profit_cents_ratio: tuple[int, int] | None = None
+    settlement_amount: Money | None = None
+    cogs_usd: Money | None = None
 
 
 def profit_from_cents(numerator: int, denominator: int, currency: str) -> Money:
@@ -323,13 +343,11 @@ def profit_from_cents(numerator: int, denominator: int, currency: str) -> Money:
     return Money.from_decimal(amount, currency)
 
 
-def _sum_profit_cents(bridges: Sequence[ProfitBridgeResult]) -> tuple[int, int]:
+def _sum_cents(ratios: Sequence[tuple[int, int]]) -> tuple[int, int]:
     total_num, total_den = 0, 1
-    for bridge in bridges:
-        assert bridge.contribution_profit is not None
-        num, den = bridge.exact_profit_cents_ratio or (bridge.contribution_profit.cents, 1)
+    for num, den in ratios:
         if den == 0:
-            raise ZeroDivisionError("贡献利润分母不能为零")
+            raise ZeroDivisionError("金额分母不能为零")
         if den < 0:
             num, den = -num, -den
         # 按最小公倍数通分，每次累加后约分，保留精确分币数。
@@ -340,6 +358,15 @@ def _sum_profit_cents(bridges: Sequence[ProfitBridgeResult]) -> tuple[int, int]:
         total_num //= divisor
         total_den //= divisor
     return total_num, total_den
+
+
+def _complete_total(amounts: Sequence[Money | None], currency: str) -> Money | None:
+    cents = 0
+    for amount in amounts:
+        if amount is None or amount.currency != currency:
+            return None
+        cents += amount.cents
+    return Money(cents, currency)
 
 
 def compute_multi_sku_contribution(
@@ -363,14 +390,33 @@ def compute_multi_sku_contribution(
 
     net = profit = rate = None
     exact_ratio = None
+    settlement = cost = None
     if not reasons:
         currency = bridges[0].currency
+        settlement = _complete_total(
+            [getattr(b, "settlement_amount", None) for b in bridges], currency
+        )
+        cost_ratios = [
+            getattr(b, "exact_cost_cents_ratio", None) or (b.cogs_usd.cents, 1)
+            for b in bridges
+            if b.cogs_usd is not None and b.cogs_usd.currency == currency
+        ]
+        if len(cost_ratios) == len(bridges):
+            num, den = _sum_cents(cost_ratios)
+            cents = (2 * abs(num) + den) // (2 * den)
+            cost = Money(cents if num >= 0 else -cents, currency)
         if all(b.net_sales is not None for b in bridges):
             net = sum((b.net_sales for b in bridges), Money(0, currency))
         if incomplete:
             reasons.append("部分 SKU 缺少净销售、成本、费用或历史汇率，无法合计贡献利润")
         elif net is not None:
-            exact_ratio = _sum_profit_cents(bridges)
+            exact_ratio = _sum_cents(
+                [
+                    b.exact_profit_cents_ratio or (b.contribution_profit.cents, 1)
+                    for b in bridges
+                    if b.contribution_profit is not None
+                ]
+            )
             profit = profit_from_cents(*exact_ratio, currency)
             if net.cents <= 0:
                 reasons.append("合计净销售非正，无法计算贡献率")
@@ -379,6 +425,8 @@ def compute_multi_sku_contribution(
                 rate = safe_ratio(numerator, denominator * net.cents)
 
     return ExactMultiSkuSummary(
+        settlement_amount=settlement,
+        cogs_usd=cost,
         exact_profit_cents_ratio=exact_ratio,
         sku_keys=tuple(dict.fromkeys(b.sku_key for b in bridges)),
         currency=bridges[0].currency if len(currencies) == 1 else "",
@@ -408,8 +456,10 @@ def analyze_caliber_penetration(
     if bridges is None:
         bridges = tuple(compute_profit_bridge(record) for record in records)
     for record, bridge in zip(records, bridges, strict=True):
-        if (record.order_no, record.sku_key) != (bridge.order_no, bridge.sku_key):
-            raise ValueError("利润桥与订单明细不匹配")
+        try:
+            _validate_snapshot(record, bridge)
+        except CurrencyMismatchError as exc:
+            raise ValueError("利润桥快照与当前订单经济明细不一致") from exc
         if bridge.cogs_usd is None:
             has_cost = False
         if record.settlement_amount is None:

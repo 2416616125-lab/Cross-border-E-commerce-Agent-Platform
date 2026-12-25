@@ -56,6 +56,16 @@ ORDER = OrderEconomicRecord(
 
 
 class TestProfitBridge(TestCase):
+    def test_penetration_rejects_stale_bridge(self):
+        bridge = compute_profit_bridge(ORDER)
+        for changed in (
+            replace(ORDER, cogs_usd=None),
+            replace(ORDER, settlement_amount=usd(61001)),
+            replace(ORDER, gross_sales=usd(99999)),
+        ):
+            with self.assertRaisesRegex(ValueError, "利润桥快照与当前订单经济明细不一致"):
+                analyze_caliber_penetration([changed], bridges=[bridge])
+
     def test_four_calibers(self):
         summaries = summarize_four_calibers(ORDER)
         self.assertEqual([s.caliber for s in summaries], list(CaliberType))

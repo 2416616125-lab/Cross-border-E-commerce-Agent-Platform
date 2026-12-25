@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -8,22 +9,32 @@ import pytest
 
 from jun_commerce.domain.profit_reconciliation import (
     CaliberType,
+    DeductionScopeItem,
     DeductionStatus,
     DiscrepancyStatus,
     FeeDisputeInput,
+    GroundedFinancialExplanation,
     OrderEconomicRecord,
+    ReconciliationLine,
     RefundCostReversalInput,
     RefundDisposalType,
     compute_multi_sku_contribution,
     compute_profit_bridge,
     meets_contribution_rate_threshold,
 )
-from jun_commerce.domain.shared import Money, StopReason
+from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money, StopReason
 from jun_commerce.infrastructure.repositories import (
     DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR,
     build_profit_service_from_golden,
     load_profit_bridge_cases,
     load_reconciliation_cases,
+)
+from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
+    load_profit_p2_cases,
+)
+from jun_commerce.infrastructure.repositories.profit_reconciliation_memory import (
+    InMemoryExchangeRateRepository,
+    InMemorySettlementRepository,
 )
 
 BASE = "acc_028_classroom_baseline"
@@ -373,3 +384,132 @@ def test_fr_052_refund_reversal() -> None:
         assert result.basis
         if row["refund_type"] == "damaged":
             assert result.missing_evidence == ("inspection_record_id",)
+
+
+def test_fr_054_month_end_refresh() -> None:
+    case = load_profit_p2_cases().month_end_refresh_case
+    original = deepcopy(case.prior)
+    result = build_profit_service_from_golden().refresh_month_end_report(
+        prior=case.prior,
+        adjustments=case.adjustments,
+        new_caliber_version=case.new_caliber_version,
+        new_as_of=case.new_as_of,
+    )
+    assert result.prior_snapshot == original == case.prior
+    assert result.adjustments == case.adjustments
+    assert result.profit_delta == case.expected_delta
+    assert result.refreshed_snapshot == replace(
+        original,
+        caliber_version=case.new_caliber_version,
+        as_of=case.new_as_of,
+        contribution_profit=case.expected_profit,
+        deduction_scope=original.deduction_scope
+        + (
+            DeductionScopeItem(
+                "adjustment:R1:refund",
+                DeductionStatus.INCLUDED,
+                Money(-2051, "USD"),
+                note="跨月退款",
+            ),
+            DeductionScopeItem(
+                "adjustment:F1:fee_adjustment",
+                DeductionStatus.INCLUDED,
+                Money(-350, "USD"),
+                note="补扣履约费",
+            ),
+        ),
+        note=result.change_summary,
+    )
+    assert result.prior_snapshot_preserved and not result.silent_overwrite
+    assert not result.refund_auto_reversed_net_cost
+    assert "退款不自动冲回已核定净成本" in result.change_summary
+
+
+def test_fr_055_grounded_explanation() -> None:
+    case = load_profit_p2_cases().financial_explanation_case
+    service = build_profit_service_from_golden()
+
+    def explain(candidate: str | None = None) -> GroundedFinancialExplanation:
+        return service.explain_financial_result(
+            order_nos=[case.order_no],
+            period=case.period,
+            store_id=case.store_id,
+            as_of=case.as_of,
+            evidence_refs=case.evidence_refs,
+            candidate_text=candidate,
+        )
+
+    with pytest.raises(ValueError, match="所选订单与对账店铺不一致"):
+        service.explain_financial_result(
+            order_nos=[case.order_no], period=case.period, store_id="S2", as_of=case.as_of
+        )
+    baseline = explain()
+    assert case.profit_fact in baseline.summary and case.top_fact in baseline.summary
+    assert "扣费范围：" in baseline.summary and not baseline.unverified_hypotheses
+    assert baseline.evidence_refs == case.evidence_refs
+    rewrite = case.valid_prefix + baseline.summary
+    accepted = explain(rewrite)
+    assert accepted.summary == rewrite and not accepted.used_fallback
+    causal = explain(case.causal_phrase + baseline.summary)
+    assert causal.flagged_causal_phrases == (case.causal_phrase,)
+    assert causal.fallback_reason == "unverified_causal_claim"
+    altered = explain(baseline.summary.replace(case.profit_fact, case.tampered_profit))
+    for rejected in (causal, altered):
+        assert rejected.used_fallback and rejected.summary == baseline.summary
+        assert rejected.verified_facts == baseline.verified_facts
+
+
+def test_fr_055_mixed_currency_explanation_uses_report_rate() -> None:
+    case = load_profit_p2_cases().financial_explanation_case
+    key = (case.period, case.store_id)
+    service = build_profit_service_from_golden()
+
+    def mixed(lines: tuple[ReconciliationLine, ...]) -> tuple[ReconciliationLine, ...]:
+        usd, cny = lines
+        return replace(usd, order_no=case.order_no), replace(
+            cny, order_no=case.order_no, currency="CNY", amount=Money(cny.amount.cents, "CNY")
+        )
+
+    fixture = load_reconciliation_cases()["acc_041_missing_fee_rate_pending"]
+    repo = InMemorySettlementRepository(
+        {key: mixed(tuple(fixture.expected_lines))},
+        {key: mixed(tuple(fixture.actual_lines))},
+    )
+    service = replace(service, settlement_repo=repo)
+    with pytest.raises(CurrencyMismatchError):
+        service.explain_financial_result(
+            order_nos=[case.order_no], period=case.period, store_id=case.store_id, as_of=case.as_of
+        )
+    rate = ExchangeRate(Decimal("7"), case.as_of, "historical")
+    service = replace(service, fx_repo=InMemoryExchangeRateRepository({case.as_of: rate}))
+    result = service.explain_financial_result(
+        order_nos=[case.order_no], period=case.period, store_id=case.store_id, as_of=case.as_of
+    )
+    assert "Top差异编号：P1:e1:a1" in result.summary
+    assert "差异金额：2.00 USD" in result.summary
+
+
+def test_fr_056_finance_confirmation() -> None:
+    case = load_profit_p2_cases().evidence_hypotheses_case
+    result = build_profit_service_from_golden().propose_discrepancy_hypotheses(
+        case.period,
+        case.store_id,
+        as_of=case.as_of,
+        finance_owner=case.finance_owner,
+    )
+    assert result.ranked_discrepancy_ids == case.ranked_discrepancy_ids
+    assert tuple(h.discrepancy_id for h in result.hypotheses) == case.ranked_discrepancy_ids
+    for item in result.hypotheses:
+        assert item.evidence_checklist == case.evidence_checklist
+        assert item.finance_owner == case.finance_owner and "待验证" in item.hypothesis
+    assert result.finance_confirmation_required
+    assert not (result.dispute_auto_filed or result.ledger_modified or result.refund_altered)
+
+
+def test_profit_p2_rejects_unknown_nested_field(tmp_path: Path) -> None:
+    path = DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR / "p2_cases.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["month_end_refresh_case"]["prior"]["silent_overwrite"] = True
+    (tmp_path / path.name).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected object"):
+        load_profit_p2_cases(tmp_path)

@@ -1,6 +1,8 @@
+import json
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
 import pytest
 
@@ -12,6 +14,7 @@ from jun_commerce.domain.profit_reconciliation import (
     EvidenceCompleteness,
     FeeDisputeInput,
     FeeDisputeStatus,
+    ReportVersionSnapshot,
     SignSemantics,
     compute_profit_bridge,
     match_reconciliation_lines,
@@ -25,6 +28,7 @@ from jun_commerce.domain.shared import (
     Money,
     StopReason,
 )
+from jun_commerce.infrastructure.llm import StubLLMAdapter
 from jun_commerce.infrastructure.repositories import (
     InMemoryExchangeRateRepository,
     InMemoryOrderEconomicsRepository,
@@ -136,6 +140,9 @@ def test_read_only_service_api() -> None:
         "evaluate_dispute",
         "evaluate_refund_reversal",
         "analyze_order_sensitivity",
+        "refresh_month_end_report",
+        "explain_financial_result",
+        "propose_discrepancy_hypotheses",
     }
 
 
@@ -204,6 +211,10 @@ def test_mixed_impacts_reject_missing_or_future_rates() -> None:
     fx = ExchangeRate.create("7", case.as_of, "archive")
     service = replace(service, fx_repo=InMemoryExchangeRateRepository({case.as_of: fx}))
     report = service.reconcile_period(*batch, as_of=case.as_of)
+    pack = service.propose_discrepancy_hypotheses(*batch, as_of=case.as_of)
+    assert [h.impact_amount for h in pack.hypotheses] == [
+        item.impact_amount for item in report.discrepancies
+    ]
     assert [i.impact_amount for i in report.discrepancies] == [
         Money(5000, "USD"),
         Money(10000, "CNY"),
@@ -231,3 +242,124 @@ def test_dispute_scope_cannot_be_supplied_by_request() -> None:
     assert result.platform_overcharge_concluded is False
     assert result.difference == Money(200, "USD")
     assert result.fee_schedule_version == "old"
+
+
+@pytest.mark.parametrize(
+    ("attack", "reason"),
+    [
+        ("由于平台错误", "unverified_causal_claim"),
+        ("篡改利润", "missing_grounded_fact"),
+        ("EUR", "contradictory_currency"),
+        ("建议立即自动扣回", "unsupported_claim"),
+    ],
+)
+def test_untrusted_financial_drafts(attack: str, reason: str) -> None:
+    service = build_profit_service_from_golden()
+    order = load_profit_bridge_cases()["acc_028_classroom_baseline"].order
+    orders = [order.order_no]
+    det = service.explain_financial_result(order_nos=orders)
+    assert "贡献利润：300.00 USD" in det.summary
+    draft = (
+        det.summary.replace("300.00 USD", "999.00 USD")
+        if attack == "篡改利润"
+        else det.summary + attack
+    )
+    llm = StubLLMAdapter(default_response=draft)
+    service = replace(service, llm=llm)
+    for candidate in (None, draft):
+        result = service.explain_financial_result(order_nos=orders, candidate_text=candidate)
+        assert result == replace(
+            det,
+            used_fallback=True,
+            fallback_reason=reason,
+            flagged_causal_phrases=(attack,) if attack == "由于平台错误" else (),
+        )
+    assert len(llm.calls) == 1
+
+
+def test_mixed_store_selection_stops_before_llm() -> None:
+    order = load_profit_bridge_cases()["acc_028_classroom_baseline"].order
+    foreign = replace(order, order_no="foreign", store_id="S2")
+    llm = StubLLMAdapter(default_response="跨店汇总")
+    service = replace(
+        build_profit_service_from_golden(),
+        order_repo=InMemoryOrderEconomicsRepository([order, foreign]),
+        llm=llm,
+    )
+    with pytest.raises(ValueError, match="所选订单与对账店铺不一致"):
+        service.explain_financial_result(
+            order_nos=[order.order_no, foreign.order_no],
+            period="2026-01",
+            store_id=order.store_id,
+            as_of=order.as_of,
+        )
+    assert not llm.calls
+
+
+def test_invalid_model_hypotheses_fall_back_as_a_whole() -> None:
+    case = load_reconciliation_cases()["acc_041_missing_fee_rate_pending"]
+    batch = (case.period, case.store_id)
+    service = build_profit_service_from_golden()
+    pack = service.propose_discrepancy_hypotheses(*batch, as_of=case.as_of)
+    rows = [
+        {"discrepancy_id": key, "hypothesis": "是否跨期？", "evidence_checklist": ["结算日期"]}
+        for key in pack.ranked_discrepancy_ids
+    ]
+    invalid = [
+        "invalid JSON",
+        json.dumps(rows[0]),
+        json.dumps(rows[:-1]),
+        json.dumps(rows + rows[:1]),
+    ]
+    for changes in (
+        {"discrepancy_id": "forged"},
+        {"hypothesis": "由于平台错误，出现差异"},
+        {"hypothesis": " "},
+        {"hypothesis": 1},
+        {"evidence_checklist": ["流水", "平台多收费"]},
+        {"evidence_checklist": [" "]},
+        {"evidence_checklist": []},
+        {"evidence_checklist": "流水"},
+    ):
+        invalid.append(json.dumps([*rows[:-1], {**rows[-1], **changes}]))
+    for response in invalid:
+        llm = StubLLMAdapter(default_response=response)
+        modeled = replace(service, llm=llm)
+        assert modeled.propose_discrepancy_hypotheses(*batch, as_of=case.as_of) == pack
+        assert len(llm.calls) == 1
+    with patch.object(llm, "complete", side_effect=RuntimeError) as complete:
+        assert modeled.propose_discrepancy_hypotheses(*batch, as_of=case.as_of) == pack
+        complete.assert_called_once()
+
+
+def test_cannot_forge_refresh_or_hypothesis_permissions() -> None:
+    service = build_profit_service_from_golden()
+    order = load_profit_bridge_cases()["acc_028_classroom_baseline"].order
+    (bridge,) = service.compute_order_profit_bridge(order.order_no)
+    prior = ReportVersionSnapshot(
+        "v1",
+        order.business_date,
+        order.as_of,
+        order.order_no,
+        bridge.contribution_profit,
+        bridge.deduction_scope.items,
+    )
+    result = service.refresh_month_end_report(
+        prior=prior, adjustments=(), new_caliber_version="v2", new_as_of=order.as_of
+    )
+    with pytest.raises(ValueError):
+        replace(result, prior_snapshot_preserved=False)
+    with pytest.raises(ValueError):
+        replace(result, silent_overwrite=True)
+    with pytest.raises(ValueError):
+        replace(result, refund_auto_reversed_net_cost=True)
+    case = load_reconciliation_cases()["acc_041_missing_fee_rate_pending"]
+    pack = service.propose_discrepancy_hypotheses(case.period, case.store_id, as_of=case.as_of)
+    with pytest.raises(ValueError):
+        replace(pack, finance_confirmation_required=False)
+    with pytest.raises(ValueError):
+        replace(pack, dispute_auto_filed=True)
+    with pytest.raises(ValueError):
+        replace(pack, ledger_modified=True)
+    with pytest.raises(ValueError):
+        replace(pack, refund_altered=True)

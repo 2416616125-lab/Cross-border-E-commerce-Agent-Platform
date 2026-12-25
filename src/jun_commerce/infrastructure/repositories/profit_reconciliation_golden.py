@@ -12,10 +12,17 @@ from typing import NoReturn
 from jun_commerce.application import ProfitReconciliationService
 from jun_commerce.domain.profit_reconciliation import (
     CaliberType,
+    DeductionScopeItem,
+    DeductionStatus,
     EvidenceCompleteness,
     OrderEconomicRecord,
     ReconciliationLine,
     SignSemantics,
+)
+from jun_commerce.domain.profit_reconciliation.p2_governance import (
+    MonthEndAdjustment,
+    MonthEndAdjustmentType,
+    ReportVersionSnapshot,
 )
 from jun_commerce.domain.profit_reconciliation.ports import FeeScheduleScope
 from jun_commerce.domain.shared import ExchangeRate, Money, StopReason
@@ -297,4 +304,146 @@ def build_profit_service_from_golden(
         # 汇率随订单保存，避免同日不同情景互相污染。
         InMemoryExchangeRateRepository(),
         fee_rates,
+    )
+
+
+@dataclass(frozen=True)
+class GoldenMonthEndCase:
+    prior: ReportVersionSnapshot
+    adjustments: tuple[MonthEndAdjustment, ...]
+    new_caliber_version: str
+    new_as_of: date
+    expected_profit: Money
+    expected_delta: Money
+
+
+@dataclass(frozen=True)
+class GoldenExplanationCase:
+    order_no: str
+    period: str
+    store_id: str
+    as_of: date
+    evidence_refs: tuple[str, ...]
+    profit_fact: str
+    top_fact: str
+    valid_prefix: str
+    causal_phrase: str
+    tampered_profit: str
+
+
+@dataclass(frozen=True)
+class GoldenHypothesesCase:
+    period: str
+    store_id: str
+    as_of: date
+    finance_owner: str
+    ranked_discrepancy_ids: tuple[str, ...]
+    evidence_checklist: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class GoldenProfitP2Cases:
+    month_end_refresh_case: GoldenMonthEndCase
+    financial_explanation_case: GoldenExplanationCase
+    evidence_hypotheses_case: GoldenHypothesesCase
+
+
+def _month_end_case(value: object) -> GoldenMonthEndCase:
+    case = _row(
+        value, "prior adjustments new_caliber_version new_as_of expected_profit expected_delta"
+    )
+    prior = _row(
+        case["prior"],
+        "caliber_version business_date as_of scope_id currency contribution_profit "
+        "deduction_scope note",
+    )
+    currency = _text(prior["currency"])
+    scope = []
+    for raw in _array(prior["deduction_scope"]):
+        row = _row(raw, "item_name status amount")
+        scope.append(
+            DeductionScopeItem(
+                _text(row["item_name"]),
+                DeductionStatus(_text(row["status"])),
+                _money(row["amount"], currency) if row["amount"] is not None else None,
+            )
+        )
+    snapshot = ReportVersionSnapshot(
+        _text(prior["caliber_version"]),
+        _date(prior["business_date"]),
+        _date(prior["as_of"]),
+        _text(prior["scope_id"]),
+        _money(prior["contribution_profit"], currency),
+        tuple(scope),
+        _text(prior["note"]),
+    )
+    entries = []
+    for raw in _array(case["adjustments"]):
+        row = _row(raw, "adjustment_id adjustment_type amount_delta reason effective_date")
+        entries.append(
+            MonthEndAdjustment(
+                _text(row["adjustment_id"]),
+                MonthEndAdjustmentType(_text(row["adjustment_type"])),
+                _money(row["amount_delta"], currency),
+                _text(row["reason"]),
+                _date(row["effective_date"]),
+            )
+        )
+    return GoldenMonthEndCase(
+        snapshot,
+        tuple(entries),
+        _text(case["new_caliber_version"]),
+        _date(case["new_as_of"]),
+        _money(case["expected_profit"], currency),
+        _money(case["expected_delta"], currency),
+    )
+
+
+def _texts(value: object) -> tuple[str, ...]:
+    items = tuple(_text(item) for item in _array(value))
+    if not items or len(set(items)) != len(items):
+        raise ValueError("Expected nonempty distinct entries")
+    return items
+
+
+def load_profit_p2_cases(
+    directory: Path = DEFAULT_PROFIT_RECONCILIATION_GOLDEN_DIR,
+) -> GoldenProfitP2Cases:
+    data = _row(
+        _read(directory / "p2_cases.json"),
+        "month_end_refresh_case financial_explanation_case evidence_hypotheses_case",
+    )
+    explanation = _row(
+        data["financial_explanation_case"],
+        "order_no period store_id as_of evidence_refs profit_fact top_fact "
+        "valid_prefix causal_phrase tampered_profit",
+    )
+    hypotheses = _row(
+        data["evidence_hypotheses_case"],
+        "period store_id as_of finance_owner ranked_discrepancy_ids evidence_checklist",
+    )
+    for row in (explanation, hypotheses):
+        _date(_text(row["period"]) + "-01")
+    return GoldenProfitP2Cases(
+        _month_end_case(data["month_end_refresh_case"]),
+        GoldenExplanationCase(
+            _text(explanation["order_no"]),
+            _text(explanation["period"]),
+            _text(explanation["store_id"]),
+            _date(explanation["as_of"]),
+            _texts(explanation["evidence_refs"]),
+            _text(explanation["profit_fact"]),
+            _text(explanation["top_fact"]),
+            _text(explanation["valid_prefix"]),
+            _text(explanation["causal_phrase"]),
+            _text(explanation["tampered_profit"]),
+        ),
+        GoldenHypothesesCase(
+            _text(hypotheses["period"]),
+            _text(hypotheses["store_id"]),
+            _date(hypotheses["as_of"]),
+            _text(hypotheses["finance_owner"]),
+            _texts(hypotheses["ranked_discrepancy_ids"]),
+            _texts(hypotheses["evidence_checklist"]),
+        ),
     )

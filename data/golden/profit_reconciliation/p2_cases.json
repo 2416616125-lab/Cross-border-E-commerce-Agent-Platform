@@ -1,0 +1,47 @@
+{
+  "month_end_refresh_case": {
+    "prior": {
+      "caliber_version": "v1",
+      "business_date": "2026-01-05",
+      "as_of": "2026-01-31",
+      "scope_id": "P1",
+      "currency": "USD",
+      "contribution_profit": "300.00",
+      "deduction_scope": [
+        {"item_name": "售出成本", "status": "included", "amount": "200.00"},
+        {"item_name": "平台费", "status": "included", "amount": "120.00"},
+        {"item_name": "履约费", "status": "included", "amount": "80.00"},
+        {"item_name": "广告费", "status": "included", "amount": "150.00"}
+      ],
+      "note": "一月原报表"
+    },
+    "adjustments": [
+      {"adjustment_id": "R1", "adjustment_type": "refund", "amount_delta": "-20.51", "reason": "跨月退款", "effective_date": "2026-02-01"},
+      {"adjustment_id": "F1", "adjustment_type": "fee_adjustment", "amount_delta": "-3.50", "reason": "补扣履约费", "effective_date": "2026-02-02"}
+    ],
+    "new_caliber_version": "v2",
+    "new_as_of": "2026-02-03",
+    "expected_profit": "275.99",
+    "expected_delta": "-24.01"
+  },
+  "financial_explanation_case": {
+    "order_no": "P1",
+    "period": "2026-01",
+    "store_id": "US",
+    "as_of": "2026-01-31",
+    "evidence_refs": ["orders:P1"],
+    "profit_fact": "贡献利润：300.00 USD",
+    "top_fact": "差异条数：0",
+    "valid_prefix": "本次财务分析如下。",
+    "causal_phrase": "由于平台错误",
+    "tampered_profit": "贡献利润：301.00 USD"
+  },
+  "evidence_hypotheses_case": {
+    "period": "2026-01",
+    "store_id": "S2",
+    "as_of": "2026-01-31",
+    "finance_owner": "财务复核岗",
+    "ranked_discrepancy_ids": ["expired:e2:a2", "absent:e1:a1"],
+    "evidence_checklist": ["missing_fee_rate 核对适用费率版本及有效期"]
+  }
+}
