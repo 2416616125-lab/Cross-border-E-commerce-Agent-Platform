@@ -34,9 +34,33 @@ from .p1_operations import (
     recommend_by_business_model,
     validate_and_build_experiment,
 )
+from .p2_operations import (
+    BreakevenBudgetEstimate,
+    DecisionCardOption,
+    ExperimentInterferenceInput,
+    ExperimentInterferenceReport,
+    InterferenceSeverity,
+    InventoryAdsDecisionCard,
+    ProfitScopeNote,
+    StockoutRiskLevel,
+    assess_experiment_interference,
+    build_inventory_ads_decision_card,
+    estimate_ad_breakeven_budget,
+)
 from .ports import AdTrafficRepository
 
 __all__ = [
+    "ProfitScopeNote",
+    "BreakevenBudgetEstimate",
+    "estimate_ad_breakeven_budget",
+    "StockoutRiskLevel",
+    "DecisionCardOption",
+    "InventoryAdsDecisionCard",
+    "build_inventory_ads_decision_card",
+    "InterferenceSeverity",
+    "ExperimentInterferenceInput",
+    "ExperimentInterferenceReport",
+    "assess_experiment_interference",
     "BusinessModel",
     "BusinessModelConstraints",
     "BusinessModelDecision",
