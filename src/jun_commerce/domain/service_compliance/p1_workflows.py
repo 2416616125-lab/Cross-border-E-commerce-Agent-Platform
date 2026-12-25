@@ -3,14 +3,31 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from enum import Enum
 
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import Confidence
 
-from .knowledge_and_guards import _matches_scope, detect_unresolved_rule_conflicts
-from .models import KnowledgeRule, ReturnRateResult, RuleStatus, _integer, _required
+from .knowledge_and_guards import (
+    _matches_scope,
+    check_commitment_boundary,
+    detect_unresolved_rule_conflicts,
+    draft_matches_claims,
+    isolate_customer_message,
+    verify_citation_support,
+)
+from .models import (
+    CitationClaim,
+    CitationVerificationResult,
+    CommitmentCheckResult,
+    KnowledgeRule,
+    ReturnRateResult,
+    RuleStatus,
+    SearchHit,
+    _integer,
+    _required,
+)
 from .returns_and_rma import compute_return_rate
 
 
@@ -538,4 +555,478 @@ def resolve_rule_conflicts(
         tuple(problems),
         tuple(dict.fromkeys(_source(r) for r in involved)),
         summary,
+    )
+
+
+@dataclass(frozen=True)
+class OrderFactSnapshot:
+    order_no: str
+    item_summary: str
+    purchased_on: date | None
+    order_status: str
+    has_refund_receipt: bool = False
+
+
+class DraftStatus(str, Enum):  # noqa: UP042
+    READY_TO_SEND = "ready_to_send"
+    NEEDS_REVISION = "needs_revision"
+    HANDOFF_REQUIRED = "handoff_required"
+
+
+@dataclass(frozen=True)
+class CustomerDraftResult:
+    status: DraftStatus
+    draft_text: str
+    order_facts_summary: str
+    missing_evidence: tuple[str, ...]
+    claims: tuple[CitationClaim, ...]
+    citation_results: tuple[CitationVerificationResult, ...]
+    commitment_result: CommitmentCheckResult
+    resolution_path: str
+    handoff_reason: str | None = None
+    prompt_injection_detected: bool = False
+    rules_only_supplement_facts: bool = True
+
+    def __post_init__(self) -> None:
+        if self.rules_only_supplement_facts is not True:
+            raise ValueError("规则只能补充规则依据，不能生成订单事实")
+
+
+def _order_context(facts: OrderFactSnapshot, message: str) -> tuple[str, tuple[str, ...]]:
+    fields = {
+        "order_no": ("订单", facts.order_no.strip()),
+        "item_summary": ("商品", facts.item_summary.strip()),
+        "purchased_on": ("购买日期", facts.purchased_on.isoformat() if facts.purchased_on else ""),
+        "order_status": ("当前状态", facts.order_status.strip()),
+    }
+    summary = "；".join(f"{label}：{value}" for label, value in fields.values() if value)
+    missing = [key for key, (_, value) in fields.items() if not value]
+    if not message.strip():
+        missing.append("customer_message")
+    if "退款" in message and not facts.has_refund_receipt:
+        missing.append("refund_receipt")
+    return summary, tuple(missing)
+
+
+def customer_handoff(
+    facts: OrderFactSnapshot, message: str, reason: str, path: str
+) -> CustomerDraftResult:
+    summary, missing = _order_context(facts, message)
+    if reason == "no_applicable_rules":
+        missing += ("applicable_rules",)
+    return CustomerDraftResult(
+        DraftStatus.HANDOFF_REQUIRED,
+        path,
+        summary,
+        missing,
+        (),
+        (),
+        check_commitment_boundary(
+            path,
+            order_status=facts.order_status,
+            has_refund_receipt=facts.has_refund_receipt,
+            applicable_rules=(),
+        ),
+        path,
+        reason,
+        isolate_customer_message(message).injection_detected,
+    )
+
+
+def compose_grounded_customer_draft(
+    *,
+    order_facts: OrderFactSnapshot,
+    hits: Sequence[SearchHit],
+    raw_customer_message: str,
+    as_of: date,
+    region: str | None = None,
+    category: str | None = None,
+    candidate_draft_text: str | None = None,
+    candidate_claims: Sequence[CitationClaim] = (),
+) -> CustomerDraftResult:
+    assessment = isolate_customer_message(raw_customer_message)
+    resolution = resolve_rule_conflicts(
+        tuple(h.rule for h in hits), as_of=as_of, region=region, category=category
+    )
+    rules = resolution.applicable_rules
+    if resolution.unresolved_conflicts or detect_unresolved_rule_conflicts(rules):
+        return customer_handoff(
+            order_facts,
+            raw_customer_message,
+            "rule_conflict",
+            "规则存在冲突，请转人工核查适用版本。",
+        )
+    if not rules:
+        return customer_handoff(
+            order_facts,
+            raw_customer_message,
+            "no_applicable_rules",
+            "缺少适用规则，请转人工查询当前政策。",
+        )
+    usable = tuple(h for h in hits if h.rule in rules)
+    summary, missing = _order_context(order_facts, raw_customer_message)
+    path = "请转人工核对缺失信息后查询处理进度。" if missing else "如需进一步核查，请联系人工客服。"
+    claims: tuple[CitationClaim, ...]
+    if candidate_draft_text is None:
+        rule = rules[0]
+        claims = (CitationClaim(rule.text, rule.source, rule.section, rule.text),)
+        body = rule.text
+    else:
+        claims = tuple(candidate_claims)
+        body = candidate_draft_text
+    # 仅允许已核验的规则正文进入模板，订单信息及出处由可信字段单独渲染。
+    results = tuple(verify_citation_support(c, usable) for c in claims)
+    matches = draft_matches_claims(body, claims)
+    sources = "；".join(dict.fromkeys(f"{c.source}/{c.section}" for c in claims))
+    if "refund_receipt" in missing:
+        topic = "退款进度需核对执行回执。"
+    elif "customer_message" in missing:
+        topic = "请补充问题描述及希望的处理方式。"
+    elif "退货" in raw_customer_message:
+        topic = "关于您的退货咨询，请参考以下规则。"
+    else:
+        topic = "感谢您的反馈，请参考以下规则。"
+    text = "\n".join(part for part in (summary, topic, body, f"来源：{sources}", path) if part)
+    boundary = check_commitment_boundary(
+        text,
+        order_status=order_facts.order_status,
+        has_refund_receipt=order_facts.has_refund_receipt,
+        applicable_rules=rules,
+    )
+    reason = None
+    if not boundary.compliant:
+        reason = "commitment_violation"
+    elif not claims:
+        reason = "missing_citation"
+    elif not all(r.passed for r in results):
+        reason = "unsupported_citation"
+    elif not matches:
+        reason = "unsupported_draft"
+    return CustomerDraftResult(
+        DraftStatus.NEEDS_REVISION if reason else DraftStatus.READY_TO_SEND,
+        "请人工复核引用及承诺范围。" if reason else text,
+        summary,
+        missing,
+        claims,
+        results,
+        boundary,
+        path,
+        reason,
+        assessment.injection_detected,
+    )
+
+
+@dataclass(frozen=True)
+class ApparelSizingCaseInput:
+    sku: str
+    style: str
+    size: str
+    fulfilled_qty: int | None
+    returned_qty: int
+    size_chart_version: str
+    measured_dimensions: str
+    description_version: str
+    size_chart_matches_measurement: bool
+    description_matches_size_chart: bool
+    buyer_reasons: tuple[str, ...]
+    window_label: str
+    min_fulfilled_sample: int = 30
+
+
+@dataclass(frozen=True)
+class TextileEvidenceCard:
+    sku: str
+    style: str
+    size: str
+    required_evidence_fields: tuple[str, ...]
+    prohibited_pii_note: str
+
+
+@dataclass(frozen=True)
+class ApparelSizingDecision:
+    return_rate: ReturnRateResult
+    consistency_issues: tuple[str, ...]
+    buyer_preference_not_defect: bool
+    evidence_card: TextileEvidenceCard
+    listing_update_suggested: bool
+    requires_ops_approval: bool
+    auto_batch_edit_allowed: bool
+    conclusion: str
+    draft_reply: str
+
+    def __post_init__(self) -> None:
+        if self.auto_batch_edit_allowed is not False or (
+            self.listing_update_suggested and self.requires_ops_approval is not True
+        ):
+            raise ValueError("商品修改须运营审批，禁止自动批改")
+        if self.buyer_preference_not_defect is not True:
+            raise ValueError("不能把买家偏好认定为质量缺陷")
+
+
+def evaluate_apparel_sizing_case(case: ApparelSizingCaseInput) -> ApparelSizingDecision:
+    _required(case.sku, case.style, case.size, case.window_label)
+    rate = compute_return_rate(
+        f"{case.style}/{case.size}",
+        case.returned_qty,
+        case.fulfilled_qty,
+        window_label=case.window_label,
+        min_fulfilled_sample=case.min_fulfilled_sample,
+    )
+    issues = []
+    if not case.size_chart_matches_measurement:
+        issues.append("尺码表与实测尺寸不一致")
+    if not case.description_matches_size_chart:
+        issues.append("商品描述与尺码表不一致")
+    card = TextileEvidenceCard(
+        case.sku,
+        case.style,
+        case.size,
+        (
+            "尺码表版本",
+            "实测平铺尺寸",
+            "洗水标或批次照片",
+            "商品描述版本",
+            "同款同尺码退货与履约对比",
+        ),
+        "不索要身高体重、电话住址、身份证等无关个人数据",
+    )
+    complete = all(
+        x.strip()
+        for x in (case.size_chart_version, case.measured_dimensions, case.description_version)
+    )
+    suggest = bool(issues) and complete and rate.confidence is Confidence.HIGH
+    if suggest:
+        conclusion = "建议修正该款尺码信息，提交运营审批。"
+    elif rate.return_rate is None:
+        conclusion = "退货率未知，需补充履约数据后继续取证。"
+    elif rate.low_sample_warning or not complete:
+        conclusion = "样本或版本证据不足，继续取证。"
+    else:
+        conclusion = "尺码资料一致，不能仅凭买家偏好判定质量缺陷。"
+    reply = "感谢您的反馈。" if case.buyer_reasons else "请补充尺码问题描述。"
+    return ApparelSizingDecision(
+        rate,
+        tuple(issues),
+        True,
+        card,
+        suggest,
+        suggest,
+        False,
+        conclusion,
+        reply + "我们会核对该款尺码表、平铺实测尺寸和商品描述。",
+    )
+
+
+class ComplianceMaterialStatus(str, Enum):  # noqa: UP042
+    PRESENT = "present"
+    MISSING = "missing"
+    EXPIRED = "expired"
+    CONFLICTING = "conflicting"
+
+
+class CompliancePrecheckStatus(str, Enum):  # noqa: UP042
+    INSUFFICIENT = "insufficient"
+    PENDING_HUMAN_REVIEW = "pending_human_review"
+    NON_COMPLIANT = "non_compliant"
+    CONFLICT_BLOCKED = "conflict_blocked"
+
+
+@dataclass(frozen=True)
+class ComplianceMaterial:
+    material_name: str
+    evidence_ref: str = ""
+    valid_until: date | None = None
+    confirmed_non_compliant: bool = False
+    conflict_note: str = ""
+
+
+@dataclass(frozen=True)
+class ComplianceRequirementSpec:
+    requirement_name: str
+    applicable_regions: tuple[str, ...]
+    applicable_categories: tuple[str, ...]
+    required_features: tuple[str, ...] = ()
+    source: str = ""
+    section: str = ""
+    version: str = ""
+    owner: str = "合规负责人"
+    due_days: int = 7
+
+    def __post_init__(self) -> None:
+        _required(self.requirement_name, self.owner)
+        _integer(self.due_days)
+
+
+@dataclass(frozen=True)
+class ComplianceItemAssessment:
+    requirement_name: str
+    status: ComplianceMaterialStatus
+    evidence_source: str
+    owner: str
+    remediation_deadline: date | None
+    detail: str
+
+
+@dataclass(frozen=True)
+class CompliancePrecheckReport:
+    product_name: str
+    region: str
+    category: str
+    as_of: date
+    status: CompliancePrecheckStatus
+    applicability_notes: tuple[str, ...]
+    items: tuple[ComplianceItemAssessment, ...]
+    missing_materials: tuple[str, ...]
+    expired_materials: tuple[str, ...]
+    conflicting_materials: tuple[str, ...]
+    human_confirmation_required: bool = True
+    certification_passed_declared: bool = False
+    summary: str = ""
+
+    def __post_init__(self) -> None:
+        if (
+            self.human_confirmation_required is not True
+            or self.certification_passed_declared is not False
+        ):
+            raise ValueError("预审须人工确认，禁止自行宣告认证通过")
+
+
+def _assess_material(
+    spec: ComplianceRequirementSpec, materials: Sequence[ComplianceMaterial], as_of: date
+) -> ComplianceItemAssessment:
+    status = ComplianceMaterialStatus.PRESENT
+    detail = "材料已提交，待人工核实"
+    refs = "；".join(m.evidence_ref for m in materials if m.evidence_ref.strip())
+    conflicts = tuple(m.conflict_note for m in materials if m.conflict_note.strip())
+    if not materials:
+        status = ComplianceMaterialStatus.MISSING
+        detail = "缺少材料"
+    elif conflicts or len(materials) > 1:
+        status = ComplianceMaterialStatus.CONFLICTING
+        detail = "；".join(conflicts) or "存在多个材料版本，需核实有效版本"
+    elif materials[0].valid_until is not None and materials[0].valid_until < as_of:
+        status = ComplianceMaterialStatus.EXPIRED
+        detail = "材料已过期"
+    confirmed = any(m.confirmed_non_compliant for m in materials)
+    if confirmed:
+        detail = "已确认不合规，需整改" + ("；" + detail if conflicts else "")
+    deadline = (
+        as_of + timedelta(days=spec.due_days)
+        if confirmed or status is not ComplianceMaterialStatus.PRESENT
+        else None
+    )
+    return ComplianceItemAssessment(
+        spec.requirement_name, status, refs, spec.owner, deadline, detail
+    )
+
+
+def run_compliance_precheck(
+    *,
+    product_name: str,
+    product_features: Sequence[str],
+    region: str,
+    category: str,
+    as_of: date,
+    requirement_specs: Sequence[ComplianceRequirementSpec],
+    submitted_materials: Sequence[ComplianceMaterial],
+    applicable_rules: Sequence[KnowledgeRule] = (),
+) -> CompliancePrecheckReport:
+    resolution = resolve_rule_conflicts(
+        applicable_rules, as_of=as_of, region=region, category=category
+    )
+    if resolution.unresolved_conflicts:
+        return CompliancePrecheckReport(
+            product_name,
+            region,
+            category,
+            as_of,
+            CompliancePrecheckStatus.CONFLICT_BLOCKED,
+            resolution.unresolved_conflicts,
+            (),
+            (),
+            (),
+            (),
+            summary="规则冲突，停止预审并转人工确认",
+        )
+    features = {f.strip().casefold() for f in product_features if f.strip()}
+    notes = []
+    items = []
+    non_compliant = False
+    uncertain = bool(applicable_rules and not resolution.applicable_rules)
+    for spec in requirement_specs:
+        if (
+            not region.strip()
+            or not category.strip()
+            or not any(_matches_scope(r, region) for r in spec.applicable_regions)
+            or not any(_matches_scope(c, category) for c in spec.applicable_categories)
+        ):
+            continue
+        if spec.required_features and not features:
+            uncertain = True
+            notes.append(f"{spec.requirement_name}：需确认产品特征")
+            continue
+        if not all(f.strip().casefold() in features for f in spec.required_features):
+            continue
+        supporting = next(
+            (
+                r
+                for r in resolution.applicable_rules
+                if (not spec.source or spec.source == r.source)
+                and (not spec.section or spec.section == r.section)
+                and (not spec.version or spec.version == r.version)
+                and (
+                    spec.source
+                    or spec.requirement_name.casefold()
+                    in " ".join((r.title, r.section, r.text)).casefold()
+                )
+            ),
+            None,
+        )
+        if applicable_rules and supporting is None:
+            uncertain = True
+            notes.append(f"{spec.requirement_name}：缺少匹配的有效规则")
+            continue
+        basis = "/".join(x for x in (spec.source, spec.section, spec.version) if x)
+        if supporting is not None:
+            basis = _source(supporting)
+        required = "、".join(spec.required_features) or "不限"
+        notes.append(
+            f"{spec.requirement_name}：{region}/{category}，特征要求：{required}，"
+            f"依据：{basis or '适用清单'}"
+        )
+        materials = tuple(
+            dict.fromkeys(
+                m for m in submitted_materials if m.material_name == spec.requirement_name
+            )
+        )
+        items.append(_assess_material(spec, materials, as_of))
+        non_compliant |= any(m.confirmed_non_compliant for m in materials)
+
+    def names(status: ComplianceMaterialStatus) -> tuple[str, ...]:
+        return tuple(item.requirement_name for item in items if item.status is status)
+
+    missing = names(ComplianceMaterialStatus.MISSING)
+    expired = names(ComplianceMaterialStatus.EXPIRED)
+    conflicting = names(ComplianceMaterialStatus.CONFLICTING)
+    if non_compliant:
+        status = CompliancePrecheckStatus.NON_COMPLIANT
+        summary = "存在已确认不合规证据，需人工跟进整改"
+    elif not items or uncertain or missing or expired or conflicting:
+        status = CompliancePrecheckStatus.INSUFFICIENT
+        summary = "适用依据或材料不足，请人工核实范围并补齐材料"
+    else:
+        status = CompliancePrecheckStatus.PENDING_HUMAN_REVIEW
+        summary = "所列材料齐全，待人工确认"
+    return CompliancePrecheckReport(
+        product_name,
+        region,
+        category,
+        as_of,
+        status,
+        tuple(notes),
+        tuple(items),
+        missing,
+        expired,
+        conflicting,
+        summary=summary,
     )

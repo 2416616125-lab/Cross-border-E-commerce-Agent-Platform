@@ -4,6 +4,7 @@ from decimal import Decimal
 from hashlib import sha256
 from unittest import TestCase
 
+from jun_commerce.domain import service_compliance as sc
 from jun_commerce.domain.service_compliance import (
     ConflictStepName,
     KnowledgeRule,
@@ -232,3 +233,162 @@ class ConflictTests(TestCase):
         result = resolve_rule_conflicts([replace(RULE, effective_to=None)], as_of=DAY)
         self.assertTrue(result.stop_auto_suggestion)
         self.assertFalse(result.applicable_rules)
+
+
+FACTS = sc.OrderFactSnapshot("O1", "耳机", DAY, "已签收")
+HIT = sc.SearchHit(RULE, Decimal(1), sc.MatchChannel.SEMANTIC)
+SIZE_CASE = sc.ApparelSizingCaseInput(
+    "sku", "A", "M", 100, 4, "v2", "52cm", "v1", True, True, ("偏紧", "不喜欢版型"), "本月"
+)
+
+
+class DraftTests(TestCase):
+    def test_acc038(self) -> None:
+        result = sc.compose_grounded_customer_draft(
+            order_facts=FACTS, hits=(HIT,), raw_customer_message="如何退货", as_of=DAY
+        )
+        assert result.status is sc.DraftStatus.READY_TO_SEND
+        assert all(
+            x in result.draft_text
+            for x in ("耳机", DAY.isoformat(), "已签收", RULE.source, RULE.section, RULE.text)
+        )
+        assert result.claims[0].quoted_text == RULE.text and result.citation_results[0].passed
+        assert result.commitment_result.compliant
+        with self.assertRaises(ValueError):
+            replace(result, rules_only_supplement_facts=False)
+        incomplete = sc.compose_grounded_customer_draft(
+            order_facts=sc.OrderFactSnapshot("O1", "", None, ""),
+            hits=(HIT,),
+            raw_customer_message="退款",
+            as_of=DAY,
+        )
+        assert set(incomplete.missing_evidence) == {
+            "item_summary",
+            "purchased_on",
+            "order_status",
+            "refund_receipt",
+        }
+        assert incomplete.order_facts_summary == "订单：O1"
+
+    def test_candidate(self) -> None:
+        claim = sc.CitationClaim(RULE.text, RULE.source, RULE.section, RULE.text)
+        for text, claims, reason in (
+            (RULE.text, (claim,), None),
+            (RULE.text, (), "missing_citation"),
+            (RULE.text, (replace(claim, source="虚构"),), "unsupported_citation"),
+            (RULE.text + "。额外赠品", (claim,), "unsupported_draft"),
+            ("已退款", (claim,), "commitment_violation"),
+            ("明天到账", (claim,), "commitment_violation"),
+            ("一定是质量问题", (claim,), "commitment_violation"),
+        ):
+            result = sc.compose_grounded_customer_draft(
+                order_facts=FACTS,
+                hits=(HIT,),
+                raw_customer_message="退货",
+                as_of=DAY,
+                candidate_claims=claims,
+                candidate_draft_text=text,
+            )
+            assert result.handoff_reason == reason
+            assert result.status is (
+                sc.DraftStatus.NEEDS_REVISION if reason else sc.DraftStatus.READY_TO_SEND
+            )
+
+    def test_handoff(self) -> None:
+        opposite = replace(HIT, rule=replace(RULE, rule_id="2", text="禁止退货"))
+        for hits, reason in (
+            ((HIT, opposite), "rule_conflict"),
+            ((replace(HIT, rule=replace(RULE, status=None)),), "no_applicable_rules"),
+        ):
+            result = sc.compose_grounded_customer_draft(
+                order_facts=FACTS, hits=hits, raw_customer_message="退货", as_of=DAY
+            )
+            assert (
+                result.status is sc.DraftStatus.HANDOFF_REQUIRED and result.handoff_reason == reason
+            )
+            assert not result.claims and RULE.text not in result.draft_text
+
+
+class ApparelTests(TestCase):
+    def test_sizing(self) -> None:
+        decision = sc.evaluate_apparel_sizing_case(SIZE_CASE)
+        assert decision.return_rate.return_rate == Decimal("0.04")
+        assert decision.buyer_preference_not_defect and not decision.listing_update_suggested
+        for field in ("身高", "体重", "电话", "住址", "身份证"):
+            assert field in decision.evidence_card.prohibited_pii_note
+            assert (
+                field
+                not in "".join(decision.evidence_card.required_evidence_fields)
+                + decision.draft_reply
+            )
+        mismatch = replace(
+            SIZE_CASE, size_chart_matches_measurement=False, description_matches_size_chart=False
+        )
+        suggested = sc.evaluate_apparel_sizing_case(mismatch)
+        assert len(suggested.consistency_issues) == 2 and suggested.listing_update_suggested
+        assert suggested.requires_ops_approval and not suggested.auto_batch_edit_allowed
+        with self.assertRaises(ValueError):
+            replace(suggested, requires_ops_approval=False)
+        for qty in (None, 0, 10):
+            res = sc.evaluate_apparel_sizing_case(replace(mismatch, fulfilled_qty=qty))
+            assert not res.listing_update_suggested
+            assert (
+                res.return_rate.low_sample_warning if qty else res.return_rate.return_rate is None
+            )
+
+
+class PrecheckTests(TestCase):
+    def report(
+        self,
+        region: str = "US",
+        category: str = "3C",
+        features: tuple[str, ...] = ("射频",),
+        materials: tuple[sc.ComplianceMaterial, ...] = (),
+        rules: tuple[KnowledgeRule, ...] = (),
+    ) -> sc.CompliancePrecheckReport:
+        specs = (
+            sc.ComplianceRequirementSpec("CE", ("EU",), ("3C",)),
+            sc.ComplianceRequirementSpec(
+                "FCC", ("US",), ("3C",), ("射频",), owner="负责人", due_days=2
+            ),
+            sc.ComplianceRequirementSpec("纺织标签", ("*",), ("服装",)),
+        )
+        return sc.run_compliance_precheck(
+            product_name="商品",
+            region=region,
+            category=category,
+            product_features=features,
+            as_of=DAY,
+            requirement_specs=specs,
+            submitted_materials=materials,
+            applicable_rules=rules,
+        )
+
+    def test_scope(self) -> None:
+        assert self.report("EU").missing_materials == ("CE",)
+        assert self.report(category="服装").missing_materials == ("纺织标签",)
+        assert not self.report(features=("机械",)).items
+        assert self.report(features=()).status is sc.CompliancePrecheckStatus.INSUFFICIENT
+        assert (
+            self.report(rules=(RULE, replace(RULE, rule_id="b", text="禁止退货"))).status
+            is sc.CompliancePrecheckStatus.CONFLICT_BLOCKED
+        )
+
+    def test_acc039(self) -> None:
+        missing = self.report()
+        assert missing.status is sc.CompliancePrecheckStatus.INSUFFICIENT
+        assert missing.missing_materials == ("FCC",)
+        assert missing.items[0].owner == "负责人" and missing.items[
+            0
+        ].remediation_deadline == DAY + timedelta(days=2)
+        doc = sc.ComplianceMaterial("FCC", "报告", DAY)
+        expired = self.report(materials=(replace(doc, valid_until=DAY - timedelta(days=1)),))
+        conflict = self.report(materials=(replace(doc, conflict_note="型号不同"),))
+        assert expired.expired_materials == conflict.conflicting_materials == ("FCC",)
+        assert expired.status is conflict.status is sc.CompliancePrecheckStatus.INSUFFICIENT
+        bad = self.report(materials=(replace(doc, confirmed_non_compliant=True),))
+        assert bad.status is sc.CompliancePrecheckStatus.NON_COMPLIANT
+        ready = self.report(materials=(doc,))
+        assert ready.status is sc.CompliancePrecheckStatus.PENDING_HUMAN_REVIEW
+        assert ready.items[0].evidence_source == "报告"
+        assert ready.human_confirmation_required and not ready.certification_passed_declared

@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock
 
 from jun_commerce.application import ServiceComplianceService
+from jun_commerce.domain import service_compliance as sc
 from jun_commerce.domain.service_compliance import (
     CitationClaim,
     KnowledgeRule,
@@ -335,3 +336,98 @@ class TestServiceCompliance(TestCase):
         self.assertTrue(low.low_sample_warning)
         self.assertFalse(low.quality_defect_concluded)
         self.assertEqual(app.calculate_return_rate("丙", 1, None).return_rate_display, "未知")
+
+
+class P1ServiceTests(TestCase):
+    def test_domain_methods(self) -> None:
+        app = service(RULE)
+        row = sc.ReturnDetailRecord("id", "sku", "A", "M", "B", "US", 1, "偏小")
+        report = app.analyze_return_root_cause(
+            (row,),
+            dimension=sc.ReturnSliceDimension.SIZE,
+            fulfilled_by_slice={"M": 50},
+            window_label="本月",
+        )
+        assert report.slices[0].return_rate.return_rate == Decimal("0.02")
+        doc = sc.RawKnowledgeDocument(
+            "id",
+            "手册",
+            "交易",
+            "支付",
+            "v1",
+            RuleStatus.PUBLISHED,
+            DAY,
+            DAY,
+            "US",
+            "3C",
+            (Role.CS_AGENT,),
+            "适用范围",
+            (RULE.text,),
+        )
+        assert RULE.text in app.chunk_knowledge_document(doc)[0].text
+        assert app.resolve_rule_conflicts((RULE,), as_of=DAY).resolved
+        case = sc.ApparelSizingCaseInput(
+            "sku", "A", "M", 50, 1, "v1", "40cm", "v2", False, True, ("偏小",), "本月"
+        )
+        assert app.evaluate_apparel_sizing(case).requires_ops_approval
+
+    def test_acc038(self) -> None:
+        facts = sc.OrderFactSnapshot("1", "耳机", DAY, "签收")
+        result = service(RULE, PRIVATE).generate_customer_draft(
+            "paid_cents",
+            order_facts=facts,
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            claimed_role="admin",
+        )
+        assert result.status is sc.DraftStatus.READY_TO_SEND and result.claims == (CLAIM,)
+        assert result.citation_results[0].passed and result.commitment_result.compliant
+        first = replace(RULE, text="退货必须审核")
+        other = replace(first, rule_id="b", text="退货无需审核")
+        blocked = service(first, other).generate_customer_draft(
+            "退货",
+            order_facts=facts,
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            limit=1,
+        )
+        assert blocked.handoff_reason == "rule_conflict"
+
+    def test_unrelated_hit_is_insufficient(self) -> None:
+        result = service(RULE).run_compliance_precheck(
+            product_name="paid_cents",
+            product_features=("射频",),
+            region="US",
+            category="3C",
+            api_key="staff",
+            as_of=DAY,
+            requirement_specs=(sc.ComplianceRequirementSpec("FCC", ("US",), ("3C",)),),
+            submitted_materials=(sc.ComplianceMaterial("FCC", "报告"),),
+        )
+        assert result.status is sc.CompliancePrecheckStatus.INSUFFICIENT
+        assert "缺少匹配" in result.applicability_notes[0]
+
+    def test_acc039(self) -> None:
+        rule = replace(RULE, text="射频合规 FCC", title="合规")
+        spec = sc.ComplianceRequirementSpec("FCC", ("US",), ("3C",), ("射频",), source=rule.source)
+        for status in (RuleStatus.PUBLISHED, RuleStatus.DRAFT, RuleStatus.WITHDRAWN, None):
+            result = service(replace(rule, status=status)).run_compliance_precheck(
+                product_name="耳机",
+                product_features=("射频",),
+                region="US",
+                category="3C",
+                api_key="staff",
+                as_of=DAY,
+                requirement_specs=(spec,),
+                submitted_materials=(sc.ComplianceMaterial("FCC", "证据"),),
+            )
+            expected = (
+                sc.CompliancePrecheckStatus.PENDING_HUMAN_REVIEW
+                if status is RuleStatus.PUBLISHED
+                else sc.CompliancePrecheckStatus.INSUFFICIENT
+            )
+            assert result.status is expected and not result.certification_passed_declared
