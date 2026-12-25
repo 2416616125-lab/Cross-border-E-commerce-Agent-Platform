@@ -37,6 +37,7 @@ class ProductResearchChatResponse(BaseModel):
     tool_result: dict[str, object] | None = None
     early_stop_reason: str | None
     pipeline_stages: list[str]
+    pipeline_stage_results: list[dict[str, object]] = Field(default_factory=list)
     report_markdown: str
 
 

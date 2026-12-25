@@ -6,6 +6,7 @@ from .calculators import (
     compute_keyword_research,
     compute_review_analysis,
     compute_supplier_sourcing,
+    derive_composite_score_input,
 )
 from .models import (
     PIPELINE_STAGE_ORDER,
@@ -42,6 +43,7 @@ __all__ = [
     "compute_keyword_research",
     "compute_supplier_sourcing",
     "compute_composite_score",
+    "derive_composite_score_input",
     "CategoryDataPort",
     "ReviewDataPort",
     "KeywordDataPort",

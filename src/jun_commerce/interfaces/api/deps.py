@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -44,7 +44,12 @@ from jun_commerce.infrastructure.repositories.supply_chain_golden import (
     load_main_scenarios,
     load_stop_cases,
 )
-from jun_commerce.infrastructure.scrapers.golden_loader import load_golden_research_provider
+from jun_commerce.infrastructure.scrapers import (
+    InMemoryResearchDataProvider,
+    ResearchTTLCache,
+    build_research_data_provider,
+    load_golden_fee_schedules,
+)
 
 
 class ConcurrencyLimitExceeded(Exception):  # noqa: N818
@@ -78,9 +83,13 @@ stage_listener: ContextVar[Callable[[PipelineStage], None] | None] = ContextVar(
 
 class StreamingResearchService(ProductResearchService):
     def _execute(
-        self, stage: PipelineStage, request: ParsedIntent, profit: ProfitInput | None
+        self,
+        stage: PipelineStage,
+        request: ParsedIntent,
+        profit: ProfitInput | None,
+        previous: Mapping[PipelineStage, ToolResult[object]] | None = None,
     ) -> ToolResult[object]:
-        result = super()._execute(stage, request, profit)
+        result = super()._execute(stage, request, profit, previous)
         listener = stage_listener.get()
         if listener is not None:
             listener(stage)
@@ -142,7 +151,13 @@ def build_default_container(
             if settings.llm_provider == "stub"
             else build_llm_adapter(settings)
         )
-    provider = load_golden_research_provider()
+    provider = build_research_data_provider(settings)
+    if isinstance(provider, InMemoryResearchDataProvider):
+        fees = provider
+    else:
+        fees = InMemoryResearchDataProvider()
+        for schedule in load_golden_fee_schedules():
+            fees.set_fee_schedule(schedule)
     main_scenarios = load_main_scenarios()
     main = main_scenarios[0]
     supply = build_service_from_golden(main)
@@ -206,8 +221,9 @@ def build_default_container(
             provider,
             provider,
             provider,
-            provider,
+            fees,
             llm,
+            cache=ResearchTTLCache(ttl_seconds=settings.cache_ttl_hours * 3600),
             target_profit_margin=settings.default_target_profit_margin,
         ),
         supply_chain_service=supply,

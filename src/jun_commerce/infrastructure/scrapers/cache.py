@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import replace
 from math import isfinite
 from threading import Lock
 from time import monotonic
 
-from jun_commerce.domain.product_research.models import ToolResult
+from jun_commerce.domain.product_research.models import SnapshotLimit, ToolResult
+from jun_commerce.domain.shared.evidence import Confidence
 
 
 def make_cache_key(tool_name: str, marketplace: str, params: Mapping[str, object]) -> str:
@@ -54,7 +55,25 @@ class ResearchTTLCache:
             self._hits += 1
         return replace(entry[1], cached=True)
 
+    @staticmethod
+    def is_cacheable(result: ToolResult[object]) -> bool:
+        data = result.data
+        if data is None or isinstance(data, SnapshotLimit):
+            return False
+        if isinstance(data, (str, bytes, Sequence, Mapping, Set)) and len(data) == 0:
+            return False
+        flags = ("failed", "used_fallback", "partial_failure")
+        return (
+            result.error is None
+            and not result.partial_failure
+            and result.confidence is not Confidence.LOW
+            and not any(getattr(data, flag, False) for flag in flags)
+            and not (isinstance(data, Mapping) and any(data.get(flag) for flag in flags))
+        )
+
     def set(self, key: str, result: ToolResult[object]) -> None:
+        if not self.is_cacheable(result):
+            return
         with self._lock:
             self._expire()
             self._entries.pop(key, None)

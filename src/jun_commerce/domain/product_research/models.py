@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import ItemsView, Iterator, Mapping, ValuesView
+from collections.abc import ItemsView, Iterator, Mapping, Sequence, ValuesView
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -224,6 +224,17 @@ def contains_unsupported(value: object) -> bool:
     return isinstance(value, SnapshotLimit)
 
 
+class IncompleteRows(tuple[T, ...]):
+    """与采集端口的序列契约兼容，失败信息仅属于本次请求。"""
+
+    failures: tuple[tuple[str, str], ...]
+
+    def __new__(cls, rows: Sequence[T], failures: Mapping[str, str]) -> IncompleteRows[T]:
+        sample = super().__new__(cls, rows)
+        sample.failures = tuple(failures.items())
+        return sample
+
+
 @dataclass(frozen=True)
 class ToolResult(Generic[T]):
     tool_name: str
@@ -234,6 +245,7 @@ class ToolResult(Generic[T]):
     updated_at: datetime
     cached: bool = False
     error: str | None = None
+    partial_failure: bool = False
 
     def __post_init__(self) -> None:
         if self.updated_at.utcoffset() != timedelta(0):

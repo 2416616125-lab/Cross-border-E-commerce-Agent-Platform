@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from unittest.mock import Mock
@@ -6,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from jun_commerce.config import Settings
-from jun_commerce.domain.product_research.models import Marketplace, ToolResult
+from jun_commerce.domain.product_research.models import Marketplace, ToolResult, TrendPoint
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.scrapers import (
@@ -28,7 +29,14 @@ def test_cache_expiry_and_statistics():
     cache = ResearchTTLCache(clock=lambda: now)
     key = make_cache_key("trend", "US", {"a": 1, "b": {"c": 2, "d": 3}})
     assert key == cache.make_cache_key("trend", "US", {"b": {"d": 3, "c": 2}, "a": 1})
-    result = ToolResult("trend", (), "test", "fixture", Confidence.LOW, datetime.now(UTC))
+    result = ToolResult(
+        "trend",
+        (TrendPoint("2026-01", Decimal(45)),),
+        "test",
+        "fixture",
+        Confidence.HIGH,
+        datetime.now(UTC),
+    )
     assert cache.get(key) is None
     cache.set(key, result)
     now = 21599
@@ -40,6 +48,9 @@ def test_cache_expiry_and_statistics():
     cache.set("other", result)
     assert cache.clear() == 2 and cache.clear() == 0
     assert cache.stats()["hits"] == 1
+    cache.set(key, replace(result, confidence=Confidence.LOW))
+    cache.set("other", replace(result, error="timeout"))
+    assert cache.stats()["entries"] == 0
 
 
 def test_http_sources():
@@ -122,3 +133,20 @@ def test_data_provider_factory():
         Settings(_env_file=None, research_data_mode="http", scraper_max_retries=1)
     )
     assert isinstance(http, HttpResearchDataProvider) and http.max_retries == 1
+
+
+@pytest.mark.parametrize("value", [None, (), [], {}, set(), frozenset(), "", b""])
+def test_cache_rejects_empty_snapshots(value: object) -> None:
+    cache = ResearchTTLCache()
+    result = ToolResult("sample", value, "fixture", "empty", Confidence.HIGH, datetime.now(UTC))
+    cache.set("sample", result)
+    assert cache.get("sample") is None
+
+
+@pytest.mark.parametrize("value", [0, Decimal("0"), False])
+def test_cache_preserves_scalar_zero(value: object) -> None:
+    cache = ResearchTTLCache()
+    result = ToolResult("sample", value, "fixture", "zero", Confidence.HIGH, datetime.now(UTC))
+    cache.set("sample", result)
+    hit = cache.get("sample")
+    assert hit and hit.cached and hit.data is value

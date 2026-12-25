@@ -3,10 +3,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
-from decimal import Decimal, localcontext
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 from jun_commerce.domain.product_research.calculators import (
@@ -19,6 +18,8 @@ from jun_commerce.domain.product_research.calculators import (
     compute_review_analysis,
     compute_supplier_sourcing,
     compute_trend_analysis,
+    degraded_score_inputs,
+    derive_composite_score_input,
     evaluate_stage,
 )
 from jun_commerce.domain.product_research.intent import (
@@ -36,12 +37,11 @@ from jun_commerce.domain.product_research.models import (
     CompetitorAnalysis,
     CompositeScoreInput,
     EarlyStopDecision,
-    MarketOverview,
+    IncompleteRows,
     Marketplace,
     ParsedIntent,
     PipelineRunResult,
     PipelineStage,
-    ProfitBreakdown,
     ProfitInput,
     ResearchIntent,
     ResearchResponse,
@@ -49,7 +49,6 @@ from jun_commerce.domain.product_research.models import (
     SizeTier,
     SupplierSourcingAnalysis,
     ToolResult,
-    TrendAnalysis,
     contains_unsupported,
     validate_target,
 )
@@ -76,9 +75,6 @@ from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
 if TYPE_CHECKING:
     from jun_commerce.infrastructure.scrapers.cache import ResearchTTLCache
 
-_PIPELINE_RESULTS: ContextVar[Mapping[PipelineStage, ToolResult[object]] | None] = ContextVar(
-    "research_pipeline_results", default=None
-)
 _DIMENSIONS = ("demand", "trend", "competition", "profit", "supply_chain")
 _TOOL_PARAMS = {
     "category_name",
@@ -104,47 +100,6 @@ _EN_IMPROVEMENTS = {
     "降低运行噪声并复测": "Reduce operating noise and retest",
     "增加耐久测试": "Add durability tests",
 }
-
-
-def _score_input(
-    keyword: str, results: Mapping[PipelineStage, ToolResult[object]]
-) -> CompositeScoreInput | None:
-    market = results[PipelineStage.MARKET_OVERVIEW].data
-    trend = results[PipelineStage.TREND].data
-    competitors = results[PipelineStage.COMPETITOR].data
-    profit = results[PipelineStage.PROFIT].data
-    supply = results[PipelineStage.SUPPLIER].data
-    if not (
-        isinstance(market, MarketOverview)
-        and market.total_product_count
-        and isinstance(trend, TrendAnalysis)
-        and trend.trend_evidence
-        and isinstance(competitors, CompetitorAnalysis)
-        and competitors.competitor_count
-        and isinstance(profit, ProfitBreakdown)
-        and profit.profit_margin is not None
-        and isinstance(supply, SupplierSourcingAnalysis)
-        and supply.offers
-    ):
-        return None
-    # 样本量与报价数采用饱和曲线，竞争按平均星级反向映射，利润按实际百分比。
-    with localcontext() as ctx:
-        ctx.prec = 28
-        demand = Decimal(market.total_product_count)
-        count = Decimal(len(supply.offers))
-        competition = (
-            Decimal(100) - competitors.avg_rating * 20
-            if competitors.avg_rating is not None
-            else Decimal(100) / (1 + competitors.competitor_count)
-        )
-        return CompositeScoreInput(
-            keyword,
-            100 * demand / (demand + 1),
-            Decimal({"up": 100, "stable": 50, "down": 0}[trend.direction.value]),
-            competition,
-            min(Decimal(100), max(Decimal(0), profit.profit_margin * 100)),
-            100 * count / (count + 1),
-        )
 
 
 _MISSING_SCHEDULE = "missing_fee_schedule"
@@ -209,6 +164,23 @@ def _profit_input(
         profit,
         shipping_fee=profit.shipping_fee if shipping is None else shipping,
         duty_rate=profit.duty_rate if duty is None else duty,
+    )
+
+
+def _collection_result(
+    result: ToolResult[Any], rows: Sequence[object], count: int
+) -> ToolResult[Any]:
+    if not isinstance(rows, IncompleteRows):
+        return result
+    details = "、".join(f"{name}（{reason}）" for name, reason in rows.failures)
+    reason = f"部分采集失败，保留 {count} 条样本" if count else "采集失败，无可用样本"
+    evidence = f"{reason}：{details}"
+    return replace(
+        result,
+        confidence=Confidence.LOW,
+        partial_failure=count > 0,
+        evidence=evidence,
+        error=None if count else evidence,
     )
 
 
@@ -321,18 +293,13 @@ class ProductResearchService:
             return ResearchResponse(parsed, "full_pipeline", pipeline_result=run)
         result = self._execute(PipelineStage(parsed.intent.value), parsed, profit_input)
         if result.error is not None:
-            reason = result.error
-            if parsed.intent is ResearchIntent.SUPPLIER and isinstance(
-                result.data, SupplierSourcingAnalysis
-            ):
-                # 兼容既有空供应商问答回退码。
-                reason = "P1 工具未注册"
             return ResearchResponse(
                 parsed,
                 "qna",
                 answer=self.answer_qna(user_input),
                 fallback_from=parsed.intent,
-                fallback_reason=reason,
+                fallback_reason=result.error,
+                tool_result=result if isinstance(result.data, SupplierSourcingAnalysis) else None,
             )
         return ResearchResponse(parsed, "single_tool", tool_result=result)
 
@@ -359,11 +326,7 @@ class ProductResearchService:
                 {**params, "asins": ",".join(asins)} if stage is PipelineStage.REVIEW else params
             )
             request = ParsedIntent(ResearchIntent(stage.value), keyword, marketplace, current)
-            token = _PIPELINE_RESULTS.set(results)
-            try:
-                result = self._execute(stage, request, profit_input)
-            finally:
-                _PIPELINE_RESULTS.reset(token)
+            result = self._execute(stage, request, profit_input, results)
             results[stage] = result
             if stage is PipelineStage.TREND and result.error == _INVALID_WINDOW:
                 stop = EarlyStopDecision(
@@ -437,16 +400,31 @@ class ProductResearchService:
         stage: PipelineStage,
         request: ParsedIntent,
         profit: ProfitInput | None,
+        previous: Mapping[PipelineStage, ToolResult[object]] | None = None,
     ) -> ToolResult[object]:
-        previous = _PIPELINE_RESULTS.get()
         score = None
         if stage is PipelineStage.SCORE and previous is not None:
             try:
-                score = _score_input(request.keyword, previous)
+                score = derive_composite_score_input(request.keyword, previous)
             except (ArithmeticError, ValueError, TypeError):
                 score = None
             if request.intent not in self.tools:
                 request = replace(request, additional_params={})
+            # 上游证据降级时，即使维度值相同也不能复用完整评分。
+            if degraded := degraded_score_inputs(previous):
+                result = self._run_tool(stage, request, profit, score)
+                names = ", ".join(degraded)
+                evidence = (
+                    f"Incomplete scoring evidence due to degraded upstream inputs ({names})"
+                    if score is None
+                    else f"上游部分采集失败或降级（{names}），评分证据不完整。{result.evidence}"
+                )
+                return replace(
+                    result,
+                    confidence=Confidence.LOW,
+                    partial_failure=True,
+                    evidence=evidence,
+                )
         if not self.cache:
             return self._run_tool(stage, request, profit, score)
         key = self.cache.make_cache_key(
@@ -464,7 +442,8 @@ class ProductResearchService:
         if cached is not None:
             return cached
         result = self._run_tool(stage, request, profit, score)
-        self.cache.set(key, result)
+        if self.cache.is_cacheable(result):
+            self.cache.set(key, result)
         return result
 
     def _run_tool(
@@ -485,8 +464,10 @@ class ProductResearchService:
 
         try:
             data: object
+            samples: Sequence[object]
             if stage is PipelineStage.MARKET_OVERVIEW:
                 rows, source, stamp = self.market_data.fetch_market_listings(key, market)
+                samples = rows
                 overview = compute_market_overview(key, market, rows)
                 data, count = overview, overview.total_product_count
             elif stage is PipelineStage.TREND:
@@ -496,6 +477,7 @@ class ProductResearchService:
                         compute_trend_analysis(key, market, (), timeframe=timeframe), error_reason
                     )
                 points, source, stamp = self.trend_data.fetch_trend_series(key, market, timeframe)
+                samples = points
                 trend = compute_trend_analysis(key, market, points, timeframe=timeframe)
                 data, count = trend, len(trend.trend_data)
                 if not trend.trend_evidence:
@@ -521,6 +503,7 @@ class ProductResearchService:
                     )
                 else:
                     rows, source, stamp = self.competitor_data.fetch_competitors(key, market)
+                samples = rows
                 competitors = compute_competitor_analysis(key, market, rows)
                 data, count = competitors, competitors.competitor_count
             elif stage is PipelineStage.PROFIT:
@@ -614,7 +597,7 @@ class ProductResearchService:
                     )
                 return low({}, result.error or "工具失败") if result.error is not None else result
             reason = None if count else "空样本"
-            return ToolResult(
+            collected = ToolResult(
                 stage.value,
                 data,
                 source,
@@ -623,6 +606,7 @@ class ProductResearchService:
                 stamp,
                 error=reason,
             )
+            return _collection_result(collected, samples, count)
         except Exception as exc:
             reason = f"{stage.value} 采集或参数处理失败 ({type(exc).__name__})"
             if stage is PipelineStage.MARKET_OVERVIEW:
@@ -652,6 +636,8 @@ class ProductResearchService:
                 else ((), "competitor", self.clock())
             )
             review = compute_review_analysis(asins, reviews, source=source, updated_at=stamp)
+            if isinstance(reviews, IncompleteRows):
+                return _collection_result(review, reviews, review.data.total_reviews)
             if not review.data.total_reviews:
                 return replace(
                     review,
@@ -701,6 +687,7 @@ class ProductResearchService:
             offers, source, stamp = self.supplier_data.fetch_suppliers(
                 key, platforms, minimum, maximum, moq
             )
+            original_offers = offers
             if len({o.unit_price.currency for o in offers}) > 1:
                 offers = tuple(o for o in offers if o.unit_price.currency == currency)
                 source += f"（仅列 {currency} 报价，其他币种未折算）"
@@ -714,7 +701,9 @@ class ProductResearchService:
                 source=source,
                 updated_at=stamp,
             )
-            return supply if supply.data.offers else replace(supply, error=supply.evidence)
+            if not supply.data.offers:
+                supply = replace(supply, error=supply.evidence)
+            return _collection_result(supply, original_offers, len(supply.data.offers))
         if score is None:
             if not all(name in params or name + "_score" in params for name in _DIMENSIONS):
                 return ToolResult(

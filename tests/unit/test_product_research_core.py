@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta, timezone
-from decimal import Decimal, localcontext
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any
 from unittest import TestCase
 
@@ -796,13 +796,18 @@ class ProductResearchP1Tests(TestCase):
             ("65", ScoreGrade.B, RecommendationAction.GO),
             ("50", ScoreGrade.C, RecommendationAction.CAUTION),
             ("49.99", ScoreGrade.D, RecommendationAction.ABANDON),
-            ("79.995", ScoreGrade.A, RecommendationAction.GO),
+            ("79.995", ScoreGrade.B, RecommendationAction.GO),
+            ("64.996", ScoreGrade.C, RecommendationAction.CAUTION),
+            ("49.996", ScoreGrade.D, RecommendationAction.ABANDON),
         ):
             with self.subTest(value=value):
                 uniform = CompositeScoreInput(self.seed, *([Decimal(value)] * 5))
                 data = compute_composite_score(uniform, source="scores", updated_at=self.stamp).data
                 self.assertEqual((data.grade, data.recommended_action), (grade, action))
-                self.assertEqual(data.total_score, Decimal("80.00" if value == "79.995" else value))
+                self.assertEqual(
+                    data.total_score,
+                    Decimal(value).quantize(Decimal(".01"), rounding=ROUND_HALF_UP),
+                )
 
     def test_invalid_inputs(self) -> None:
         for value in ("-1", "101", "NaN", "Infinity"):

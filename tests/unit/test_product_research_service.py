@@ -22,6 +22,7 @@ from jun_commerce.domain.product_research.models import (
     FulfillmentTierFee,
     MarketListingSample,
     Marketplace,
+    ParsedIntent,
     PipelineStage,
     ProfitInput,
     ResearchIntent,
@@ -35,6 +36,7 @@ from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.ports import LLMResponse
 from jun_commerce.infrastructure.llm import StubLLMAdapter
 from jun_commerce.infrastructure.scrapers import (
+    HttpResearchDataProvider,
     InMemoryResearchDataProvider,
     ResearchTTLCache,
     is_anti_bot_html,
@@ -1412,6 +1414,132 @@ class ResearchPipelineTests(TestCase):
             for _ in range(2):
                 self.assertEqual(self.run_case(case).executed_stages, PIPELINE_STAGE_ORDER[:count])
 
+    def test_cache_rejects_degraded_results_on_direct_write(self):
+        cache = ResearchTTLCache()
+        result = ToolResult("trend", (1,), "test", "sample", Confidence.HIGH, NOW)
+        for invalid in (
+            replace(result, error="timeout"),
+            replace(result, partial_failure=True),
+            replace(result, data=None),
+            replace(result, data={"failed": True}),
+            replace(result, data={"used_fallback": True}),
+            replace(result, confidence=Confidence.LOW),
+        ):
+            with self.subTest(result=invalid):
+                cache.set("trend", invalid)
+                self.assertIsNone(cache.get("trend"))
+
+    def test_acc_020_023_partial_collection_recovery(self) -> None:
+        offer = '{"title":"Lamp","price":"$3","rating":4,"moq":5,"url":"/item"}'
+        for query, body, failed_source in (
+            ("competitor asins=B001,B002", '{"title":"Lamp"}', "B002"),
+            ("review asins=B001,B002", '{"rating":5,"text":"Good"}', "B002"),
+            ("supplier lamp", offer, "Alibaba"),
+        ):
+            for failure, reason in (
+                ((403, ""), "403"),
+                (TimeoutError(), "超时"),
+                ((200, "<html>Robot Check</html>"), "反爬"),
+                ((200, "{"), "解析"),
+                ((200, "[{}]"), "解析"),
+            ):
+                with self.subTest(query=query, reason=reason):
+                    ok = (200, body)
+                    transport = Mock(side_effect=[ok, failure, ok, ok])
+                    http = HttpResearchDataProvider(
+                        transport=transport, delay_seconds=0, max_retries=0
+                    )
+                    service = ProductResearchService(
+                        http, http, http, self.provider, cache=ResearchTTLCache()
+                    )
+                    for count, cached, calls in ((1, False, 2), (2, False, 4), (2, True, 4)):
+                        result = service.handle_query(query).tool_result
+                        assert result is not None
+                        self.assertEqual(result.cached, cached)
+                        self.assertEqual(transport.call_count, calls)
+                        self.assertEqual(result.partial_failure, count == 1)
+                        if count == 1:
+                            self.assertEqual(result.confidence, Confidence.LOW)
+                            self.assertIn(failed_source, result.evidence)
+                            self.assertIn(reason, result.evidence)
+                            self.assertEqual(service.cache_stats()["entries"], 0)
+                        else:
+                            self.assertNotEqual(result.confidence, Confidence.LOW)
+                        if result.tool_name == "competitor":
+                            self.assertEqual(result.data.competitor_count, count)
+                        elif result.tool_name == "review":
+                            self.assertEqual(result.data.total_reviews, count)
+                        else:
+                            self.assertEqual(len(result.data.offers), count)
+
+    def test_score_bypasses_identical_cached_dimensions_when_evidence_degrades(self):
+        case = self.scenarios[0]
+        results = self.run_case(case).stage_results
+        request = ParsedIntent(ResearchIntent.SCORE, case.keyword, case.marketplace)
+        for stage in (
+            PipelineStage.MARKET_OVERVIEW,
+            PipelineStage.TREND,
+            PipelineStage.COMPETITOR,
+            PipelineStage.PROFIT,
+            PipelineStage.SUPPLIER,
+        ):
+            for degraded in (
+                replace(results[stage], confidence=Confidence.LOW),
+                replace(results[stage], partial_failure=True),
+            ):
+                with self.subTest(stage=stage, partial=degraded.partial_failure):
+                    previous = {**results, stage: degraded}
+                    score = self.service._execute(PipelineStage.SCORE, request, None, previous)
+                    self.assertEqual(score.data, results[PipelineStage.SCORE].data)
+                    self.assertTrue(score.partial_failure)
+                    self.assertFalse(score.cached)
+                    self.assertEqual(score.confidence, Confidence.LOW)
+                    self.assertIn(stage.value, score.evidence)
+        self.assertTrue(self.run_case(case).stage_results[PipelineStage.SCORE].cached)
+
+    def test_review_limit_is_a_cacheable_success(self) -> None:
+        transport = Mock(return_value=(200, '{"rating":5,"text":"Good"}'))
+        http = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+        service = ProductResearchService(http, http, http, self.provider, cache=ResearchTTLCache())
+        for cached in (False, True):
+            result = service.handle_query("review asins=B001,B002 max_reviews=1").tool_result
+            assert result is not None
+            self.assertEqual(result.data.total_reviews, 1)
+            self.assertFalse(result.partial_failure)
+            self.assertNotEqual(result.confidence, Confidence.LOW)
+            self.assertEqual(result.cached, cached)
+        transport.assert_called_once()
+
+    def test_supplier_failure_and_no_matches_are_distinct(self) -> None:
+        transport = Mock(side_effect=[(403, ""), (403, ""), (200, "[]"), (200, "[]")])
+        http = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+        service = ProductResearchService(http, http, http, self.provider, cache=ResearchTTLCache())
+        for reason in ("采集失败", "无匹配供应商"):
+            result = service.handle_query("supplier lamp").tool_result
+            assert result is not None
+            self.assertIn(reason, result.evidence)
+            self.assertEqual(result.data.offers, ())
+            self.assertEqual(result.confidence, Confidence.LOW)
+            self.assertFalse(result.cached)
+
+    def test_acc_004_retry_trend_after_timeout(self):
+        case = self.scenarios[1]
+        self.assertEqual(case.keyword, "fidget spinner")
+        self.provider.errors["trend"] = TimeoutError()
+        failed = self.run_case(case).stage_results[PipelineStage.TREND]
+        self.assertIsNotNone(failed.error)
+        del self.provider.errors["trend"]
+        run = self.run_case(case)
+        self.assertFalse(run.stage_results[PipelineStage.TREND].cached)
+        self.assertEqual(run.executed_stages, PIPELINE_STAGE_ORDER[:2])
+        self.assertEqual(run.early_stop.reason_code, "trend_down")
+
+    def test_acc_008_empty_supplier_filter(self):
+        response = self.service.handle_query("supplier ergonomic wireless mouse max_moq=1")
+        self.assertEqual(response.fallback_reason, "无匹配供应商")
+        self.assertEqual(response.tool_result.error, response.fallback_reason)
+        self.assertEqual(response.tool_result.data.offers, ())
+
     def test_single_tools_and_keyword_fallback(self):
         self.provider.errors["keyword"] = TimeoutError()
         for query in (
@@ -1423,7 +1551,9 @@ class ResearchPipelineTests(TestCase):
         ):
             result = self.service.handle_query(query).tool_result
             self.assertIsNotNone(result, query)
-            self.assertTrue(self.service.handle_query(query).tool_result.cached)
+            self.assertEqual(
+                self.service.handle_query(query).tool_result.cached, result.tool_name != "keyword"
+            )
             if result.tool_name == "keyword":
                 self.assertTrue(result.data.used_fallback and result.data.keywords)
                 self.assertEqual(result.confidence, Confidence.LOW)

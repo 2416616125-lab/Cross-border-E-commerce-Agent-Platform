@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
@@ -629,6 +629,65 @@ def compute_supplier_sourcing(
     )
 
 
+def degraded_score_inputs(results: Mapping[PipelineStage, ToolResult[object]]) -> tuple[str, ...]:
+    required = (
+        PipelineStage.MARKET_OVERVIEW,
+        PipelineStage.TREND,
+        PipelineStage.COMPETITOR,
+        PipelineStage.PROFIT,
+        PipelineStage.SUPPLIER,
+    )
+    return tuple(
+        stage.value
+        for stage in required
+        if (item := results.get(stage)) is None
+        or item.partial_failure
+        or item.confidence is Confidence.LOW
+        or item.error is not None
+    )
+
+
+def derive_composite_score_input(
+    keyword: str, results: Mapping[PipelineStage, ToolResult[object]]
+) -> CompositeScoreInput | None:
+    market = results[PipelineStage.MARKET_OVERVIEW].data
+    trend = results[PipelineStage.TREND].data
+    competitors = results[PipelineStage.COMPETITOR].data
+    profit = results[PipelineStage.PROFIT].data
+    supply = results[PipelineStage.SUPPLIER].data
+    if not (
+        isinstance(market, MarketOverview)
+        and market.total_product_count
+        and isinstance(trend, TrendAnalysis)
+        and trend.trend_evidence
+        and isinstance(competitors, CompetitorAnalysis)
+        and competitors.competitor_count
+        and isinstance(profit, ProfitBreakdown)
+        and profit.profit_margin is not None
+        and isinstance(supply, SupplierSourcingAnalysis)
+        and supply.offers
+    ):
+        return None
+    # 样本量与报价数采用饱和曲线，竞争按平均星级反向映射，利润按实际百分比。
+    with localcontext() as ctx:
+        ctx.prec = 28
+        demand = Decimal(market.total_product_count)
+        count = Decimal(len(supply.offers))
+        competition = (
+            Decimal(100) - competitors.avg_rating * 20
+            if competitors.avg_rating is not None
+            else Decimal(100) / (1 + competitors.competitor_count)
+        )
+        return CompositeScoreInput(
+            keyword,
+            100 * demand / (demand + 1),
+            Decimal({"up": 100, "stable": 50, "down": 0}[trend.direction.value]),
+            competition,
+            min(Decimal(100), max(Decimal(0), profit.profit_margin * 100)),
+            100 * count / (count + 1),
+        )
+
+
 def compute_composite_score(
     score_input: CompositeScoreInput, *, source: str, updated_at: datetime
 ) -> ToolResult[CompositeScoreAnalysis]:
@@ -642,17 +701,16 @@ def compute_composite_score(
     }
     with localcontext() as ctx:
         ctx.prec = max(28, 10 + max(len(v.as_tuple().digits) for v in scores.values()))
-        total = sum((v * weights[k] for k, v in scores.items()), Decimal(0)).quantize(
-            Decimal("0.01"), rounding=ROUND_HALF_UP
-        )
-    if total >= 80:
-        grade, action, advice = ScoreGrade.A, RecommendationAction.GO, "强烈推荐"
-    elif total >= 65:
-        grade, action, advice = ScoreGrade.B, RecommendationAction.GO, "推荐"
-    elif total >= 50:
-        grade, action, advice = ScoreGrade.C, RecommendationAction.CAUTION, "谨慎"
-    else:
-        grade, action, advice = ScoreGrade.D, RecommendationAction.ABANDON, "不建议"
+        exact_total = sum((v * weights[k] for k, v in scores.items()), Decimal(0))
+        if exact_total >= 80:
+            grade, action, advice = ScoreGrade.A, RecommendationAction.GO, "强烈推荐"
+        elif exact_total >= 65:
+            grade, action, advice = ScoreGrade.B, RecommendationAction.GO, "推荐"
+        elif exact_total >= 50:
+            grade, action, advice = ScoreGrade.C, RecommendationAction.CAUTION, "谨慎"
+        else:
+            grade, action, advice = ScoreGrade.D, RecommendationAction.ABANDON, "不建议"
+        total = exact_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     data = CompositeScoreAnalysis(
         score_input.keyword, total, scores, weights, grade, action, advice
     )

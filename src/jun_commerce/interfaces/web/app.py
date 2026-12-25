@@ -1,18 +1,52 @@
 """Run with streamlit run src/jun_commerce/interfaces/web/app.py."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from hashlib import sha256
 
 import httpx
 import streamlit as st
 
+from jun_commerce.interfaces.api.schemas import (
+    ProductResearchChatRequest,
+    ProductResearchChatResponse,
+)
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, golden_service_key
 from jun_commerce.interfaces.web.charts import (
     build_ads_funnel_bar,
+    build_competitor_price_chart,
+    build_composite_score_radar,
     build_profit_bridge_waterfall,
     build_research_stages_chart,
+    build_review_sentiment_chart,
+    build_trend_series_chart,
 )
+
+
+def _research_chart(data: object) -> None:
+    if not isinstance(data, Mapping):
+        return
+    if "competitors" in data:
+        fig = build_competitor_price_chart(data["competitors"])
+    elif "trend_data" in data:
+        fig = build_trend_series_chart(data["trend_data"])
+    elif "positive_ratio" in data:
+        fig = build_review_sentiment_chart(data)
+    elif "dimension_scores" in data:
+        fig = build_composite_score_radar(data)
+    else:
+        return
+    if fig.data:
+        st.plotly_chart(fig)
+
+
+def _research_chat(client: WorkbenchApiClient, query: str) -> ProductResearchChatResponse:
+    # 使用完整响应契约，避免精简的 Chat 类型过滤阶段数据。
+    return client._request(
+        "/api/v1/product-research/chat",
+        ProductResearchChatResponse,
+        ProductResearchChatRequest(query=query),
+    )
 
 
 def research(client: WorkbenchApiClient) -> None:
@@ -22,23 +56,38 @@ def research(client: WorkbenchApiClient) -> None:
     st.chat_message("user").text(query)
     with st.chat_message("assistant"):
         with st.spinner("正在调研…"):
-            chat = client.research_chat(query)
-        st.caption(f"{chat['intent']} · {chat['mode']}")
-        stop = chat["early_stop_reason"]
+            chat = _research_chat(client, query)
+        st.caption(f"{chat.intent} · {chat.mode}")
+        stop = chat.early_stop_reason
         if stop:
             st.warning(f"提前停止 · {stop}")
-        names = chat["pipeline_stages"]
-        if names:
-            stages = [
-                {"stage": name, "status": "早停" if stop and name == names[-1] else "完成"}
-                for name in names
-            ]
-            st.plotly_chart(build_research_stages_chart(stages))
-        if tool := chat["tool_result"]:
+        if stages := chat.pipeline_stage_results:
+            labels = {"completed": "完成", "failed": "失败", "skipped": "跳过"}
+            st.plotly_chart(
+                build_research_stages_chart(
+                    [
+                        {"stage": row["stage"], "status": labels[str(row["status"])]}
+                        for row in stages
+                    ]
+                )
+            )
+            for row in stages:
+                if row["status"] == "completed" and row["stage"] in (
+                    "trend",
+                    "competitor",
+                    "review",
+                    "score",
+                ):
+                    data = row["data"]
+                    if row["stage"] == "review" and isinstance(data, Mapping):
+                        data = data.get("analysis", data)
+                    _research_chart(data)
+        if tool := chat.tool_result:
             st.text(f"来源 {tool['source']} · 置信度 {tool['confidence']}")
+            _research_chart(tool.get("data"))
             st.json(tool)
         else:
-            st.markdown(chat["report_markdown"] or chat["answer"])
+            st.markdown(chat.report_markdown or chat.answer)
 
 
 def supply(client: WorkbenchApiClient, *, endpoint: str | None = None) -> None:

@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.table import Table
 
+from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.config import get_settings
 from jun_commerce.domain.product_research.models import ProfitBreakdown
 from jun_commerce.domain.shared.tools import build_default_tool_registry
@@ -49,15 +50,21 @@ def health() -> None:
     console.print("工具数", len(items))
 
 
-def handle_repl_command(command: str, cache_hits: int = 0, calls: int = 0) -> str | None:
+def handle_repl_command(command: str, service: ProductResearchService | None = None) -> str | None:
     """Return a display message or an action token, leaving all I/O to the loop."""
     if not command.startswith("/"):
         return None
+    if command in ("/cache", "/cache stats", "/cache clear"):
+        if service is None:
+            return "当前会话未连接缓存"
+        if command == "/cache clear":
+            return f"已清空缓存 {service.clear_cache()} 条"
+        stats = service.cache_stats()
+        return "缓存命中统计 " + " ".join(f"{key}={value}" for key, value in stats.items())
     return {
-        "/help": "/help 帮助  /tools 工具  /clear 清屏  /cache 缓存  /exit 退出",
+        "/help": "/help 帮助  /tools 工具  /clear 清屏  /cache [stats|clear] 缓存  /exit 退出",
         "/tools": "tools",
         "/clear": "clear",
-        "/cache": f"本次会话工具缓存命中 {cache_hits}/{calls}",
         "/exit": "exit",
     }.get(command, "未知命令，请输入 /help")
 
@@ -75,11 +82,10 @@ def research(
     except ValueError:
         console.print("调研配置无效，请检查模型配置。")
         raise typer.Exit(1) from None
-    hits = calls = 0
+    service = container.product_research_service
 
     def ask(line: str) -> None:
-        nonlocal hits, calls
-        result = container.product_research_service.handle_query(line)
+        result = service.handle_query(line)
         console.print("意图", result.parsed_intent.intent.value, "模式", result.route)
         run = result.pipeline_result
         if run:
@@ -97,8 +103,6 @@ def research(
             results = []
             console.print(Markdown(result.answer))
         for item in results:
-            calls += 1
-            hits += int(item.cached)
             if isinstance(item.data, ProfitBreakdown):
                 margin = item.data.profit_margin_pct
                 console.print("利润率", f"{margin}%" if margin is not None else "N/A")
@@ -113,7 +117,7 @@ def research(
             return
         if not line:
             continue
-        action = handle_repl_command(line, hits, calls)
+        action = handle_repl_command(line, service)
         if action == "exit":
             return
         if action == "clear":

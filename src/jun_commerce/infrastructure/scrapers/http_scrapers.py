@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 from jun_commerce.domain.product_research.calculators import compute_supplier_sourcing
 from jun_commerce.domain.product_research.models import (
     CategoryNode,
+    IncompleteRows,
     KeywordTemplate,
     MarketListingSample,
     Marketplace,
@@ -60,7 +61,15 @@ def _transport(url: str, headers: dict[str, str], timeout: float) -> tuple[int, 
 T = TypeVar("T")
 
 
-def _sample(rows: Sequence[T], source: str) -> Sample[T]:
+class _CollectionError(Exception):
+    pass
+
+
+def _sample(rows: Sequence[T], source: str, failures: dict[str, str] | None = None) -> Sample[T]:
+    if failures:
+        return IncompleteRows(rows, failures), source + "（采集失败）", datetime.now(UTC)
+    if failures is not None:
+        return tuple(rows), source, datetime.now(UTC)
     return tuple(rows), source if rows else source + "（采集失败或无样本）", datetime.now(UTC)
 
 
@@ -121,10 +130,14 @@ class _Cards(HTMLParser):
                     break
 
 
-def _records(body: str, asin: str = "") -> list[dict[str, Any]]:
+def _records(body: str, asin: str = "") -> Sequence[object]:
     if body.lstrip().startswith("<"):
         parser = _Cards(asin)
         parser.feed(body)
+        if asin and len(parser.rows) > 1 and parser.rows[0] == {"asin": asin}:
+            parser.rows.pop(0)
+        if not parser.rows:
+            raise ValueError("unrecognized HTML")
         return parser.rows
     raw = json.loads(body, parse_float=Decimal)
     if isinstance(raw, dict):
@@ -134,7 +147,9 @@ def _records(body: str, asin: str = "") -> list[dict[str, Any]]:
                 break
         else:
             raw = [raw]
-    return [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
+    if not isinstance(raw, list):
+        raise ValueError("invalid records")
+    return raw
 
 
 def _offer(row: dict[str, Any], platform: str, base: str) -> SupplierOffer:
@@ -199,31 +214,41 @@ class HttpResearchDataProvider:
                         url, {"User-Agent": "JunCommerce/1.0"}, self.timeout_seconds
                     )
                 if status == 200:
-                    return "" if is_anti_bot_html(body) else body
+                    if is_anti_bot_html(body):
+                        raise _CollectionError("反爬页面")
+                    return body
+            except _CollectionError:
+                raise
             except HTTPError as exc:
                 status = exc.code
                 exc.close()
             except (TimeoutError, URLError) as exc:
                 if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
                     _LOG.warning("采集连接失败")
-                    break
+                    raise _CollectionError("连接失败") from None
                 status = 0
             except Exception:
                 _LOG.warning("采集请求失败")
-                break
+                raise _CollectionError("请求失败") from None
             _LOG.warning("采集失败 HTTP %s", status or "timeout")
             if attempt == self.max_retries or (status not in (0, 429) and not 500 <= status < 600):
                 break
             self._sleep(2.0**attempt)
-        return ""
+        raise _CollectionError(f"HTTP {status}" if status else "请求超时")
 
-    def _rows(self, url: str, asin: str = "") -> list[dict[str, Any]]:
+    def _rows(
+        self, url: str, name: str, failures: dict[str, str], asin: str = ""
+    ) -> list[dict[str, Any]]:
         try:
-            body = self._get(url)
-            return _records(body, asin) if body else []
+            records = _records(self._get(url), asin)
+            if not all(isinstance(row, dict) for row in records):
+                failures[name] = "响应解析失败"
+            return [row for row in records if isinstance(row, dict)]
+        except _CollectionError as exc:
+            failures[name] = str(exc)
         except Exception:
-            _LOG.warning("采集响应解析失败")
-            return []
+            failures[name] = "响应解析失败"
+        return []
 
     def fetch_market_listings(
         self, keyword: str, marketplace: Marketplace
@@ -235,27 +260,37 @@ class HttpResearchDataProvider:
     ) -> Sample[MarketListingSample]:
         base = f"https://www.amazon.{_SITES[marketplace][0]}"
         rows = []
+        failures: dict[str, str] = {}
         for asin in dict.fromkeys(asins or ("",)):
             if asins and not re.fullmatch("[A-Za-z0-9]+", asin):
                 continue
             url = base + ("/dp/" + asin if asin else "/s?" + urlencode({"k": keyword}))
-            for record in self._rows(url, asin):
+            name = asin or "Amazon"
+            for record in self._rows(url, name, failures, asin):
                 if asin:
                     record.setdefault("asin", record.get("ASIN", asin))
-                sample = parse_amazon_crawler_record(record, marketplace)
-                if sample and (not asin or sample.asin.upper() == asin.upper()):
+                try:
+                    sample = parse_amazon_crawler_record(record, marketplace)
+                except (ArithmeticError, ValueError, TypeError):
+                    sample = None
+                if sample is None:
+                    failures[name] = "商品解析失败"
+                elif not asin or sample.asin.upper() == asin.upper():
                     rows.append(sample)
-        return _sample(rows, "Amazon 详情" if asins else "Amazon 搜索")
+        return _sample(rows, "Amazon 详情" if asins else "Amazon 搜索", failures)
 
     def fetch_reviews(
         self, asins: Sequence[str], marketplace: Marketplace, max_reviews: int = 100
     ) -> Sample[ReviewSample]:
         rows = []
+        failures: dict[str, str] = {}
         for asin in dict.fromkeys(asins):
             if not re.fullmatch("[A-Za-z0-9]+", asin):
                 continue
             url = f"https://www.amazon.{_SITES[marketplace][0]}/product-reviews/{asin}"
-            for row in self._rows(url):
+            for row in self._rows(url, asin, failures):
+                if row.get("asin", asin) != asin:
+                    continue
                 rating = parse_amazon_rating(row.get("rating"))
                 body = row.get("text") or row.get("body")
                 if (
@@ -264,12 +299,13 @@ class HttpResearchDataProvider:
                     and rating == int(rating)
                     and isinstance(body, str)
                     and body.strip()
-                    and row.get("asin", asin) == asin
                 ):
                     rows.append(ReviewSample(asin, rating, body, marketplace))
                     if len(rows) >= max_reviews:
-                        return _sample(rows, "Amazon 评论")
-        return _sample(rows, "Amazon 评论")
+                        return _sample(rows, "Amazon 评论", failures)
+                else:
+                    failures[asin] = "评论解析失败"
+        return _sample(rows, "Amazon 评论", failures)
 
     def fetch_trend_series(
         self, keyword: str, marketplace: Marketplace, timeframe: str = "12m"
@@ -359,16 +395,17 @@ class HttpResearchDataProvider:
             + urlencode({"SearchText": product_name}),
         }
         offers = []
+        failures: dict[str, str] = {}
         for platform, url in urls.items():
             if platform not in platforms:
                 continue
-            for row in self._rows(url):
+            for row in self._rows(url, platform, failures):
                 if row.get("platform", platform) != platform:
                     continue
                 try:
                     offers.append(_offer(row, platform, url))
                 except (KeyError, ValueError, TypeError, InvalidOperation, AttributeError):
-                    continue
+                    failures[platform] = "报价解析失败"
         # 无汇率时按币种分别筛选，禁止跨币种比较。
         filtered: list[SupplierOffer] = []
         for currency in dict.fromkeys(o.unit_price.currency for o in offers):
@@ -386,7 +423,7 @@ class HttpResearchDataProvider:
                 updated_at=datetime.now(UTC),
             )
             filtered.extend(result.data.offers)
-        return _sample(filtered, "1688 / Alibaba（缺失营收以 0 占位）")
+        return _sample(filtered, "1688 / Alibaba（缺失营收以 0 占位）", failures)
 
 
 def build_research_data_provider(
