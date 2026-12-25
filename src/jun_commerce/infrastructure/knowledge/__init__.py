@@ -1,3 +1,4 @@
+from .http_models import HttpEmbeddingAdapter, HttpRerankerAdapter
 from .local_hybrid_store import (
     DeterministicReranker,
     InMemoryApiKeyRoleResolver,
@@ -7,6 +8,7 @@ from .local_hybrid_store import (
     LocalHybridKnowledgeStore,
     StaticSafetyKeywordCatalog,
 )
+from .pgvector_store import DenseEmbeddingPort, PgVectorHybridKnowledgeStore
 from .service_compliance_golden import (
     DEFAULT_SERVICE_COMPLIANCE_GOLDEN_DIR,
     GoldenInquiry,
@@ -18,6 +20,10 @@ from .service_compliance_golden import (
 )
 
 __all__ = [
+    "DenseEmbeddingPort",
+    "PgVectorHybridKnowledgeStore",
+    "HttpEmbeddingAdapter",
+    "HttpRerankerAdapter",
     "DeterministicReranker",
     "InMemoryApiKeyRoleResolver",
     "InMemoryRMARepository",

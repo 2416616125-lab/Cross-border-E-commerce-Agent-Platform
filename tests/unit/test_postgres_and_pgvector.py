@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import date
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from urllib.error import HTTPError
+from urllib.request import Request
+
+import pytest
+from pydantic import TypeAdapter
+
+from jun_commerce.domain.service_compliance.models import (
+    KnowledgeRule,
+    MatchChannel,
+    RMARecord,
+    RMAStage,
+    RuleStatus,
+    SearchHit,
+    SearchQuery,
+)
+from jun_commerce.domain.shared.control_plane import (
+    ActionLedgerRecord,
+    ActionType,
+    ControlPlaneDecision,
+    PolicyOutcome,
+    RiskLevel,
+    Role,
+)
+from jun_commerce.domain.shared.money import Money
+from jun_commerce.domain.supply_chain.models import ApprovalRoute, ReplenishmentDraft
+from jun_commerce.domain.supply_chain.purchase_order import (
+    PurchaseOrder,
+    PurchaseOrderConflictError,
+    PurchaseOrderStateError,
+    PurchaseOrderStatus,
+)
+from jun_commerce.infrastructure.knowledge import (
+    DeterministicReranker,
+    HttpEmbeddingAdapter,
+    HttpRerankerAdapter,
+    PgVectorHybridKnowledgeStore,
+)
+from jun_commerce.infrastructure.repositories import (
+    PostgresDraftRepository,
+    PostgresLedgerStore,
+    PostgresPurchaseOrderRepository,
+    PostgresRMARepository,
+    open_postgres_connection,
+)
+
+DAY = date(2026, 1, 1)
+QUERY = SearchQuery("paid_cents", "paid_cents", ("paid_cents",), DAY, "US", "3C", 1)
+RULE = KnowledgeRule(
+    "a",
+    "policy",
+    "1",
+    "paid_cents",
+    "必须审核",
+    "v1",
+    RuleStatus.PUBLISHED,
+    DAY,
+    DAY,
+    "US",
+    "3C",
+    frozenset({Role.CS_AGENT}),
+    "digest",
+)
+OTHER = replace(RULE, rule_id="b", text="无需审核")
+HITS = tuple(SearchHit(rule, Decimal(1), MatchChannel.HYBRID) for rule in (RULE, OTHER))
+BASE = "https://example.invalid/v1/"
+MARKER = "private-marker"
+VECTOR = (Decimal("0.1"),) * 1024
+
+
+def test_schema() -> None:
+    root = Path(__file__).resolve().parents[2]
+    compose = (root / "docker-compose.yml").read_text()
+    assert "pgvector/pgvector:pg16" in compose and "pg_isready" in compose
+    assert "./migrations:/docker-entrypoint-initdb.d:ro" in compose
+    sql = (root / "migrations/001_init_schema.sql").read_text()
+    assert "CREATE EXTENSION IF NOT EXISTS vector;" in sql
+    assert "vector(1024)" in sql and "PRIMARY KEY (session_id, turn_index)" in sql
+    for table in (
+        "knowledge_rules",
+        "supply_chain_drafts",
+        "purchase_orders",
+        "control_plane_ledger",
+        "rma_records",
+        "service_conversation_turns",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table} (" in sql
+
+
+def test_models() -> None:
+    def send(request: Request, timeout: float) -> bytes:
+        assert request.get_header("Authorization") == "Bearer " + MARKER
+        assert isinstance(request.data, bytes)
+        payload = json.loads(request.data)
+        if request.full_url == BASE + "embeddings":
+            assert payload == {"input": "query", "model": "bge-m3"}
+            return b'{"data":[{"embedding":[0.10000000000000001,2]}]}'
+        assert request.full_url == BASE + "rerank"
+        assert payload["documents"] == [RULE.text, OTHER.text]
+        return b'{"results":[{"index":1,"relevance_score":0.9,"document":"injected"}]}'
+
+    adapter = HttpEmbeddingAdapter(BASE + "embeddings///", MARKER, transport=send)
+    assert adapter.embed("query") == {"0": Decimal("0.10000000000000001"), "1": Decimal(2)}
+    ranker = HttpRerankerAdapter(BASE, MARKER, transport=send)
+    assert ranker.rerank(QUERY, HITS, top_k=1) == (replace(HITS[1], rerank_score=Decimal("0.9")),)
+    assert MARKER not in repr(adapter) + repr(ranker)
+
+
+@pytest.mark.parametrize("invalid", ["NaN", "Infinity", "true", '"1"'])
+def test_invalid_embedding(invalid: str) -> None:
+    body = ('{"data":[{"embedding":[' + invalid + "]}]}").encode()
+    with pytest.raises(ValueError):
+        HttpEmbeddingAdapter(BASE, transport=lambda *_: body).embed_dense("query")
+
+
+@pytest.mark.parametrize("index", [-1, 2, True, 0.5])
+def test_invalid_index(index: object) -> None:
+    body = json.dumps({"results": [{"index": index, "relevance_score": 1}]}).encode()
+    with pytest.raises(ValueError, match="index"):
+        HttpRerankerAdapter(
+            BASE, transport=lambda *_: body, fallback=DeterministicReranker()
+        ).rerank(QUERY, HITS, top_k=1)
+
+
+def test_request_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unauthorized(request: Request, timeout: float) -> bytes:
+        raise HTTPError(BASE, 401, MARKER, None, None)
+
+    def timeout(request: Request, seconds: float) -> bytes:
+        raise TimeoutError(MARKER)
+
+    def fail(url: str) -> None:
+        raise RuntimeError(url)
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=fail))
+    with pytest.raises(RuntimeError) as database:
+        open_postgres_connection(MARKER)
+    with pytest.raises(RuntimeError) as embed:
+        HttpEmbeddingAdapter(BASE, MARKER, transport=unauthorized).embed("a")
+    with pytest.raises(RuntimeError) as rank:
+        HttpRerankerAdapter(BASE, MARKER, transport=unauthorized).rerank(QUERY, HITS, top_k=1)
+    for error in (database, embed, rank):
+        assert MARKER not in repr(error.value)
+        assert error.value.__context__ is None
+    fallback = DeterministicReranker()
+    remote = HttpRerankerAdapter(BASE, MARKER, transport=timeout, fallback=fallback)
+    assert remote.rerank(QUERY, HITS, top_k=1) == fallback.rerank(QUERY, HITS, top_k=1)
+
+
+Row = tuple[Any, ...]
+
+
+class Cursor:
+    def __init__(self, rows: list[Row]) -> None:
+        self.rows = rows
+
+    def fetchone(self) -> Row | None:
+        return next(iter(self.rows), None)
+
+    def fetchall(self) -> list[Row]:
+        return self.rows
+
+
+class MemoryConnection:
+    def __init__(self) -> None:
+        self.tables: dict[str, dict[str, Row]] = {}
+        self.calls: list[tuple[str, Row]] = []
+        self.candidates: list[Row] = []
+
+    def execute(self, sql: str, params: Row) -> Cursor:
+        assert sql.count("%s") == len(params)
+        self.calls.append((sql, params))
+        if "WITH exact AS" in sql:
+            return Cursor(self.candidates)
+        words = sql.split()
+        if words[0] == "UPDATE":
+            orders = self.tables["purchase_orders"]
+            old = orders[params[2]]
+            assert old[-1] == params[3]
+            orders[params[2]] = (*old[:3], params[0], params[1])
+            return Cursor([(params[2],)])
+        if words[0] == "INSERT":
+            table = self.tables.setdefault(words[2], {})
+            if params[0] in table:
+                return Cursor([])
+            table[params[0]] = params
+            return Cursor([(params[0],)])
+        name = words[words.index("FROM") + 1]
+        rows = list(self.tables[name].values())
+        if name == "rma_records":
+            return Cursor([r for r in rows if not params or r[1] == params[0]])
+        if name == "control_plane_ledger":
+            return Cursor([(json.loads(r[5]),) for r in rows if not params[0] or r[1] == params[0]])
+        key = int(name == "purchase_orders" and "WHERE idempotency_key" in sql)
+        return Cursor([(json.loads(r[-1]),) for r in rows if r[key] == params[0]])
+
+
+def test_repositories() -> None:
+    db = MemoryConnection()
+    money = Money(9007199254740993, "USD")
+    decision = ControlPlaneDecision(
+        RiskLevel.HIGH, PolicyOutcome.APPROVAL, "v1", "ap", ("manager",)
+    )
+    drafts = PostgresDraftRepository(db)
+    draft = ReplenishmentDraft("key", "sku", DAY, 1, money, ApprovalRoute.APPROVAL, decision)
+    drafts.save(draft)
+    drafts.save(draft)
+    with pytest.raises(ValueError):
+        drafts.save(replace(draft, suggested_qty=2))
+    assert drafts.get_by_idempotency_key("key") == draft
+    orders = PostgresPurchaseOrderRepository(db)
+    po = PurchaseOrder(
+        "po",
+        "sku",
+        "supplier",
+        1,
+        money,
+        money,
+        "key",
+        PurchaseOrderStatus.PENDING_APPROVAL,
+        "ap",
+        control_plane_decision=decision,
+    )
+    orders.save(po)
+    assert orders.get("po") == orders.get_by_idempotency_key("key") == po
+    with pytest.raises(PurchaseOrderConflictError):
+        orders.save(replace(po, supplier_id="other"))
+    closed = replace(po, status=PurchaseOrderStatus.REJECTED)
+    orders.save(closed)
+    assert orders.get("po") == closed
+    with pytest.raises(PurchaseOrderStateError):
+        orders.save(po)
+    rmas = PostgresRMARepository(db)
+    record = RMARecord("r", "order", "return", RMAStage.REQUESTED, "sku", 1, 0, 0, money)
+    rmas.add(record)
+    pending = replace(record, rma_id="s", order_no="other", refund_amount=None)
+    rmas.add(pending)
+    assert rmas.list_by_order("order") == (record,)
+    assert rmas.list_all() == (record, pending)
+    ledger = PostgresLedgerStore(db)
+    entry = ActionLedgerRecord(
+        "id", ActionType.PAYMENT, "ref", RiskLevel.HIGH, PolicyOutcome.DENY, None, "key", "v1"
+    )
+    ledger.append(entry, actor_role=Role.BUYER)
+    assert db.calls[-1][1][1:5] == ("v1", "payment", "deny", "buyer")
+    assert ledger.query(policy_version="v1") == [entry]
+    assert ledger.query(policy_version="v2") == []
+
+
+class Dense:
+    def embed_dense(self, text: str) -> tuple[Decimal, ...]:
+        return VECTOR
+
+
+class Forged:
+    name = "forged"
+
+    def rerank(
+        self, query: SearchQuery, hits: Sequence[SearchHit], *, top_k: int
+    ) -> tuple[SearchHit, ...]:
+        return (replace(hits[0], rule=replace(hits[0].rule, text="changed")),)
+
+
+def test_hybrid() -> None:
+    db = MemoryConnection()
+    store = PgVectorHybridKnowledgeStore(db, Dense())
+    store.upsert_rule(RULE, VECTOR)
+    sql, params = db.calls[-1]
+    assert "paid_cents" not in sql and "paid_cents" in params[-2]
+    assert params[-1] == "[" + ",".join(["0.1"] * 1024) + "]"
+    with pytest.raises(ValueError):
+        store.upsert_rule(RULE, VECTOR[:1])
+    rejected = [
+        replace(RULE, rule_id="draft", status=RuleStatus.DRAFT),
+        replace(RULE, rule_id="missing", status=None),
+        replace(RULE, rule_id="withdrawn", status=RuleStatus.WITHDRAWN),
+        replace(RULE, rule_id="private", allowed_roles=frozenset({Role.ADMIN})),
+        replace(RULE, rule_id="expired", effective_to=date(2025, 1, 1)),
+        replace(RULE, rule_id="region", region="UK"),
+        replace(RULE, rule_id="category", category="other"),
+    ]
+    dump = TypeAdapter(KnowledgeRule)
+    db.candidates = [
+        (dump.dump_python(r, mode="json"), True, None) for r in [RULE, OTHER, *rejected]
+    ]
+    db.candidates.append((dump.dump_python(RULE, mode="json"), False, 0.25))
+    needle = "x' OR TRUE --"
+    query = replace(QUERY, exact_identifiers=("paid_cents", needle))
+    trace = store.search(query, actor_role=Role.CS_AGENT)
+    sql, params = db.calls[-1]
+    assert "exact_identifiers && %s" in sql and "embedding <=> %s::vector" in sql
+    assert needle not in sql and needle in params[0]
+    assert set(trace.filtered_out_rule_ids) == {r.rule_id for r in rejected}
+    assert len(trace.hits) == 1 and len(trace.rule_conflicts) == 1
+    assert trace.hits[0].match_channel is MatchChannel.HYBRID
+    assert trace.hits[0].score == Decimal(1) / 61 + Decimal(1) / 61
+    assert not store.search(query, actor_role=Role.VIEWER).hits
+    assert not store.search(replace(query, region=None), actor_role=Role.CS_AGENT).hits
+    with pytest.raises(ValueError, match="授权"):
+        PgVectorHybridKnowledgeStore(db, Dense(), Forged()).search(query, actor_role=Role.CS_AGENT)

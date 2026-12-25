@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     data_lab_base_url: str | None = None
     data_lab_api_key: SecretStr | None = None
 
+    database_url: SecretStr | None = None
+    embedding_api_base_url: str | None = None
+    embedding_api_key: SecretStr | None = None
+    embedding_model: str = "bge-m3"
+    reranker_api_base_url: str | None = None
+    reranker_api_key: SecretStr | None = None
+    reranker_model: str = "bge-reranker-v2-m3"
+
     default_marketplace: str = Field(default="US", pattern=r"^[A-Z]{2}$")
     default_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
     default_target_profit_margin: Decimal = Field(default=Decimal("0.25"), ge=0, le=1)
@@ -75,6 +83,8 @@ class Settings(BaseSettings):
         return self.model_dump(
             mode="json",
             include={
+                "embedding_model",
+                "reranker_model",
                 "llm_provider",
                 "deepseek_model",
                 "openai_model",
@@ -92,7 +102,7 @@ class Settings(BaseSettings):
                 "scraper_timeout_seconds",
                 "log_level",
             },
-        )
+        ) | {"database_configured": bool(self.database_url)}
 
 
 def get_settings() -> Settings:

@@ -89,7 +89,7 @@ def test_safe_summary():
     fields = [key for key in Settings.model_fields if key.endswith(("_api_key", "_app_secret"))]
     values = dict.fromkeys(fields, "private-marker")
     settings = Settings(_env_file=None, openai_base_url="private-marker", **values)
-    assert len(fields) == 5
+    assert len(fields) == 7
     assert all(isinstance(getattr(settings, field), SecretStr) for field in fields)
     summary = settings.safe_summary()
     assert summary["default_currency"] == "USD"
@@ -114,3 +114,24 @@ def test_deepseek_summary(monkeypatch: pytest.MonkeyPatch) -> None:
     assert summary["deepseek_model"] == "custom-chat"
     assert "private-marker" not in str(summary)
     assert not any(k.endswith(("_api_key", "_base_url", "_path")) for k in summary)
+
+
+def test_database_and_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert get_settings().safe_summary()["database_configured"] is False
+    names = (
+        "DATABASE_URL",
+        "EMBEDDING_API_KEY",
+        "RERANKER_API_KEY",
+        "EMBEDDING_API_BASE_URL",
+        "RERANKER_API_BASE_URL",
+    )
+    for name in names:
+        monkeypatch.setenv(name, "private-marker")
+    settings = get_settings()
+    assert isinstance(settings.database_url, SecretStr)
+    summary = settings.safe_summary()
+    assert summary["database_configured"] is True
+    assert summary["embedding_model"] == "bge-m3"
+    assert summary["reranker_model"] == "bge-reranker-v2-m3"
+    assert "private-marker" not in str(summary)
+    assert not any(name.lower() in summary for name in names)
