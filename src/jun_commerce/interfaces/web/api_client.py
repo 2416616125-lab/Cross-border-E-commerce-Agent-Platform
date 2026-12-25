@@ -145,6 +145,13 @@ class WorkbenchApiClient:
                 json=body.model_dump(mode="json", exclude_none=True),
                 headers={"X-API-Key": key} if key is not None else {},
             )
+        # Starlette's TestClient may return an httpx2 response.
+        if response.status_code >= 400 and not isinstance(response, httpx.Response):
+            raise httpx.HTTPStatusError(
+                f"Client error '{response.status_code}'",
+                request=httpx.Request("POST" if body is not None else "GET", str(response.url)),
+                response=httpx.Response(response.status_code, content=response.content),
+            )
         response.raise_for_status()
         adapter: TypeAdapter[T] = TypeAdapter(schema)
         return adapter.validate_json(response.content)

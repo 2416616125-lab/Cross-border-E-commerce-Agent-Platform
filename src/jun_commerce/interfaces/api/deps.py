@@ -22,6 +22,7 @@ from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.shared.control_plane import ControlPlane, Role
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
+from jun_commerce.infrastructure.erp import JunCommerceERPAdapter, build_erp_adapter
 from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     build_service_compliance_from_golden,
@@ -119,6 +120,7 @@ class AppContainer:
     knowledge_date: date
     region: str
     category: str
+    erp_client: JunCommerceERPAdapter | None = None
 
 
 DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
@@ -172,7 +174,22 @@ def build_default_container(
         for name, data in load_ad_traffic_cases().items()
     }
     knowledge = load_golden_service_cases()
+    erp = (
+        build_erp_adapter(
+            settings,
+            control_plane=plane,
+            po_repositories=(supply.po_repo,),
+        )
+        if settings.erp_mode == "http"
+        else None
+    )
+    if isinstance(erp, JunCommerceERPAdapter):
+        supply.erp_port = erp
+        for scenario in cases.values():
+            scenario.service.po_repo = supply.po_repo
+            scenario.service.erp_port = erp
     return AppContainer(
+        erp_client=erp if isinstance(erp, JunCommerceERPAdapter) else None,
         settings=settings,
         api_key_resolver=InMemoryApiKeyRoleResolver(
             {

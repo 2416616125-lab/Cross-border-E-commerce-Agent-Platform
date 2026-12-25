@@ -3,7 +3,7 @@ import json
 import pytest
 import structlog
 
-from jun_commerce.logging import configure_logging, get_logger, redact_sensitive_data
+from jun_commerce.logging import configure_logging, get_logger, redact_pii, redact_sensitive_data
 
 GAPS = [
     ("Authorization: Basic synthetic_marker", "synthetic_marker"),
@@ -253,3 +253,30 @@ def test_deepseek_transport_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
     assert marker not in rendered
     assert "Authorization" not in rendered
     assert caught.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    "contact",
+    [
+        "１３８\u3000１２３４\u3000５６７８",
+        "１３８－１２３４－５６７８",
+        "微信号是：buyer_123",
+        "微信号为：buyer_456",
+        "QQ号是：12345",
+    ],
+)
+def test_contact_in_customer_text(contact: str) -> None:
+    assert redact_pii(f"咨询，{contact}，退货") == "咨询，[REDACTED]，退货"
+
+
+def test_database_credentials_in_fields_and_text() -> None:
+    for key in ("DATABASE_URL", "dsn", "connection_string"):
+        assert redact_sensitive_data(None, "info", {key: "private"})[key] == "[REDACTED]"
+    for message in (
+        "DATABASE_URL=opaque-private order_no=P1",
+        "failed postgres://demo:private@db.invalid/app order_no=P1",
+        "failed postgresql://demo:private@db.invalid/app order_no=P1",
+    ):
+        result = redact_sensitive_data(None, "info", {"event": message})["event"]
+        assert "private" not in result
+        assert "[REDACTED]" in result and "order_no=P1" in result

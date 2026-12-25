@@ -37,7 +37,7 @@ from jun_commerce.domain.supply_chain.models import (
     ReplenishmentStatus,
     SalesWindow,
 )
-from jun_commerce.infrastructure.erp import ERPStubAdapter
+from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
 from jun_commerce.infrastructure.repositories import (
     InMemoryDraftRepository,
     InMemoryInTransitRepository,
@@ -1186,3 +1186,39 @@ def test_assisted_pending_draft_missing_fx_records_denial():
     assert result.control_plane_decision.risk_level is RiskLevel.LOW
     assert svc.control_plane.ledger.query()[-1].created_at == now
     assert_draft_recovers_once(svc, original, request)
+
+
+def test_http_erp_same_key_different_approved_orders_cannot_share_confirmation():
+    first = make_service()
+    peer = replace(first, po_repo=InMemoryPurchaseOrderRepository())
+    adapter = JunCommerceERPAdapter(
+        "https://erp.invalid",
+        "sample",
+        "test-only-placeholder",
+        control_plane=first.control_plane,
+        po_repositories=(first.po_repo, peer.po_repo),
+        transport=Mock(side_effect=AssertionError("Unexpected network request")),
+    )
+    first.erp_port = peer.erp_port = adapter
+    original = approved_order(first)
+    other = approved_order(peer)
+    assert original.po_id != other.po_id and original.approval_id != other.approval_id
+    assert original.idempotency_key == other.idempotency_key
+    with patch.object(adapter, "list_suppliers", return_value={"items": [{"id": "S"}]}) as lookup:
+        done = first.execute_purchase_order(original.po_id, Role.PLANNER)
+        with pytest.raises(PermissionDenied):
+            peer.execute_purchase_order(other.po_id, Role.PLANNER)
+        assert peer.control_plane.get_approval(other.approval_id).state is ApprovalState.APPROVED
+        assert peer.po_repo.get(other.po_id).erp_receipt is None
+        attempted = replace(original, erp_submission_attempted=True)
+        for forged in (
+            replace(attempted, po_id=other.po_id),
+            replace(attempted, approval_id=other.approval_id),
+        ):
+            with (
+                patch.dict(adapter._orders, {original.idempotency_key: (forged, done.erp_receipt)}),
+                pytest.raises(PermissionDenied),
+            ):
+                adapter.create_purchase_order(attempted)
+        assert adapter.create_purchase_order(attempted) is done.erp_receipt
+        lookup.assert_called_once()

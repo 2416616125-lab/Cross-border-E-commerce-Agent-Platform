@@ -675,3 +675,18 @@ def test_pending_draft_is_saved_before_stricter_approval():
     assert second.approval_id == updated.control_plane_decision.approval_id
     assert first.approval_id != second.approval_id
     assert svc.control_plane.get_approval(first.approval_id).state is ApprovalState.PENDING
+
+
+def test_shared_repository_replays_confirmed_order_without_new_approval():
+    svc = service()
+    po = svc.create_purchase_order(**REQUEST, actor_role=Role.BUYER).po
+    svc.approve_purchase_order(po.po_id, Role.APPROVER_MANAGER)
+    done = svc.execute_purchase_order(po.po_id, Role.PLANNER)
+    assert done.status is PurchaseOrderStatus.CONFIRMED
+    before = svc.control_plane.ledger.query()
+    peer = replace(svc)
+    with patch.object(peer.erp_port, "create_purchase_order") as submit:
+        replay = peer.create_purchase_order(**REQUEST, actor_role=Role.BUYER)
+        assert replay.po is done
+        submit.assert_not_called()
+    assert svc.control_plane.ledger.query() == before

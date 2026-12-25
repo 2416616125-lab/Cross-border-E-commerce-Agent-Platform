@@ -207,7 +207,10 @@ def test_acc_014_015(case: GoldenPOERPCase) -> None:
             if receipt.status is ERPReceiptStatus.REJECTED:
                 assert done.failure_reason and done.status is PurchaseOrderStatus.FAILED
             if case.id == "po_single_approval_and_idempotent_erp":
+                assert done.erp_submission_attempted
+                assert plane.get_approval(po.approval_id).state is ApprovalState.EXECUTED
                 assert erp.create_purchase_order(po) == receipt
+                assert service.po_repo.get_by_idempotency_key(case.idempotency_key) == done
                 second = erp.submit_raw(
                     sku_key=case.sku_key,
                     supplier_id=case.supplier_id,
