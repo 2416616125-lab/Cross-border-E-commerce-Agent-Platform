@@ -176,6 +176,16 @@ def service(client: WorkbenchApiClient, *, endpoint: str | None) -> None:
     message = st.text_area("买家消息", key=f"message-{scope}")
     if st.button("检查消息", disabled=not message.strip()):
         result = client.service_inquiry(message, key)
+        if result.get("route"):
+            st.write(
+                "咨询意图",
+                result.get("intent") or "本地分流",
+                result.get("secondary_intents") or [],
+                "处理路径",
+                result.get("route"),
+                "下一步",
+                result.get("next_action"),
+            )
         if result["safety_escalated"]:
             st.error("3C 安全告警 · 立即升级至产品安全负责人")
         if result["handoff_required"]:

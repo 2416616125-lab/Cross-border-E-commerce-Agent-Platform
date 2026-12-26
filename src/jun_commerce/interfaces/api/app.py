@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from jun_commerce.application import ServiceComplianceGraphRunner
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
+from jun_commerce.config import get_settings
 from jun_commerce.domain.ads_operations import (
     AdDimension,
     BrandSplitReport,
@@ -42,6 +43,8 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
     MonthEndRefreshResult,
 )
 from jun_commerce.domain.service_compliance import p1_workflows as p1
+from jun_commerce.domain.service_compliance import p2_governance as p2
+from jun_commerce.domain.service_compliance.commitment_policy import classify_refund_order_status
 from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.control_plane import (
     ActionIntent,
@@ -665,6 +668,11 @@ def create_app(
             body.design(role), idempotency_key=body.idempotency_key
         )
 
+    def knowledge_date(requested: date | None) -> date:
+        if c.settings.service_api_key:
+            return date.today()
+        return requested or c.knowledge_date
+
     def service_credential(key: str | None) -> str:
         if not key:
             raise HTTPException(status_code=401, detail="Missing credential")
@@ -696,22 +704,30 @@ def create_app(
     ) -> p1.CustomerDraftResult:
         credential = service_credential(key)
         facts = body.order_facts
+        # 请求只提供查询线索。退款批准、完成、到账及回执必须从服务端取得。
+        status = (
+            facts.order_status
+            if classify_refund_order_status(facts.order_status) == "conflicting"
+            else ""
+        )
         with c.knowledge_limiter.acquire_slot():
             return c.service_compliance_service.generate_customer_draft(
                 body.message,
                 api_key=credential,
-                as_of=body.as_of or c.knowledge_date,
+                as_of=knowledge_date(body.as_of),
                 region=body.region or c.region,
                 category=body.category or c.category,
                 model=body.model,
                 batch=body.batch,
                 usage_context=body.usage_context,
+                return_no=body.return_no,
+                language=body.language,
                 order_facts=p1.OrderFactSnapshot(
                     redact_pii(facts.order_no),
                     redact_pii(facts.item_summary),
                     facts.purchased_on,
-                    redact_pii(facts.order_status),
-                    facts.has_refund_receipt,
+                    redact_pii(status),
+                    False,
                 ),
             )
 
@@ -741,7 +757,7 @@ def create_app(
         with c.knowledge_limiter.acquire_slot():
             return compliance_service.run_compliance_precheck(
                 api_key=credential,
-                as_of=body.as_of or c.knowledge_date,
+                as_of=knowledge_date(body.as_of),
                 region=body.region,
                 category=body.category,
                 product_name=body.product_name,
@@ -752,6 +768,51 @@ def create_app(
                 ],
             )
 
+    @api.post("/api/v1/service/privacy-check")
+    def privacy_check(body: s.PrivacyCheckRequest, key: KeyHeader = None) -> p2.PrivacyAuditResult:
+        service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            return c.service_compliance_service.audit_privacy(**body.model_dump())
+
+    @api.post("/api/v1/service/history-audit")
+    def history_audit(
+        body: s.HistoryAuditRequest, key: KeyHeader = None
+    ) -> p2.KnowledgeVersionAuditResult:
+        credential = service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            return c.service_compliance_service.audit_historical_conclusion(
+                historical_record=p2.HistoricalConclusionRecord(
+                    **body.historical_record.model_dump()
+                ),
+                raw_query=body.raw_query,
+                new_task_date=body.new_task_date,
+                limit=body.limit,
+                api_key=credential,
+            )
+
+    @api.post("/api/v1/service/multilingual")
+    def multilingual(
+        body: s.MultilingualRequest, key: KeyHeader = None
+    ) -> p2.MultilingualReplyResult:
+        service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            return c.service_compliance_service.render_multilingual_reply(
+                source_reply=body.source_reply,
+                anchor=body.anchor.to_domain(),
+                target_language=body.target_language,
+                candidate_translation=body.candidate_translation,
+            )
+
+    @api.post("/api/v1/service/metrics")
+    def service_metrics(
+        body: s.ServiceMetricsRequest, key: KeyHeader = None
+    ) -> p2.ServiceEffectivenessMetrics:
+        service_credential(key)
+        with c.knowledge_limiter.acquire_slot():
+            return c.service_compliance_service.compute_effectiveness_metrics(
+                [p2.ServiceInteractionOutcome(**row.model_dump()) for row in body.records]
+            )
+
     @api.post("/api/v1/service/inquiry")
     def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:
         credential = authenticate(key)
@@ -759,8 +820,11 @@ def create_app(
             state = inquiry_graph.invoke(
                 body.message,
                 session_id=body.session_id,
+                order_no=body.order_no,
+                return_no=body.return_no,
+                language=body.language,
                 api_key=credential,
-                as_of=body.as_of or c.knowledge_date,
+                as_of=knowledge_date(body.as_of),
                 region=body.region or c.region,
                 category=body.category or c.category,
                 model=body.model,
@@ -769,6 +833,13 @@ def create_app(
             )
         trace = state.retrieval_trace
         return s.ServiceInquiryResponse(
+            intent=state.parsed_intent.intent.value if state.parsed_intent else None,
+            secondary_intents=tuple(i.value for i in state.parsed_intent.secondary_intents)
+            if state.parsed_intent
+            else (),
+            route=state.route.value,
+            next_action=state.next_action,
+            used_fallback=bool(state.parsed_intent and state.parsed_intent.used_fallback),
             isolated_message=_redact_isolated(state.isolated_message),
             injection_detected=bool(
                 state.injection_assessment and state.injection_assessment.injection_detected
@@ -787,13 +858,28 @@ def create_app(
             trace = c.service_compliance_service.search_knowledge(
                 body.query,
                 api_key=credential,
-                as_of=body.as_of or c.knowledge_date,
+                as_of=knowledge_date(body.as_of),
                 region=body.region or c.region,
                 category=body.category or c.category,
                 limit=body.limit,
             )
             return s.KnowledgeSearchResponse.model_validate(trace)
 
+    return api
+
+
+def create_service_app() -> FastAPI:
+    """Explicitly configured customer-service endpoints, isolated from the demo API."""
+    from .service_runtime import build_configured_service_container
+
+    api = create_app(build_configured_service_container(get_settings()))
+    api.router.routes[:] = [
+        route
+        for route in api.router.routes
+        if getattr(route, "path", "").startswith(
+            ("/api/v1/service/", "/data-lab/knowledge/", "/openapi.json", "/docs", "/redoc")
+        )
+    ]
     return api
 
 

@@ -280,3 +280,87 @@ def test_database_credentials_in_fields_and_text() -> None:
         result = redact_sensitive_data(None, "info", {"event": message})["event"]
         assert "private" not in result
         assert "[REDACTED]" in result and "order_no=P1" in result
+
+
+def test_grouped_phone_in_log_and_checkpoint() -> None:
+    local = "12345678"
+    for prefix in ("030 ", "+49 30 ", "0049 30 "):
+        for sep in (" ", "-"):
+            for cut in range(2, 7):
+                number = prefix + local[:cut] + sep + local[cut:]
+                suffix = " 10件 SKU-030-12345678 ORD-4155550199"
+                assert redact_pii(number + suffix) == "[REDACTED]" + suffix
+                event = redact_sensitive_data(None, "info", {"event": number + suffix})
+                assert event["event"] == "[REDACTED]" + suffix
+    assert redact_pii("WhatsApp +49 30 12/345/678") == "[REDACTED]"
+
+
+@pytest.mark.parametrize("phone", ["+86 138 123 45678", "0086-138-123-45678", "(030) 123 45 678"])
+def test_phone_mask_preserves_separate_quantity(phone: str) -> None:
+    for suffix in (" / 2件", "/2件", " / 12 pcs"):
+        raw = "退货 " + phone + suffix
+        expected = "退货 [REDACTED]" + suffix
+        assert redact_pii(raw) == expected
+        assert redact_sensitive_data(None, "info", {"event": raw})["event"] == expected
+
+
+@pytest.mark.parametrize("length", [16, 19, 20, 21, 32, 4096])
+def test_contact_numbers_in_nested_logs(length: int) -> None:
+    text = "咨询 2件/" + "８" * length + "/SKU-A2"
+    masked = "咨询 2件/[REDACTED]/SKU-A2"
+    assert redact_pii(text) == masked
+    assert redact_sensitive_data(None, "info", {"details": [text]}) == {"details": [masked]}
+    assert redact_pii(masked) == masked
+
+
+def test_phone_adjacent_to_unclassified_number_in_both_directions() -> None:
+    digits, phone = "0" * 24, "030 12345 678"
+    for raw in (f"{digits}/{phone}", f"{phone}/{digits}"):
+        assert redact_pii(raw) == "[REDACTED]/[REDACTED]"
+        event = redact_sensitive_data(None, "info", {"event": raw})
+        assert event["event"] == "[REDACTED]/[REDACTED]"
+
+
+def test_phone_between_log_fields() -> None:
+    for phone in (
+        "+86 138 123 45678",
+        "0086-138-123-45678",
+        "(030) 12345 678",
+        "+81 (0)90 0000 0000",
+        "+1 (415)555-0199",
+    ):
+        text = f"退货 2件／{phone}/12 pcs"
+        expected = "退货 2件／[REDACTED]/12 pcs"
+        assert redact_pii(text) == expected
+        assert redact_sensitive_data(None, "info", {"event": text})["event"] == expected
+    for value in (
+        "123-321-4456",
+        "202-555-0199-123",
+        "+49 30 12",
+        "+49 15 12345",
+        "010-123456789",
+    ):
+        assert redact_pii(value) == value
+        assert redact_sensitive_data(None, "info", {"event": value})["event"] == value
+
+
+def test_phone_and_price_in_events_and_history() -> None:
+    for phone in ("0086-138-123-45678", "+86 138 123 45678", "030/12/34/56/78", "030 12345 678"):
+        for left, right in (("数量: 2/", " CAD 100.00"), ("100.00 CAD ", "／12 pcs")):
+            raw = left + phone + right
+            expected = left + "[REDACTED]" + right
+            assert redact_pii(raw) == expected
+            assert redact_pii(expected) == expected
+            assert redact_sensitive_data(None, "info", {"event": raw}) == {"event": expected}
+
+
+@pytest.mark.parametrize(
+    ("region", "number"),
+    [("CN", "138-123-45678"), ("DE", "+49 30 123456"), ("DE", "+49 30 1234567890")],
+)
+def test_valid_standalone_number_is_not_a_log_identifier(region, number):
+    import phonenumbers
+
+    assert phonenumbers.is_valid_number_for_region(phonenumbers.parse(number, region), region)
+    assert redact_pii(number) == "[REDACTED]"
+    assert redact_sensitive_data(None, "info", {"event": [number]}) == {"event": ["[REDACTED]"]}

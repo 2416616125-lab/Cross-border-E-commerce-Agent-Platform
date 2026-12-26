@@ -3,6 +3,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AliasPath,
     BaseModel,
@@ -30,6 +31,7 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
     MonthEndAdjustmentType,
     ReportVersionSnapshot,
 )
+from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
 from jun_commerce.domain.shared.control_plane import (
@@ -450,14 +452,29 @@ class AdsExperimentRequest(RequestModel):
         )
 
 
+def _validate_scope(value: str) -> str:
+    if p2.redact_outbound_text(value)[1]:
+        raise ValueError("检索范围字段不得包含敏感个人信息")
+    return value
+
+
+ScopeText = Annotated[Text, AfterValidator(_validate_scope)]
+
+
 class KnowledgeContext(RequestModel):
     claimed_role: str | None = None
     as_of: date | None = None
-    region: Text | None = None
-    category: Text | None = None
+    region: ScopeText | None = None
+    category: ScopeText | None = None
+
+
+TransactionId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")]
 
 
 class ServiceInquiryRequest(KnowledgeContext):
+    order_no: TransactionId | None = None
+    return_no: TransactionId | None = None
+    language: p2.SupportedLanguage = p2.SupportedLanguage.ZH
     message: Text = Field(validation_alias=AliasChoices("message", "raw_message"))
     session_id: Text = "demo"
     model: str = ""
@@ -465,14 +482,26 @@ class ServiceInquiryRequest(KnowledgeContext):
     usage_context: str = ""
 
 
+def _redact_rule_text(value: str) -> str:
+    return p2.redact_outbound_text(value)[0]
+
+
+DisplayedRuleText = Annotated[str, AfterValidator(_redact_rule_text)]
+
+
 class ServiceInquiryResponse(BaseModel):
-    isolated_message: str
+    intent: str | None
+    secondary_intents: tuple[str, ...]
+    route: str
+    next_action: str
+    used_fallback: bool
+    isolated_message: DisplayedRuleText
     injection_detected: bool
     safety_escalated: bool
     handoff_required: bool
     handoff_reason: str | None
     hits_count: int
-    rule_conflicts: tuple[str, ...]
+    rule_conflicts: tuple[DisplayedRuleText, ...]
 
 
 class KnowledgeSearchRequest(KnowledgeContext):
@@ -481,9 +510,17 @@ class KnowledgeSearchRequest(KnowledgeContext):
 
 
 class Hit(Projection):
-    rule_id: str = Field(validation_alias=AliasPath("rule", "rule_id"))
-    source: str = Field(validation_alias=AliasPath("rule", "source"))
-    section: str = Field(validation_alias=AliasPath("rule", "section"))
+    rule_id: DisplayedRuleText = Field(validation_alias=AliasPath("rule", "rule_id"))
+    source: DisplayedRuleText = Field(validation_alias=AliasPath("rule", "source"))
+    section: DisplayedRuleText = Field(validation_alias=AliasPath("rule", "section"))
+    title: DisplayedRuleText = Field(validation_alias=AliasPath("rule", "title"))
+    text: DisplayedRuleText = Field(validation_alias=AliasPath("rule", "text"))
+    sha256: str = Field(validation_alias=AliasPath("rule", "sha256"))
+    version: DisplayedRuleText = Field(validation_alias=AliasPath("rule", "version"))
+    role: list[str] = Field(validation_alias=AliasPath("rule", "allowed_roles"))
+    status: str | None = Field(validation_alias=AliasPath("rule", "status"))
+    effective_from: date | None = Field(validation_alias=AliasPath("rule", "effective_from"))
+    effective_to: date | None = Field(validation_alias=AliasPath("rule", "effective_to"))
     score: Decimal
     rerank_score: Decimal | None
     match_channel: str
@@ -491,8 +528,8 @@ class Hit(Projection):
 
 class KnowledgeSearchResponse(Projection):
     hits: list[Hit]
-    filtered_out_rule_ids: tuple[str, ...]
-    rule_conflicts: tuple[str, ...]
+    filtered_out_rule_ids: tuple[DisplayedRuleText, ...]
+    rule_conflicts: tuple[DisplayedRuleText, ...]
 
 
 Quantity = Annotated[int, Field(strict=True, ge=0)]
@@ -529,10 +566,12 @@ class OrderFacts(RequestModel):
 
 
 class CustomerDraftRequest(RequestModel):
+    return_no: TransactionId | None = None
+    language: p2.SupportedLanguage = p2.SupportedLanguage.ZH
     message: Text = Field(validation_alias=AliasChoices("message", "raw_message"))
     order_facts: OrderFacts = Field(default_factory=OrderFacts)
-    region: Text | None = None
-    category: Text | None = None
+    region: ScopeText | None = None
+    category: ScopeText | None = None
     as_of: date | None = None
     model: str = ""
     batch: str = ""
@@ -566,8 +605,8 @@ class SubmittedMaterial(RequestModel):
 class CompliancePrecheckRequest(RequestModel):
     product_name: Text
     product_features: tuple[Text, ...] = ()
-    region: Text
-    category: Text
+    region: ScopeText
+    category: ScopeText
     as_of: date | None = None
     submitted_materials: tuple[SubmittedMaterial, ...] = ()
 
@@ -743,3 +782,81 @@ class DiscrepancyHypothesesRequest(RequestModel):
     as_of: date
     resolution_deadlines: dict[Text, date] | None = None
     finance_owner: Text = "财务负责人"
+
+
+class PrivacyCheckRequest(RequestModel):
+    text: Text
+    is_outbound_reply: StrictBool = False
+    contains_private_agent_notes: StrictBool = False
+
+
+class HistoryRecord(RequestModel):
+    conclusion_id: str
+    recorded_at: date
+    rule_id: str
+    rule_source: str
+    rule_section: str
+    rule_version: str
+    region: str
+    category: str
+    conclusion_text: str
+
+
+class HistoryAuditRequest(RequestModel):
+    historical_record: HistoryRecord
+    raw_query: Text
+    new_task_date: date
+    limit: StrictInt = Field(default=5, ge=1, le=100)
+
+
+class AnchorMoney(RequestModel):
+    cents: StrictInt
+    currency: Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Z]{3}$")]
+
+    def to_domain(self) -> Money:
+        return Money(self.cents, self.currency)
+
+
+AnchorCode = Annotated[
+    str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9._&-]{0,63}$")
+]
+
+
+class ReplyAnchor(RequestModel):
+    sku: AnchorCode
+    quantity: Quantity
+    amount: AnchorMoney | None = None
+    event_date: date | None = None
+    order_no: AnchorCode | Literal[""] = ""
+
+    def to_domain(self) -> p2.MultilingualFactAnchor:
+        return p2.MultilingualFactAnchor(
+            sku=self.sku,
+            quantity=self.quantity,
+            amount=self.amount.to_domain() if self.amount else None,
+            event_date=self.event_date,
+            order_no=self.order_no,
+        )
+
+
+class MultilingualRequest(RequestModel):
+    source_reply: Text
+    anchor: ReplyAnchor
+    target_language: p2.SupportedLanguage
+    candidate_translation: str | None = None
+
+
+class InteractionRecord(RequestModel):
+    interaction_id: Text
+    fact_accurate: StrictBool
+    citation_supported: StrictBool
+    safety_case: StrictBool
+    escalated_correctly: StrictBool
+    handling_seconds: Quantity
+    human_edited: StrictBool
+    unauthorized_commitment: StrictBool
+    sensitive_data_leak: StrictBool
+
+
+class ServiceMetricsRequest(RequestModel):
+    records: list[InteractionRecord]

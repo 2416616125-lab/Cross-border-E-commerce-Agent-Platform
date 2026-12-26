@@ -1,5 +1,4 @@
 from collections.abc import Sequence
-from dataclasses import replace
 from decimal import Decimal
 from typing import Protocol
 
@@ -16,11 +15,18 @@ from jun_commerce.domain.service_compliance import (
     detect_unresolved_rule_conflicts,
     extract_exact_identifiers,
     filter_applicable_rules,
+    resolve_rule_conflicts,
 )
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.repositories.postgres_store import SqlConnection
 
-from .local_hybrid_store import DeterministicReranker, _document, _exact_count, _rank
+from .local_hybrid_store import (
+    DeterministicReranker,
+    _document,
+    _exact_count,
+    _rank,
+)
+from .redaction import embed_safe, rerank_safe, sanitize_search_query
 
 
 class DenseEmbeddingPort(Protocol):
@@ -49,7 +55,10 @@ WITH exact AS (
     SELECT rule_id, FALSE, distance FROM semantic WHERE distance < 1
 )
 SELECT to_jsonb(r) - 'embedding' - 'exact_identifiers', c.exact_match, c.distance
-FROM candidates c JOIN knowledge_rules r USING (rule_id)
+FROM knowledge_rules r LEFT JOIN candidates c USING (rule_id)
+WHERE c.rule_id IS NOT NULL OR lower(btrim(r.title)) IN (
+    SELECT lower(btrim(k.title)) FROM knowledge_rules k JOIN candidates USING (rule_id)
+)
 """
 
 
@@ -104,8 +113,9 @@ class PgVectorHybridKnowledgeStore:
         )
 
     def search(self, query: SearchQuery, *, actor_role: Role) -> RetrievalTrace:
+        query = sanitize_search_query(query)
         vector = (
-            _literal(self.embedding.embed_dense(query.semantic_query))
+            _literal(embed_safe(self.embedding.embed_dense, query.semantic_query))
             if self.embedding is not None
             else None
         )
@@ -119,7 +129,7 @@ class PgVectorHybridKnowledgeStore:
             rules[key] = rule
             if exact_match:
                 counts[key] = _exact_count(query, rule)
-            elif vector is not None:
+            elif vector is not None and distance is not None:
                 similarities[key] = Decimal(1) - Decimal(str(distance))
         exact, semantic = _rank(counts), _rank(similarities)
         scores: dict[str, Decimal] = {}
@@ -133,7 +143,32 @@ class PgVectorHybridKnowledgeStore:
             region=query.region,
             category=query.category,
         )
-        conflicts = detect_unresolved_rule_conflicts(accepted)
+        # 仅命中旧版特有字词时，同主题未命中的有效规则也须参与裁决。
+        topics = {r.title.strip().casefold() for r in accepted}
+        related, _ = filter_applicable_rules(
+            [
+                r
+                for key, r in rules.items()
+                if key not in scores and r.title.strip().casefold() in topics
+            ],
+            as_of=query.as_of,
+            actor_role=actor_role,
+            region=query.region,
+            category=query.category,
+        )
+        resolution = resolve_rule_conflicts(
+            (*accepted, *related), as_of=query.as_of, region=query.region, category=query.category
+        )
+        accepted = tuple(r for r in resolution.applicable_rules if r.rule_id in scores)
+        eliminated = (
+            key for step in resolution.steps for key in step.eliminated_rule_ids if key in scores
+        )
+        rejected = tuple(dict.fromkeys((*rejected, *eliminated)))
+        conflicts = tuple(
+            dict.fromkeys(
+                (*detect_unresolved_rule_conflicts(accepted), *resolution.unresolved_conflicts)
+            )
+        )
         exact_ids, semantic_ids = set(exact), set(semantic)
         hits = []
         for rule in accepted:
@@ -144,11 +179,7 @@ class PgVectorHybridKnowledgeStore:
                     MatchChannel.HYBRID if key in semantic_ids else MatchChannel.EXACT_IDENTIFIER
                 )
             hits.append(SearchHit(rule, scores[key], match))
-        ranked = self.reranker.rerank(query, tuple(hits), top_k=query.limit)
-        allowed = {hit.rule.rule_id: hit for hit in hits}
-        for hit in ranked:
-            if allowed.pop(hit.rule.rule_id, None) != replace(hit, rerank_score=None):
-                raise ValueError("重排结果超出授权候选范围")
+        ranked = rerank_safe(self.reranker, query, hits, top_k=query.limit)
         rewritten = RewrittenQuery(
             query.raw_query, query.semantic_query, query.exact_identifiers, "provided"
         )

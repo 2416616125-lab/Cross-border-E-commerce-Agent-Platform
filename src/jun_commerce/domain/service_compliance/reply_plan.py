@@ -1,0 +1,166 @@
+"""交易状态回复只渲染核验后的业务事实，模型无法填写交易字段。"""
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from .commitment_policy import is_refund_completion_confirmed
+from .models import (
+    CommitmentCheckResult,
+    ParsedServiceIntent,
+    ServiceIntent,
+    ServiceRoute,
+    ServiceTopic,
+)
+from .p2_governance import SupportedLanguage
+from .refund_evidence import RefundEvidence
+
+
+def select_route(intent: ParsedServiceIntent, *, has_order: bool, has_return: bool) -> ServiceRoute:
+    topics = set(intent.secondary_intents)
+    if intent.intent is ServiceIntent.SAFETY_TRIAGE:
+        return ServiceRoute.SAFETY
+    if ServiceTopic.COMPENSATION_REQUEST in topics:
+        return ServiceRoute.COMPENSATION
+    if topics.intersection((ServiceTopic.REFUND_AMOUNT, ServiceTopic.REFUND_PROGRESS)):
+        return ServiceRoute.REFUND if has_order and has_return else ServiceRoute.CLARIFY
+    return ServiceRoute.KNOWLEDGE
+
+
+class ReplyAction(StrEnum):
+    ASK_ORDER = "ask_order"
+    ASK_RETURN = "ask_return"
+    MANUAL_CHECK = "verify_receipt"
+    COMPENSATION = "review_compensation"
+    EXECUTION = "report_execution"
+    AMOUNT = "report_actual_amount"
+
+
+@dataclass(frozen=True)
+class ReceiptReplyPlan:
+    action: ReplyAction
+    evidence: RefundEvidence | None = None
+
+    @property
+    def confirmed(self) -> bool:
+        return self.action in (ReplyAction.AMOUNT, ReplyAction.EXECUTION)
+
+    def decision(self) -> CommitmentCheckResult:
+        # 此处只判断结构化交易事实。人工核对是独立的对客发送条件。
+        if self.confirmed:
+            return CommitmentCheckResult(True, "review_draft", (), ())
+        return CommitmentCheckResult(
+            False, "revise_or_escalate", (self.action.value,), ("请人工核实",)
+        )
+
+    def __post_init__(self) -> None:
+        if self.confirmed:
+            if not self.evidence or not self.evidence.execution_confirmed:
+                raise ValueError("Unverified execution")
+            if self.action is ReplyAction.AMOUNT and self.evidence.verified_amount is None:
+                raise ValueError("Unverified amount")
+        elif self.evidence is not None:
+            raise ValueError("Unexpected evidence")
+
+
+def plan_receipt_reply(
+    route: ServiceRoute,
+    intent: ParsedServiceIntent,
+    *,
+    order_no: str,
+    return_no: str,
+    evidence: RefundEvidence | None,
+    order_status: str = "",
+) -> ReceiptReplyPlan:
+    if route is ServiceRoute.COMPENSATION:
+        return ReceiptReplyPlan(ReplyAction.COMPENSATION)
+    if not order_no.strip():
+        return ReceiptReplyPlan(ReplyAction.ASK_ORDER)
+    if not return_no.strip():
+        return ReceiptReplyPlan(ReplyAction.ASK_RETURN)
+    amount = ServiceTopic.REFUND_AMOUNT in intent.secondary_intents
+    if (
+        route is not ServiceRoute.REFUND
+        or evidence is None
+        or not evidence.matches(order_no=order_no, return_no=return_no)
+        or not is_refund_completion_confirmed(
+            order_status=order_status, has_refund_receipt=evidence.execution_confirmed
+        )
+        or (amount and evidence.verified_amount is None)
+    ):
+        return ReceiptReplyPlan(ReplyAction.MANUAL_CHECK)
+    return ReceiptReplyPlan(ReplyAction.AMOUNT if amount else ReplyAction.EXECUTION, evidence)
+
+
+@dataclass(frozen=True)
+class _Phrases:
+    greeting: str
+    order: str
+    case: str
+    verify: str
+    compensation: str
+    execution: str
+    next_step: str
+
+
+_PHRASES = {
+    SupportedLanguage.ZH: _Phrases(
+        "感谢您的耐心等待。",
+        "请在平台订单页选择相关订单，无需提供其他个人信息。",
+        "请在平台售后页选择对应的退货单。",
+        "目前无法核实执行记录，请联系平台人工客服查询。",
+        "很抱歉给您带来不便。赔偿诉求需人工审核，目前无法承诺金额或时间，请在平台售后页提交问题说明。",
+        "根据平台执行回执，退款已执行",
+        "到账情况请以收款机构记录为准。",
+    ),
+    SupportedLanguage.EN: _Phrases(
+        "Thank you for your patience.",
+        "Select the order on the platform. No other personal details are needed.",
+        "Select the corresponding return on the platform.",
+        "Please contact support to verify the transaction.",
+        "Sorry for the inconvenience. We cannot promise an amount or date. "
+        "Please submit the issue for manual review on the platform.",
+        "The platform receipt confirms the refund was issued",
+        "Check with your payment provider for settlement.",
+    ),
+    SupportedLanguage.DE: _Phrases(
+        "Vielen Dank für Ihre Geduld.",
+        "Bitte wählen Sie die Bestellung auf der Plattform aus. "
+        "Weitere persönliche Angaben sind nicht nötig.",
+        "Bitte wählen Sie die Retoure auf der Plattform aus.",
+        "Bitte lassen Sie den Vorgang vom Kundenservice prüfen.",
+        "Das tut uns leid. Wir können weder Betrag noch Termin zusagen. "
+        "Bitte reichen Sie Ihr Anliegen zur Prüfung auf der Plattform ein.",
+        "Laut Plattformbeleg wurde die Erstattung ausgeführt",
+        "Den Zahlungseingang prüfen Sie bitte bei Ihrem Zahlungsdienstleister.",
+    ),
+    SupportedLanguage.JA: _Phrases(
+        "お待ちいただきありがとうございます。",
+        "サイトで該当する注文を選択してください。他の個人情報は不要です。",
+        "サイトで該当する返品を選択してください。",
+        "処理状況はサポート担当者にご確認ください。",
+        "ご不便をおかけして申し訳ありません。金額や時期はお約束できません。サイトから担当者にご相談ください。",
+        "プラットフォームの処理記録によると返金手続きは完了しました",
+        "入金状況は決済機関にご確認ください。",
+    ),
+}
+
+
+def render_receipt_reply(
+    plan: ReceiptReplyPlan, language: SupportedLanguage, *, greet: bool = False
+) -> str:
+    phrases = _PHRASES[language]
+    if not plan.confirmed:
+        return {
+            ReplyAction.ASK_ORDER: phrases.order,
+            ReplyAction.ASK_RETURN: phrases.case,
+            ReplyAction.COMPENSATION: phrases.compensation,
+            ReplyAction.MANUAL_CHECK: phrases.verify,
+        }[plan.action]
+    suffix = ""
+    if plan.action is ReplyAction.AMOUNT:
+        assert plan.evidence is not None and plan.evidence.verified_amount is not None
+        amount = plan.evidence.verified_amount
+        suffix = f" ({amount.amount_decimal:.2f} {amount.currency})"
+    end = "。" if language in (SupportedLanguage.ZH, SupportedLanguage.JA) else "."
+    parts = (phrases.greeting if greet else "", phrases.execution + suffix + end, phrases.next_step)
+    return " ".join(part for part in parts if part)

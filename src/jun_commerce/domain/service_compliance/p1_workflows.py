@@ -15,8 +15,11 @@ from .knowledge_and_guards import (
     _matches_scope,
     _same_topic_and_scope,
     check_commitment_boundary,
+    classify_refund_order_status,
     detect_unresolved_rule_conflicts,
     draft_matches_claims,
+    is_refund_arrival_confirmed,
+    is_refund_completion_confirmed,
     isolate_customer_message,
     triage_three_c_complaint,
     verify_citation_support,
@@ -34,6 +37,8 @@ from .models import (
     _integer,
     _required,
 )
+from .outbound_policy import CustomerDraftPlan, order_field_allowed, outbound_rejection
+from .privacy import redact_outbound_text
 from .returns_and_rma import compute_return_rate
 
 
@@ -627,7 +632,9 @@ def resolve_rule_conflicts(
             elif conflicts := detect_unresolved_rule_conflicts(pair):
                 flag(conflicts[0], pair)
 
-    groups: dict[tuple[str, ...], list[KnowledgeRule]] = defaultdict(list)
+    facts = {r: _extract_constraints(r.text) for r in published}
+    values = {r: _values(tuple(fact for fact, _, _ in facts[r]) + r.constraints) for r in published}
+    groups: dict[tuple[tuple[str, ...], _Key | None], list[KnowledgeRule]] = defaultdict(list)
     for rule in published:
         group_key = (
             rule.title.strip().casefold(),
@@ -636,9 +643,11 @@ def resolve_rule_conflicts(
             rule.source,
             rule.section,
         )
-        groups[group_key].append(rule)
-    facts = {r: _extract_constraints(r.text) for r in published}
-    values = {r: _values(tuple(fact for fact, _, _ in facts[r]) + r.constraints) for r in published}
+        # 章节内按正文或共同约束项裁决，独立切片不争用同一个最高版本。
+        if not values[rule]:
+            groups[(*group_key, rule.text.strip()), None].append(rule)
+        for constraint in values[rule]:
+            groups[group_key, constraint].append(rule)
     for left in published:
         for claim in left.constraints:
             if not _supported(claim, left.text, facts[left]):
@@ -647,36 +656,53 @@ def resolve_rule_conflicts(
         for (action, kind), items in a.items():
             if len(items) > 1:
                 flag(f"条款内部冲突 {action}/{kind}", (left,))
-    superseded: set[KnowledgeRule] = set()
-    for group in groups.values():
-        if any(r in involved for r in group):
+    fully_superseded: set[KnowledgeRule] = set()
+    superseded_constraints: dict[tuple[KnowledgeRule, _Key], KnowledgeRule] = {}
+    for (_, group_constraint), group in groups.items():
+        if len(group) < 2 or any(r in involved for r in group):
             continue
         versions = [_version(r.version) for r in group]
+        if group_constraint is not None and len(set(versions)) == 1 and versions[0]:
+            constraint = group_constraint
+            if len({r.text.strip() for r in group}) == len(group) and all(
+                values[r][constraint] == values[group[0]][constraint] for r in group
+            ):
+                continue
         highest = max(versions)
         if not all(versions) or versions.count(highest) != 1:
             flag("同条款缺少唯一明确的更高版本", group)
             continue
         latest = group[versions.index(highest)]
-        # 同章节也可能包含无关条款，仅替代正文相同或有共同约束项的旧版。
-        for old in group:
-            if old != latest and (
-                old.text.strip() == latest.text.strip()
-                or bool(values[old].keys() & values[latest].keys())
-            ):
-                superseded.add(old)
+        for rule in group:
+            if rule == latest:
+                continue
+            if group_constraint is None:
+                fully_superseded.add(rule)
+            else:
+                superseded_constraints[rule, group_constraint] = latest
 
-    active = sorted((r for r in published if r not in superseded), key=_source)
+    active_values = {
+        rule: {k: v for k, v in items.items() if (rule, k) not in superseded_constraints}
+        for rule, items in values.items()
+    }
+    fully_superseded.update(r for r in published if values[r] and not active_values[r])
+    accepted = set(published) - fully_superseded
+    active = sorted(accepted, key=_source)
     for i, left in enumerate(active):
-        a = values[left]
+        a = active_values[left]
+        if len(a) < len(values[left]):
+            newer = dict.fromkeys(
+                superseded_constraints[left, key] for key in values[left] if key not in a
+            )
+            flag("条款部分被新版替代，原文仍含过期约束，需人工复核", (left, *newer))
         for right in active[i + 1 :]:
             if not _same_topic_and_scope(left, right):
                 continue
-            b = values[right]
+            b = active_values[right]
             for key in sorted(a.keys() & b.keys()):
                 if len(a[key]) == len(b[key]) == 1 and a[key] != b[key]:
                     flag(f"同主题约束冲突 {key[0]}/{key[1]}", (left, right))
 
-    accepted = set(published) - superseded
     screen(
         ConflictStepName.VERSION_STATUS,
         accepted.__contains__,
@@ -712,6 +738,7 @@ class DraftStatus(str, Enum):  # noqa: UP042
     READY_TO_SEND = "ready_to_send"
     NEEDS_REVISION = "needs_revision"
     HANDOFF_REQUIRED = "handoff_required"
+    NEEDS_HANDOFF = HANDOFF_REQUIRED
 
 
 @dataclass(frozen=True)
@@ -728,31 +755,60 @@ class CustomerDraftResult:
     prompt_injection_detected: bool = False
     rules_only_supplement_facts: bool = True
 
+    @property
+    def missing(self) -> tuple[str, ...]:
+        return self.missing_evidence
+
     def __post_init__(self) -> None:
         if self.rules_only_supplement_facts is not True:
             raise ValueError("规则只能补充规则依据，不能生成订单事实")
 
 
-def _order_context(facts: OrderFactSnapshot, message: str) -> tuple[str, tuple[str, ...]]:
+def _order_context(
+    facts: OrderFactSnapshot, message: str
+) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[tuple[str, str], ...]]:
     fields = {
         "order_no": ("订单", facts.order_no.strip()),
         "item_summary": ("商品", facts.item_summary.strip()),
         "purchased_on": ("购买日期", facts.purchased_on.isoformat() if facts.purchased_on else ""),
         "order_status": ("当前状态", facts.order_status.strip()),
     }
-    summary = "；".join(f"{label}：{value}" for label, value in fields.values() if value)
+    state = classify_refund_order_status(facts.order_status)
+    pending = ""
+    if state == "completed" and not is_refund_completion_confirmed(
+        order_status=facts.order_status, has_refund_receipt=facts.has_refund_receipt
+    ):
+        pending = "退款状态待核对执行回执"
+    elif state == "settled" and not is_refund_arrival_confirmed(
+        order_status=facts.order_status, has_refund_receipt=facts.has_refund_receipt
+    ):
+        pending = "到账状态待核对执行回执"
+    evidence = tuple((k, v) for k, (_, v) in fields.items())
+    if pending:
+        fields["order_status"] = ("当前状态", pending)
+    summary = "；".join(
+        f"{label}：{value}"
+        for key, (label, value) in fields.items()
+        if value and (order_field_allowed(key, value) or (key == "order_status" and pending))
+    )
     missing = [key for key, (_, value) in fields.items() if not value]
     if not message.strip():
         missing.append("customer_message")
-    if "退款" in message and not facts.has_refund_receipt:
+    if pending or ("退款" in message and not facts.has_refund_receipt):
         missing.append("refund_receipt")
-    return summary, tuple(missing)
+    # 仅已识别的结构化状态可直接展示，其他字段和自由文本状态仍须核验。
+    review_fields = tuple(
+        f"{label}：{value}"
+        for key, (label, value) in fields.items()
+        if value and (key != "order_status" or state == "conflicting")
+    )
+    return redact_outbound_text(summary)[0], tuple(missing), review_fields, evidence
 
 
 def customer_handoff(
     facts: OrderFactSnapshot, message: str, reason: str, path: str
 ) -> CustomerDraftResult:
-    summary, missing = _order_context(facts, message)
+    summary, missing, _, _ = _order_context(facts, message)
     if reason == "no_applicable_rules":
         missing += ("applicable_rules",)
     return CustomerDraftResult(
@@ -828,7 +884,7 @@ def compose_grounded_customer_draft(
             "缺少适用规则，请转人工查询当前政策。",
         )
     usable = tuple(h for h in hits if h.rule in rules)
-    summary, missing = _order_context(order_facts, raw_customer_message)
+    summary, missing, review_fields, evidence = _order_context(order_facts, raw_customer_message)
     path = "请转人工核对缺失信息后查询处理进度。" if missing else "如需进一步核查，请联系人工客服。"
     claims: tuple[CitationClaim, ...]
     if candidate_draft_text is None and not candidate_claims:
@@ -841,7 +897,6 @@ def compose_grounded_customer_draft(
     # 仅允许已核验的规则正文进入模板，订单信息及出处由可信字段单独渲染。
     results = tuple(verify_citation_support(c, usable) for c in claims)
     matches = draft_matches_claims(body, claims)
-    sources = "；".join(dict.fromkeys(f"{c.source}/{c.section}" for c in claims))
     if "refund_receipt" in missing:
         topic = "退款进度需核对执行回执。"
     elif "customer_message" in missing:
@@ -850,14 +905,12 @@ def compose_grounded_customer_draft(
         topic = "关于您的退货咨询，请参考以下规则。"
     else:
         topic = "感谢您的反馈，请参考以下规则。"
-    # 正文与来源分句，避免把来源标题中的“退货”拼成金额承诺。
-    statement = body if not body or body.endswith(("。", "！", "？")) else body + "。"
-    text = "\n".join(part for part in (summary, topic, statement, f"来源：{sources}", path) if part)
-    boundary = check_commitment_boundary(
-        text,
+    plan = CustomerDraftPlan(summary, topic, body, claims, path, review_fields)
+    boundary = plan.check(
         order_status=order_facts.order_status,
         has_refund_receipt=order_facts.has_refund_receipt,
-        applicable_rules=rules,
+        rules=rules,
+        customer_request=raw_customer_message,
     )
     reason = None
     supported = all(r.passed for r in results)
@@ -869,9 +922,10 @@ def compose_grounded_customer_draft(
         reason = "unsupported_citation"
     elif not matches:
         reason = "unsupported_draft"
+    reason = reason or outbound_rejection(body, claims, rules, evidence)
     return CustomerDraftResult(
         DraftStatus.NEEDS_REVISION if reason else DraftStatus.READY_TO_SEND,
-        "请人工复核引用及承诺范围。" if reason else text,
+        ("请人工复核引用及承诺范围。" if body.strip() else "") if reason else plan.render(),
         summary,
         missing,
         claims if supported else (),

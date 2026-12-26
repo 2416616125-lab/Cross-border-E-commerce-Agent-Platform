@@ -1,7 +1,7 @@
 """Typed JSON contracts shared by the local and HTTP workbenches."""
 
 from types import TracebackType
-from typing import Self, TypeVar
+from typing import NotRequired, Self, TypeVar
 
 import httpx
 from fastapi.testclient import TestClient
@@ -79,6 +79,11 @@ class Funnel(TypedDict):
 
 
 class Inquiry(TypedDict):
+    intent: NotRequired[str | None]
+    secondary_intents: NotRequired[list[str]]
+    route: NotRequired[str]
+    next_action: NotRequired[str]
+    used_fallback: NotRequired[bool]
     isolated_message: str
     injection_detected: bool
     safety_escalated: bool

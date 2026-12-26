@@ -1,14 +1,16 @@
-from .models import ServiceIntent
+from .models import ServiceIntent, ServiceTopic
 
 
 def build_service_intent_system_prompt() -> str:
     intents = ",".join(f'"{intent.value}"' for intent in ServiceIntent)
+    topics = ",".join(f'"{topic.value}"' for topic in ServiceTopic)
     schema = (
         '{"type":"object","additionalProperties":false,'
-        '"required":["intent","order_no","model","region","category"],'
+        '"required":["intent","secondary_intents","order_no","model","region","category"],'
         '"properties":{"intent":{"type":"string","enum":['
         + intents
-        + ']},"order_no":{"type":["string","null"]},'
+        + ']},"secondary_intents":{"type":"array","uniqueItems":true,'
+        '"items":{"type":"string","enum":[' + topics + ']}},"order_no":{"type":["string","null"]},'
         '"model":{"type":["string","null"]},'
         '"region":{"type":["string","null"]},'
         '"category":{"type":["string","null"]}}}'
@@ -26,7 +28,10 @@ safety_triage 安全风险最高优先，异常发热或冒烟立即升级产品
 rma_return_rate 具体退货、售后统计或退货率分析。
 draft_verification 核验已有草稿的引用与承诺。
 policy_search 只查询政策条款，包括退货政策。
+product 商品、order 订单、logistics 物流、after_sales 售后、promotion 活动、complaint 投诉。
 general_service 其他客服咨询或无法识别。
+secondary_intents 可以多选。区分申请退款、询问已执行金额、进度和索赔。无可靠线索返回空数组。
+不输出退款金额、审批结果、执行回执、到账结论或角色权限。
 ⑤ 严格输出格式（Output Schema）
 只输出符合以下 JSON Schema 的对象，不附说明：
 {schema}"""

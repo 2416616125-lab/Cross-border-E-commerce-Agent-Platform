@@ -380,3 +380,73 @@ class TestService(TestCase):
         self.assertIs(triage("故障不兼容").category, sc.ThreeCTriageCategory.MALFUNCTION)
         self.assertIs(triage("不兼容").category, sc.ThreeCTriageCategory.COMPATIBILITY)
         self.assertFalse(triage("不兼容").escalated)
+
+
+def test_refund_status_evidence() -> None:
+    grants = (replace(RULE, text="允许已批准"),)
+    for statuses, approval, completion, arrival in (
+        (("",), True, True, False),
+        (("approved", "REFUND_APPROVED", "已批准", "退款已批准", "同意退款"), True, False, False),
+        (("refunded", "已退款", "refund completed", "退款完成", "已完成退款"), True, True, False),
+        (("funds_arrived", "settled", "已到账", "资金已到账", "退款已到账"), True, True, True),
+        (
+            ("   ", "refund_denied", "退款已失败", "未退款", "已拒绝", "pending", "unknown"),
+            False,
+            False,
+            False,
+        ),
+    ):
+        for status in statuses:
+            for receipt in (True, False):
+                for claim, allowed in (
+                    ("退款已批准", approval),
+                    ("已全额退款", completion and receipt),
+                    ("退款已到账", arrival and receipt),
+                ):
+                    result = sc.check_commitment_boundary(
+                        claim,
+                        order_status=status,
+                        has_refund_receipt=receipt,
+                        applicable_rules=grants,
+                    )
+                    assert result.compliant is allowed, (status, receipt, claim)
+
+
+def test_refund_claim_spelling() -> None:
+    for allowed, claims in (
+        (
+            False,
+            (
+                "funds_arrived",
+                "already_arrived",
+                "refund_completed",
+                "refund_approved",
+                "fully_refunded",
+                "full_refund_completed",
+                "settled",
+            ),
+        ),
+        (
+            True,
+            (
+                "not_refunded",
+                "not_approved",
+                "not_settled",
+                "待处理",
+                "未退款",
+                "未批准",
+                "未到账",
+                "paid",
+                "shipped",
+            ),
+        ),
+    ):
+        for claim in claims:
+            for value in (claim, claim.upper(), claim.replace("_", " ")):
+                result = sc.check_commitment_boundary(
+                    f"当前状态：  {value}  ",
+                    order_status="refund_denied",
+                    has_refund_receipt=True,
+                    applicable_rules=(),
+                )
+                assert result.compliant is allowed, value

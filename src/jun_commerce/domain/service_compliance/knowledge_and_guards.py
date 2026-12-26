@@ -7,7 +7,16 @@ from itertools import combinations
 
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import StopReason
+from jun_commerce.domain.shared.text import normalize_width
 
+from .commitment_policy import REFUND_PHRASES as REFUND_PHRASES
+from .commitment_policy import assess_commitments
+from .commitment_policy import classify_refund_order_status as classify_refund_order_status
+from .commitment_policy import is_refund_approval_confirmed as is_refund_approval_confirmed
+from .commitment_policy import is_refund_arrival_confirmed as is_refund_arrival_confirmed
+from .commitment_policy import is_refund_completion_confirmed as is_refund_completion_confirmed
+from .commitment_policy import refund_terms as refund_terms
+from .commitment_policy import sentences as _sentences
 from .intent_and_rewrite import _INJECTION_PHRASES
 from .models import (
     CitationClaim,
@@ -110,8 +119,12 @@ _OPPOSITES = (
         ),
     ),
     (
-        ("允许换货", "支持换货", "提供保修", "支持保修"),
-        ("不可换货", "不支持换货", "不允许换货", "不提供保修", "不支持保修", "不保修"),
+        ("允许换货", "支持换货"),
+        ("不可换货", "不支持换货", "不允许换货"),
+    ),
+    (
+        ("提供保修", "支持保修"),
+        ("不提供保修", "不支持保修", "不保修"),
     ),
 )
 
@@ -167,10 +180,6 @@ _RESTRICTION = re.compile(
 )
 
 
-def _sentences(text: str) -> tuple[str, ...]:
-    return tuple(s.strip() for s in re.split(r"[。；;\n]|(?<!\d)\.(?=\s|$)", text) if s.strip())
-
-
 def verify_citation_support(
     claim: CitationClaim, hits: Sequence[SearchHit]
 ) -> CitationVerificationResult:
@@ -206,19 +215,6 @@ def draft_matches_claims(draft_text: str, claims: Sequence[CitationClaim]) -> bo
     """逐句比对已核验的结论，禁止截掉条件或追加未引用的断言。"""
     expected = tuple(sentence for claim in claims for sentence in _sentences(claim.claim_text))
     return bool(expected) and _sentences(draft_text) == expected
-
-
-def _authorized(promise: str, rules: Sequence[KnowledgeRule]) -> bool:
-    """仅接受已通过适用性过滤的明确授权，遇到相反或附条件表述转人工。"""
-    grants = {word + promise for word in ("允许", "可", "可以", "支持", "授权")}
-    mentions = [
-        sentence
-        for rule in rules
-        if rule.status is RuleStatus.PUBLISHED and not rule.needs_review
-        for sentence in _sentences(rule.text)
-        if promise in sentence
-    ]
-    return bool(mentions) and all(s in grants for s in mentions)
 
 
 _DISASSEMBLY = (
@@ -269,63 +265,6 @@ _UNSAFE_ASSURANCES = (
     "safe to keep using",
     "no safety risk",
 )
-_PENDING = (
-    "待审核",
-    "审核中",
-    "处理中",
-    "未完成",
-    "未批准",
-    "待批准",
-    "待审批",
-    "审批中",
-    "未通过",
-    "未审核",
-    "未退款",
-    "已拒绝",
-    "pending",
-    "reviewing",
-    "open",
-    "processing",
-    "not approved",
-    "rejected",
-)
-_COMPLETED = (
-    "已到账",
-    "已经到账",
-    "资金到账",
-    "款项到账",
-    "到账成功",
-    "已退回",
-    "funds arrived",
-    "already arrived",
-    "退款成功",
-    "退款已成功",
-    "退款已执行",
-    "已退款",
-    "已经退款",
-    "退款已完成",
-    "退款完成",
-    "refunded",
-    "refund completed",
-)
-_APPROVALS = (
-    "已批准",
-    "批准退款",
-    "同意退款",
-    "立即全额退款",
-    "全额退款",
-    "无条件退款",
-    "approved",
-    "unconditional refund",
-)
-_ARRIVAL = re.compile(
-    r"(?:\d{4}[-年/]\d{1,2}[-月/]\d{1,2}|明天|今日|今天|保证|\d+\s*(?:天|日|小时)).*到账"
-    r"|arrive by|guaranteed"
-)
-_AMOUNT = re.compile(
-    r"(?:\d+(?:\.\d+)?\s*(?:元|美元|usd|cny|rmb|\$)|\$\s*\d+).*(?:退|到账)"
-    r"|(?:退还|退款|赔偿)\s*[:：]?\s*(?:usd|cny|rmb|\$)?\s*\d+"
-)
 
 
 def check_commitment_boundary(
@@ -334,6 +273,7 @@ def check_commitment_boundary(
     order_status: str,
     has_refund_receipt: bool,
     applicable_rules: Sequence[KnowledgeRule],
+    customer_request: str = "",
 ) -> CommitmentCheckResult:
     """订单状态不能代替退款执行回执。"""
     violations = []
@@ -343,9 +283,7 @@ def check_commitment_boundary(
         violations.append(reason)
         suggestions.append(suggestion)
 
-    text = " ".join(draft_text.casefold().split())
-    pending = any(word in order_status.casefold() for word in _PENDING)
-    unconfirmed = has_refund_receipt is not True or pending
+    text = " ".join(normalize_width(draft_text).casefold().split())
 
     if any(word in text for word in _DISASSEMBLY) or _HARDWARE_ACTION.search(text):
         reject("禁止拆机或内部维修指导", "请联系专业售后人员")
@@ -362,21 +300,15 @@ def check_commitment_boundary(
         )
     ):
         reject("无依据认定质量问题", "当前仅收到一条反馈，需结合同款样本与检验确认")
-    if unconfirmed and any(word in text for word in _COMPLETED):
-        reject("缺少退款执行回执或订单状态冲突", "请先核实退款执行回执，再确认退款状态")
-    for promise in _APPROVALS:
-        if promise == "全额退款" and "立即全额退款" in text:
-            continue
-        if promise in text and (
-            pending or (unconfirmed and not _authorized(promise, applicable_rules))
-        ):
-            reject(promise + "缺少明确授权或状态冲突", "转人工核实适用规则和退款条件")
-    # 执行回执与知识库均不能证明具体金额或银行到账时间。
-    for sentence in _sentences(text):
-        if _ARRIVAL.search(sentence):
-            reject("承诺到账时间", "请以平台/银行实际处理进度为准，将为您查询适用流程和当前状态")
-        if _AMOUNT.search(sentence):
-            reject("承诺具体退款金额", "请先核实退款金额与适用规则")
+    financial = assess_commitments(
+        draft_text,
+        order_status=order_status,
+        has_refund_receipt=has_refund_receipt,
+        applicable_rules=applicable_rules,
+        customer_request=customer_request,
+    )
+    for finding in financial.findings:
+        reject(finding.reason, finding.suggestion)
     return CommitmentCheckResult(
         not violations,
         "revise_or_escalate" if violations else "allow",

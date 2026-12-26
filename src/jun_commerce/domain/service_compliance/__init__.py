@@ -33,6 +33,8 @@ from .models import (
     SearchHit,
     SearchQuery,
     ServiceIntent,
+    ServiceRoute,
+    ServiceTopic,
     ServiceWorkflowState,
     ThreeCTriageCategory,
 )
@@ -66,16 +68,37 @@ from .p1_workflows import (
     resolve_rule_conflicts,
     run_compliance_precheck,
 )
+from .p2_governance import (
+    HistoricalConclusionRecord,
+    KnowledgeVersionAuditResult,
+    MultilingualFactAnchor,
+    MultilingualReplyResult,
+    PrivacyAuditResult,
+    ServiceEffectivenessMetrics,
+    ServiceInteractionOutcome,
+    SupportedLanguage,
+    audit_historical_conclusion_against_update,
+    audit_service_privacy,
+    compute_service_effectiveness_metrics,
+    redact_outbound_text,
+    redact_sensitive_text,
+    render_deterministic_multilingual_reply,
+    verify_multilingual_fact_preservation,
+)
 from .ports import (
     ApiKeyRoleResolverPort,
     EmbeddingPort,
     KnowledgeSearchPort,
     QueryRewriterPort,
+    RefundEvidencePort,
     RerankerPort,
     RMARepository,
     SafetyKeywordCatalogPort,
 )
+from .privacy import PrivacyDecision, analyze_privacy
 from .prompts import build_query_rewrite_system_prompt, build_service_intent_system_prompt
+from .refund_evidence import RefundEvidence
+from .reply_plan import ReceiptReplyPlan, ReplyAction
 from .returns_and_rma import (
     compute_return_rate,
     summarize_after_sales_four_numbers,
@@ -83,6 +106,27 @@ from .returns_and_rma import (
 )
 
 __all__ = [
+    "PrivacyAuditResult",
+    "PrivacyDecision",
+    "analyze_privacy",
+    "ReceiptReplyPlan",
+    "RefundEvidence",
+    "RefundEvidencePort",
+    "ReplyAction",
+    "redact_outbound_text",
+    "redact_sensitive_text",
+    "audit_service_privacy",
+    "HistoricalConclusionRecord",
+    "KnowledgeVersionAuditResult",
+    "audit_historical_conclusion_against_update",
+    "SupportedLanguage",
+    "MultilingualFactAnchor",
+    "MultilingualReplyResult",
+    "render_deterministic_multilingual_reply",
+    "verify_multilingual_fact_preservation",
+    "ServiceInteractionOutcome",
+    "ServiceEffectivenessMetrics",
+    "compute_service_effectiveness_metrics",
     "OrderFactSnapshot",
     "DraftStatus",
     "CustomerDraftResult",
@@ -139,6 +183,8 @@ __all__ = [
     "SearchHit",
     "SearchQuery",
     "ServiceIntent",
+    "ServiceRoute",
+    "ServiceTopic",
     "ServiceWorkflowState",
     "ThreeCTriageCategory",
     "build_service_intent_messages",
