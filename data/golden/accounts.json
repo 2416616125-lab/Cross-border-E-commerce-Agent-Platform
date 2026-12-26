@@ -1,0 +1,63 @@
+[
+  {
+    "username": "admin",
+    "display_name": "Admin",
+    "account_type": "admin",
+    "granted_features": [],
+    "approver_roles": []
+  },
+  {
+    "username": "maintainer",
+    "display_name": "Maintainer",
+    "account_type": "maintainer",
+    "granted_features": [],
+    "approver_roles": []
+  },
+  {
+    "username": "ops_demo",
+    "display_name": "Ops Demo",
+    "account_type": "business",
+    "granted_features": [
+      "research:use",
+      "supply_chain:plan",
+      "supply_chain:buy",
+      "supply_chain:view",
+      "approval:decide",
+      "profit:reconcile",
+      "ads:operate",
+      "service:support",
+      "service:safety_compliance"
+    ],
+    "approver_roles": [
+      "approver_manager"
+    ]
+  },
+  {
+    "username": "buyer_demo",
+    "display_name": "Buyer Demo",
+    "account_type": "business",
+    "granted_features": [
+      "supply_chain:buy",
+      "supply_chain:view"
+    ],
+    "approver_roles": []
+  },
+  {
+    "username": "finance_demo",
+    "display_name": "Finance Demo",
+    "account_type": "business",
+    "granted_features": [
+      "profit:reconcile"
+    ],
+    "approver_roles": []
+  },
+  {
+    "username": "cs_demo",
+    "display_name": "Cs Demo",
+    "account_type": "business",
+    "granted_features": [
+      "service:support"
+    ],
+    "approver_roles": []
+  }
+]

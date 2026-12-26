@@ -7,14 +7,15 @@ from dataclasses import fields, is_dataclass, replace
 from datetime import date
 from decimal import Decimal
 from enum import Enum
+from threading import Lock
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from jun_commerce.application import ServiceComplianceGraphRunner
+from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
 from jun_commerce.config import get_settings
 from jun_commerce.domain.ads_operations import (
@@ -45,7 +46,20 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.commitment_policy import classify_refund_order_status
+from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.shared import Money
+from jun_commerce.domain.shared.accounts import (
+    Account,
+    AccountAlreadyExistsError,
+    AccountNotFoundError,
+    AccountType,
+    AuthenticationError,
+    FeatureCode,
+    derive_service_role,
+    derive_supply_chain_role,
+    require_account_type,
+    require_feature,
+)
 from jun_commerce.domain.shared.control_plane import (
     ActionIntent,
     AutonomyLevel,
@@ -76,7 +90,96 @@ from .deps import (
     stage_listener,
 )
 
-KeyHeader = Annotated[str | None, Header(alias="X-API-Key")]
+
+class _ServiceIdentity(str):
+    """Only created after bearer authentication. Plain header strings cannot match this type."""
+
+    role: Role
+
+    def __new__(cls, account: Account, role: Role) -> "_ServiceIdentity":
+        identity = super().__new__(cls, f"account:{account.account_id}:{role.value}")
+        identity.role = role
+        return identity
+
+
+class _ServiceResolver:
+    def __init__(self, legacy: ApiKeyRoleResolverPort) -> None:
+        self.legacy = legacy
+
+    def resolve_role(self, api_key: str) -> Role:
+        if isinstance(api_key, _ServiceIdentity):
+            return api_key.role
+        return self.legacy.resolve_role(api_key)
+
+
+def _credential(
+    request: Request, key: Annotated[str | None, Header(alias="X-API-Key")] = None
+) -> str | None:
+    credential: str | None = getattr(request.state, "credential", key)
+    return credential
+
+
+KeyHeader = Annotated[str | None, Depends(_credential)]
+
+
+def _bearer(request: Request) -> str:
+    headers = request.headers.getlist("authorization")
+    if len(headers) == 1:
+        scheme, _, token = headers[0].partition(" ")
+        if scheme.lower() == "bearer" and token and not any(ch.isspace() for ch in token):
+            return token
+    raise AuthenticationError
+
+
+def _actor(request: Request) -> Account:
+    account: Account = request.state.account
+    return account
+
+
+def _authorize_business(
+    account: Account, path: str, request: Request, c: AppContainer
+) -> str | None:
+    route = path.removeprefix("/api/v1/")
+    if route.startswith("product-research/"):
+        require_feature(account, FeatureCode.RESEARCH_USE)
+    elif route.startswith("profit/"):
+        require_feature(account, FeatureCode.PROFIT_RECONCILE)
+    elif route.startswith("ads/"):
+        require_feature(account, FeatureCode.ADS_OPERATE)
+        return Role.ADS_OPERATOR
+    elif route in {
+        "supply-chain/autonomy",
+        "supply-chain/policies/rollback",
+        "supply-chain/policies/replay",
+    }:
+        require_account_type(account, AccountType.MAINTAINER)
+        return Role.ADMIN
+    elif route in {"supply-chain/audit-dashboard", "supply-chain/explain", "audit/ledger"}:
+        require_feature(account, FeatureCode.SUPPLY_CHAIN_VIEW)
+        return Role.VIEWER
+    elif route in {
+        "supply-chain/runs",
+        "supply-chain/replenish",
+        "supply-chain/runs/{run_id}/resume",
+    }:
+        role = derive_supply_chain_role(account, for_resume=route.endswith("/resume"))
+        RBACGuard.require(role, "run")
+        return role
+    elif route == "approvals/{approval_id}/decide":
+        derive_supply_chain_role(account, for_approval=True)
+        try:
+            approval = c.control_plane.get_approval(request.path_params["approval_id"])
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown approval") from exc
+        return derive_supply_chain_role(account, for_approval=True, approval=approval)
+    elif route.startswith("service/") or route == "/data-lab/knowledge/search":
+        if route in {"service/compliance-precheck", "service/history-audit", "service/metrics"}:
+            require_feature(account, FeatureCode.SERVICE_SAFETY_COMPLIANCE)
+            return _ServiceIdentity(account, derive_service_role(account))
+        return _ServiceIdentity(account, derive_service_role(account, for_support=True))
+    elif route not in {"/health", "tools"}:
+        raise PermissionDenied("Unassigned endpoint")
+    return None
 
 
 def _json_value(value: object) -> object:
@@ -186,9 +289,107 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
-    inquiry_graph = ServiceComplianceGraphRunner(c.service_compliance_service)
-    api = FastAPI()
+    accounts = c.account_service
+    inquiry_cache: tuple[ServiceComplianceService, ServiceComplianceGraphRunner] | None = None
+    inquiry_lock = Lock()
+
+    def active_customer_service() -> ServiceComplianceService:
+        svc = c.service_compliance_service
+        if isinstance(svc.api_key_resolver, _ServiceResolver):
+            return svc
+        return replace(svc, api_key_resolver=_ServiceResolver(svc.api_key_resolver))
+
+    def active_inquiry_graph() -> ServiceComplianceGraphRunner:
+        nonlocal inquiry_cache
+        with inquiry_lock:
+            svc = c.service_compliance_service
+            if inquiry_cache is None or inquiry_cache[0] is not svc:
+                inquiry_cache = (svc, ServiceComplianceGraphRunner(active_customer_service()))
+            return inquiry_cache[1]
+
+    def authorize(request: Request) -> None:
+        path: str = request.scope["route"].path
+        protected = path.startswith(("/api/v1/admin/", "/api/v1/maintainer/", "/api/v1/auth/"))
+        if "authorization" not in request.headers and (
+            not protected or path == "/api/v1/auth/login"
+        ):
+            return
+        account = accounts.authenticate_token(_bearer(request))
+        request.state.account = account
+        if path.startswith("/api/v1/admin/"):
+            require_account_type(account, AccountType.ADMIN)
+        elif path.startswith("/api/v1/maintainer/"):
+            require_account_type(account, AccountType.MAINTAINER)
+        elif not protected:
+            request.state.credential = _authorize_business(account, path, request, c)
+
+    api = FastAPI(dependencies=[Depends(authorize)])
     api.state.container = c
+
+    @api.exception_handler(AuthenticationError)
+    async def unauthorized(request: Request, exc: AuthenticationError) -> JSONResponse:
+        return JSONResponse({"detail": "Unauthorized"}, 401)
+
+    @api.exception_handler(AccountAlreadyExistsError)
+    async def duplicate(request: Request, exc: AccountAlreadyExistsError) -> JSONResponse:
+        return JSONResponse({"detail": "Account already exists"}, 409)
+
+    @api.exception_handler(AccountNotFoundError)
+    async def missing(request: Request, exc: AccountNotFoundError) -> JSONResponse:
+        return JSONResponse({"detail": "Unknown account"}, 404)
+
+    @api.post("/api/v1/auth/login")
+    def login(body: s.LoginRequest) -> s.LoginResponse:
+        token, account = accounts.login(body.username, body.password.get_secret_value())
+        return s.LoginResponse(access_token=token, account=s.AccountSummary.model_validate(account))
+
+    @api.post("/api/v1/auth/logout")
+    def logout(request: Request) -> dict[str, bool]:
+        accounts.logout(_bearer(request))
+        return {"ok": True}
+
+    @api.get("/api/v1/auth/me")
+    def me(request: Request) -> s.AccountSummary:
+        return s.AccountSummary.model_validate(_actor(request))
+
+    @api.get("/api/v1/admin/accounts")
+    def account_list(request: Request) -> s.AccountList:
+        actor = _actor(request)
+        return s.AccountList(
+            accounts=[s.AccountSummary.model_validate(a) for a in accounts.list_accounts(actor)],
+            audit_entries=accounts.list_audit_entries(actor)[:50],
+        )
+
+    @api.post("/api/v1/admin/accounts")
+    def create_account(request: Request, body: s.CreateBusinessAccount) -> s.AccountSummary:
+        account = accounts.create_business_account(
+            _actor(request),
+            body.username,
+            body.display_name,
+            body.password.get_secret_value(),
+            body.granted_features,
+            body.approver_roles,
+        )
+        return s.AccountSummary.model_validate(account)
+
+    @api.post("/api/v1/admin/accounts/{account_id}/features")
+    def features(request: Request, account_id: str, body: s.FeatureAssignment) -> s.AccountSummary:
+        account = accounts.assign_features(
+            _actor(request), account_id, body.granted_features, body.approver_roles
+        )
+        return s.AccountSummary.model_validate(account)
+
+    @api.post("/api/v1/admin/accounts/{account_id}/status")
+    def status(request: Request, account_id: str, body: s.AccountStatus) -> s.AccountSummary:
+        return s.AccountSummary.model_validate(
+            accounts.set_account_active(_actor(request), account_id, body.is_active)
+        )
+
+    @api.get("/api/v1/maintainer/overview")
+    def overview() -> s.MaintainerOverview:
+        return s.MaintainerOverview(
+            **health().model_dump(), policy_versions=c.control_plane.policy_registry.list_versions()
+        )
 
     @api.exception_handler(PermissionDenied)
     async def forbidden(request: Request, exc: PermissionDenied) -> JSONResponse:
@@ -210,7 +411,7 @@ def create_app(
     def authenticate(key: str | None) -> str:
         if not key:
             raise PermissionDenied("Missing credential")
-        c.service_compliance_service.api_key_resolver.resolve_role(key)
+        active_customer_service().api_key_resolver.resolve_role(key)
         return key
 
     @api.get("/health")
@@ -258,6 +459,8 @@ def create_app(
     def authenticated_role(key: str | None) -> Role:
         if not key:
             raise PermissionDenied("Missing credential")
+        if isinstance(key, Role):
+            return key
         return c.api_key_resolver.resolve_role(key)
 
     def supply_scenario(
@@ -690,7 +893,7 @@ def create_app(
                 )
                 for row in body.records
             ]
-            return c.service_compliance_service.analyze_return_root_cause(
+            return active_customer_service().analyze_return_root_cause(
                 records,
                 dimension=body.dimension,
                 fulfilled_by_slice=body.fulfilled_by_slice,
@@ -711,7 +914,7 @@ def create_app(
             else ""
         )
         with c.knowledge_limiter.acquire_slot():
-            return c.service_compliance_service.generate_customer_draft(
+            return active_customer_service().generate_customer_draft(
                 body.message,
                 api_key=credential,
                 as_of=knowledge_date(body.as_of),
@@ -737,17 +940,12 @@ def create_app(
     ) -> p1.ApparelSizingDecision:
         service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return c.service_compliance_service.evaluate_apparel_sizing(
+            return active_customer_service().evaluate_apparel_sizing(
                 p1.ApparelSizingCaseInput(**body.model_dump())
             )
 
     # 离线预审使用独立的合规索引，其他检索适配器沿用容器配置。
     precheck = load_service_p1_cases().acc_039_compliance_precheck_case
-    compliance_service = c.service_compliance_service
-    if isinstance(compliance_service.knowledge_store, LocalHybridKnowledgeStore):
-        compliance_service = replace(
-            compliance_service, knowledge_store=LocalHybridKnowledgeStore(precheck.rules)
-        )
 
     @api.post("/api/v1/service/compliance-precheck")
     def compliance_precheck(
@@ -755,7 +953,12 @@ def create_app(
     ) -> p1.CompliancePrecheckReport:
         credential = service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return compliance_service.run_compliance_precheck(
+            compliance_svc = active_customer_service()
+            if isinstance(compliance_svc.knowledge_store, LocalHybridKnowledgeStore):
+                compliance_svc = replace(
+                    compliance_svc, knowledge_store=LocalHybridKnowledgeStore(precheck.rules)
+                )
+            return compliance_svc.run_compliance_precheck(
                 api_key=credential,
                 as_of=knowledge_date(body.as_of),
                 region=body.region,
@@ -772,7 +975,7 @@ def create_app(
     def privacy_check(body: s.PrivacyCheckRequest, key: KeyHeader = None) -> p2.PrivacyAuditResult:
         service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return c.service_compliance_service.audit_privacy(**body.model_dump())
+            return active_customer_service().audit_privacy(**body.model_dump())
 
     @api.post("/api/v1/service/history-audit")
     def history_audit(
@@ -780,7 +983,7 @@ def create_app(
     ) -> p2.KnowledgeVersionAuditResult:
         credential = service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return c.service_compliance_service.audit_historical_conclusion(
+            return active_customer_service().audit_historical_conclusion(
                 historical_record=p2.HistoricalConclusionRecord(
                     **body.historical_record.model_dump()
                 ),
@@ -796,7 +999,7 @@ def create_app(
     ) -> p2.MultilingualReplyResult:
         service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return c.service_compliance_service.render_multilingual_reply(
+            return active_customer_service().render_multilingual_reply(
                 source_reply=body.source_reply,
                 anchor=body.anchor.to_domain(),
                 target_language=body.target_language,
@@ -809,7 +1012,7 @@ def create_app(
     ) -> p2.ServiceEffectivenessMetrics:
         service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return c.service_compliance_service.compute_effectiveness_metrics(
+            return active_customer_service().compute_effectiveness_metrics(
                 [p2.ServiceInteractionOutcome(**row.model_dump()) for row in body.records]
             )
 
@@ -817,7 +1020,7 @@ def create_app(
     def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:
         credential = authenticate(key)
         with c.knowledge_limiter.acquire_slot():
-            state = inquiry_graph.invoke(
+            state = active_inquiry_graph().invoke(
                 body.message,
                 session_id=body.session_id,
                 order_no=body.order_no,
@@ -855,7 +1058,7 @@ def create_app(
     def search(body: s.KnowledgeSearchRequest, key: KeyHeader = None) -> s.KnowledgeSearchResponse:
         credential = authenticate(key)
         with c.knowledge_limiter.acquire_slot():
-            trace = c.service_compliance_service.search_knowledge(
+            trace = active_customer_service().search_knowledge(
                 body.query,
                 api_key=credential,
                 as_of=knowledge_date(body.as_of),

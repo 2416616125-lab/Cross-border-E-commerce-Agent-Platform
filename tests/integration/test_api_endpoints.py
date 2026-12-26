@@ -2413,3 +2413,29 @@ def test_business_id_and_contact_are_distinct_in_inquiry(client, headers, prefix
         reply.json()["isolated_message"]
         == f"<untrusted_customer_text>退货 {prefix}[phone]</untrusted_customer_text>"
     )
+
+
+def test_live_bearer_grants_and_logout(client: TestClient) -> None:
+    def login(name: str) -> dict[str, str]:
+        response = client.post(
+            "/api/v1/auth/login", json={"username": name, "password": name + "-demo"}
+        )
+        assert response.status_code == 200 and response.json()["token_type"] == "bearer"
+        return {"Authorization": "Bearer " + response.json()["access_token"]}
+
+    admin = login("admin")
+    buyer = login("buyer_demo")
+    me = client.get("/api/v1/auth/me", headers=buyer).json()
+    assert me["username"] == "buyer_demo"
+    path = f"/api/v1/admin/accounts/{me['account_id']}/features"
+    bridge = "/api/v1/profit/bridge"
+    order = {"order_no": "P1"}
+    assert client.post(bridge, headers=buyer, json=order).status_code == 403
+    for additions, expected in [(["profit:reconcile"], 200), ([], 403)]:
+        result = client.post(
+            path, headers=admin, json={"granted_features": me["granted_features"] + additions}
+        )
+        assert result.status_code == 200
+        assert client.post(bridge, headers=buyer, json=order).status_code == expected
+    assert client.post("/api/v1/auth/logout", headers=buyer).status_code == 200
+    assert client.post(bridge, headers=buyer, json=order).status_code == 401
