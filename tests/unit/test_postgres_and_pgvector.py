@@ -335,3 +335,134 @@ def test_pgvector_deadlines_before_limit() -> None:
     db.candidates[1] = (dump.dump_python(new, mode="json"), None, None)
     trace = store.search(QUERY, actor_role=Role.CS_AGENT)
     assert not trace.hits and trace.filtered_out_rule_ids == (old.rule_id,)
+
+
+@pytest.mark.parametrize("dirty_query", [True, False])
+def test_model_ports_receive_only_projected_evidence(dirty_query: bool) -> None:
+    from unittest.mock import Mock
+
+    from jun_commerce.domain.service_compliance.models import RuleConstraint
+
+    private = "probe@example.org 2件/+86 138 123 45678"
+    query = (
+        replace(
+            QUERY,
+            raw_query=private,
+            semantic_query=private,
+            exact_identifiers=("paid_cents", private),
+        )
+        if dirty_query
+        else QUERY
+    )
+    constraint = RuleConstraint(private, private, Decimal(1), private, private)
+    rule = (
+        RULE
+        if dirty_query
+        else replace(
+            RULE,
+            rule_id="probe@example.org",
+            title="paid_cents " + private,
+            source=private,
+            section=private,
+            text=private,
+            version=private,
+            parent_section=private,
+            date_expression_note=private,
+            sha256=private,
+            constraints=(constraint,),
+        )
+    )
+    db = MemoryConnection()
+    db.candidates = [(TypeAdapter(KnowledgeRule).dump_python(rule, mode="json"), True, None)]
+    sparse = Mock()
+    sparse.embed.return_value = {"paid_cents": Decimal(1)}
+    dense = Mock()
+    dense.embed_dense.return_value = VECTOR
+    local = LocalHybridKnowledgeStore([rule], embedding=sparse)
+    pg = PgVectorHybridKnowledgeStore(db, dense)
+    for store in (local, pg):
+        rank = Mock(wraps=DeterministicReranker())
+        store.reranker = rank
+        trace = store.search(query, actor_role=Role.CS_AGENT)
+        rank.rerank.assert_called_once()
+        assert len(rank.rerank.call_args.args[1]) == 1
+        assert len(trace.hits) == 1 and trace.hits[0].rule == rule
+        assert trace.hits[0].rerank_score is not None
+        assert "probe@" not in repr(rank.rerank.call_args)
+        assert "45678" not in repr(rank.rerank.call_args)
+        if dirty_query:
+            assert rank.rerank.call_args.args[1][0].rule == RULE
+        else:
+            projected = rank.rerank.call_args.args[1][0].rule
+            assert projected.constraints[0].evidence_quote == "[email] 2件/[phone]"
+    assert sparse.embed.call_count == 2
+    dense.embed_dense.assert_called_once()
+    for call in [*sparse.embed.call_args_list, *dense.embed_dense.call_args_list]:
+        assert "probe@" not in repr(call) and "45678" not in repr(call)
+
+
+def test_http_projection_and_fallback_mapping() -> None:
+    from unittest.mock import Mock
+
+    private = "probe@example.org 2件/+1 (415)555-0199"
+    query = replace(
+        QUERY,
+        raw_query=private,
+        semantic_query=private,
+        exact_identifiers=(private,),
+        region=private,
+        category=private,
+    )
+    hits = tuple(
+        replace(HITS[0], rule=replace(RULE, rule_id=key, text=private), score_note=private)
+        for key in ("one@example.org", "two@example.org", "candidate-0")
+    )
+    bodies: list[dict[str, object]] = []
+
+    def record(request: Request, timeout: float) -> bytes:
+        assert isinstance(request.data, bytes)
+        bodies.append(json.loads(request.data))
+        if request.full_url.endswith("embeddings"):
+            return b'{"data":[{"embedding":[1]}]}'
+        if len(bodies) == 2:
+            return b'{"results":[{"index":1,"relevance_score":1}]}'
+        raise TimeoutError(private)
+
+    HttpEmbeddingAdapter(BASE, transport=record).embed(private)
+    ranked = HttpRerankerAdapter(BASE, transport=record).rerank(query, hits, top_k=1)
+    assert ranked == (replace(hits[1], rerank_score=Decimal(1)),)
+    fallback = Mock()
+    fallback.rerank.side_effect = lambda q, items, top_k: tuple(reversed(items))
+    remote = HttpRerankerAdapter(BASE, transport=record, fallback=fallback)
+    assert remote.rerank(query, hits, top_k=3) == hits[::-1]
+    assert len(bodies) == 3
+    fallback.rerank.assert_called_once()
+    projected = fallback.rerank.call_args.args[1]
+    assert len({h.rule.rule_id for h in projected}) == 3
+    assert projected[2].rule.rule_id == "candidate-0"
+    for payload in [*bodies, fallback.rerank.call_args]:
+        assert "example.org" not in repr(payload) and "0199" not in repr(payload)
+    assert bodies[0]["input"] == "[email] 2件/[phone]"
+    assert bodies[1]["documents"] == ["[email] 2件/[phone]"] * 3
+    fallback.rerank.side_effect = None
+    for invalid in (projected[0], replace(projected[1], score_note="changed"), HITS[0]):
+        fallback.rerank.return_value = (projected[0], invalid)
+        with pytest.raises(ValueError, match="授权"):
+            remote.rerank(query, hits, top_k=1)
+    fallback.rerank.side_effect = RuntimeError(private)
+    with pytest.raises(ValueError, match="重排调用失败") as error:
+        remote.rerank(query, hits, top_k=1)
+    assert private not in str(error.value)
+
+
+def test_embedding_failure_hides_provider_error() -> None:
+    from unittest.mock import Mock
+
+    private = "probe@example.org"
+    port = Mock()
+    port.embed.side_effect = RuntimeError(private)
+    with pytest.raises(ValueError, match="向量调用失败") as error:
+        LocalHybridKnowledgeStore([replace(RULE, text=private)], embedding=port)
+    port.embed.assert_called_once()
+    assert private not in repr(port.embed.call_args)
+    assert error.value.__context__ is None

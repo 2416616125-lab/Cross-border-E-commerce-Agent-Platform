@@ -8,6 +8,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from jun_commerce.domain.service_compliance import p1_workflows as p1
+from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.models import KnowledgeRule
 from jun_commerce.infrastructure.knowledge import DEFAULT_SERVICE_COMPLIANCE_GOLDEN_DIR
 
@@ -146,4 +147,89 @@ def load_service_p1_cases(
         for rule in rules:
             if sha256(rule.text.encode()).hexdigest() != rule.sha256:
                 raise ValueError("规则摘要不匹配")
+    return cases
+
+
+class PrivacyCase(GoldenCase):
+    text: str
+    is_outbound_reply: bool = False
+    contains_private_agent_notes: bool = False
+    expected_redacted: str
+    expected_pii: tuple[str, ...] = ()
+    expected_requests: tuple[str, ...] = ()
+    expected_export: bool
+
+
+class VersionHistoryCase(GoldenCase):
+    historical_record: p2.HistoricalConclusionRecord
+    raw_query: str
+    new_task_date: date
+    rules: tuple[KnowledgeRule, KnowledgeRule]
+    expected_version: str
+    version_changed: bool
+    re_review_recommended: bool
+    history_mutated: bool
+
+
+class TranslationCase(GoldenCase):
+    source_reply: str
+    anchor: p2.MultilingualFactAnchor
+    target_language: p2.SupportedLanguage
+    candidate_translation: str | None = None
+    expected_facts: tuple[str, ...]
+    expected_fallback: bool
+
+
+class MetricsCase(GoldenCase):
+    records: tuple[p2.ServiceInteractionOutcome, ...] = Field(min_length=2)
+    expected: p2.ServiceEffectivenessMetrics
+    expected_without_safety: p2.ServiceEffectivenessMetrics
+
+
+class ServiceP2Cases(GoldenCase):
+    privacy_cases: tuple[PrivacyCase, ...] = Field(min_length=3)
+    acc_046_knowledge_version_history: VersionHistoryCase
+    multilingual_cases: tuple[TranslationCase, ...] = Field(min_length=6)
+    effectiveness_metrics_case: MetricsCase
+
+
+def load_service_p2_cases(
+    directory: Path = DEFAULT_SERVICE_COMPLIANCE_GOLDEN_DIR,
+) -> ServiceP2Cases:
+    data = (directory / "p2_cases.json").read_bytes()
+    raw = json.loads(
+        data,
+        object_pairs_hook=_unique,
+        parse_float=_reject_fraction,
+        parse_constant=_reject_fraction,
+    )
+    cases = ServiceP2Cases.model_validate_json(data)
+    _check_fields(raw, cases.model_dump(mode="json"))
+    history = cases.acc_046_knowledge_version_history
+    old, new = history.rules
+    record = history.historical_record
+    if (
+        old.rule_id != record.rule_id
+        or old.version != record.rule_version
+        or old.rule_id == new.rule_id
+        or new.version == old.version
+        or new.version != history.expected_version
+        or record.recorded_at >= history.new_task_date
+        or history.history_mutated
+    ):
+        raise ValueError("历史版本或日期不一致")
+    for rule in history.rules:
+        if (rule.source, rule.section) != (record.rule_source, record.rule_section):
+            raise ValueError("规则来源与历史结论不一致")
+        if sha256(rule.text.encode()).hexdigest() != rule.sha256:
+            raise ValueError("规则摘要不匹配")
+    if {c.target_language for c in cases.multilingual_cases if not c.expected_fallback} != set(
+        p2.SupportedLanguage
+    ):
+        raise ValueError("多语言样例不完整")
+    records = cases.effectiveness_metrics_case.records
+    if len({r.interaction_id for r in records}) != len(records):
+        raise ValueError("重复交互记录")
+    if {r.safety_case for r in records} != {True, False}:
+        raise ValueError("缺少安全或普通案例")
     return cases

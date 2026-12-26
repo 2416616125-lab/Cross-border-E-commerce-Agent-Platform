@@ -8,6 +8,9 @@ from typing import cast
 import structlog
 from structlog.typing import EventDict, FilteringBoundLogger, WrappedLogger
 
+from jun_commerce.domain.shared.sensitive_spans import protect_log_text
+from jun_commerce.infrastructure.phone_numbers import is_possible_international
+
 _MASK = "[REDACTED]"
 _FIELD = re.compile(
     r"databaseurl|dsn|connectionstring|secret|token|password|passwd|apikey|authorization|auth|credential|buyer|customer"
@@ -34,28 +37,19 @@ _AUTH_SEPARATOR = re.compile(r"[ \t]*,[ \t]*")
 # Keep ambiguous parameters private unless they are known business fields.
 _BUSINESS_FIELD = re.compile(r"(?:order_no|order_id|sku|sku_key)[ \t]*=", re.IGNORECASE)
 _AUTH_TOKEN = re.compile(r"""[^\s,;；|)}\]】）"']+""")
-_INTERNATIONAL_PHONE = re.compile(
-    r"(?<![0-9A-Za-z_])\+\d{1,3}(?:[\s\-]?\d{2,4}){2,5}(?![0-9A-Za-z_])"
-)
 _DATABASE_AUTH = re.compile(r"postgres(?:ql)?://[^:\s]+:[^@\s]+@", re.IGNORECASE)
 _PRIVATE_TEXT = re.compile(
     r"\bsk[-_][^\s]+|\bBearer\s+[^\s]+"
     r"|[\w.%+-]+@[\w.-]+\.[a-z]{2,}"
     r"|(?<!\d)\d{17}[\dx](?!\d)"
-    r"|(?<![\w+])\d{10,15}(?!\w)"
-    r"|(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)"
-    r"|(?<!\d)(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\d)",
+    r"|(?<![A-Za-z\d_.+-])(?:\d{13,19}|\d{4}(?:[ -]\d{4}){3})(?!\d)"
+    r"|(?<![\w+.-])(?<!\d\s)\d{10,15}(?!\w)",
     re.IGNORECASE,
 )
 
 
 def _is_sensitive_key(key: str) -> bool:
     return bool(_FIELD.search(re.sub(r"[.\-_\s]", "", key.lower())))
-
-
-def _mask_phone(match: re.Match[str]) -> str:
-    phone = match.group()
-    return _MASK if 8 <= len(re.sub(r"\D", "", phone)) <= 15 else phone
 
 
 def _auth_end(text: str, start: int) -> int:
@@ -127,9 +121,10 @@ def _mask_assignments(text: str) -> str:
 
 
 def _clean_text(text: str) -> str:
-    text = _DATABASE_AUTH.sub(_MASK, text)
-    text = _INTERNATIONAL_PHONE.sub(_mask_phone, _mask_assignments(text))
-    return _PRIVATE_TEXT.sub(_MASK, text)
+    text = protect_log_text(
+        _DATABASE_AUTH.sub(_MASK, text), _MASK, international_check=is_possible_international
+    )
+    return _PRIVATE_TEXT.sub(_MASK, _mask_assignments(text))
 
 
 def _clean_mapping(data: Mapping[str, object]) -> EventDict:
@@ -179,9 +174,8 @@ def get_logger(name: str) -> FilteringBoundLogger:
 _PHONE = r"[+＋]?[0-9０-９](?:[\s\u3000.()（）\-－—–]*[0-9０-９]){6,}"
 _CONTACT = re.compile(
     r"(?:微信|vx|wechat|qq|whatsapp|telegram)\s*(?:账号|号|id)?\s*(?:是|为)?\s*[:：=]?\s*"
-    rf"(?:{_PHONE}[\w.@-]*|@?[\w.+@-]+)"
-    r"|[\w.%+-]+@[\w.-]+"
-    rf"|{_PHONE}",
+    rf"(?:\[REDACTED\]|{_PHONE}[\w.@-]*|@?[\w.+@-]+)"
+    r"|[\w.%+-]+@[\w.-]+",
     re.IGNORECASE,
 )
 _ADDRESS = re.compile(
@@ -195,4 +189,7 @@ _ADDRESS = re.compile(
 
 def redact_pii(text: str) -> str:
     """Mask free-form contact details before logging or retaining customer text."""
-    return _clean_text(_CONTACT.sub(_MASK, _ADDRESS.sub(_MASK, text)))
+    text = protect_log_text(
+        text, _MASK, international_check=is_possible_international, address_pattern=_ADDRESS
+    )
+    return _clean_text(_CONTACT.sub(_MASK, text))

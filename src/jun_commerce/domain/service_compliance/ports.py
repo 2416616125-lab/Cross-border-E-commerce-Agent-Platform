@@ -7,6 +7,15 @@ from typing import Protocol
 from jun_commerce.domain.shared.control_plane import Role
 
 from .models import RetrievalTrace, RewrittenQuery, RMARecord, SearchHit, SearchQuery
+from .refund_evidence import RefundEvidence
+
+
+class RefundEvidencePort(Protocol):
+    """Lookup uses authenticated role and a server-configured store scope."""
+
+    def lookup(
+        self, *, order_no: str, return_no: str, actor_role: Role
+    ) -> RefundEvidence | None: ...
 
 
 class RMARepository(Protocol):

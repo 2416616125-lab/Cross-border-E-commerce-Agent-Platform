@@ -230,7 +230,19 @@ def service(query: str, api_key: Option = None) -> None:
 
 
 @app.command()
-def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    service_from_env: Annotated[
+        bool,
+        typer.Option("--service-from-env", help="仅客服模块使用环境配置，需要 SERVICE_API_KEY"),
+    ] = False,
+) -> None:
+    if service_from_env:
+        uvicorn.run(
+            "jun_commerce.interfaces.api.app:create_service_app", factory=True, host=host, port=port
+        )
+        return
     uvicorn.run("jun_commerce.interfaces.api.app:app", host=host, port=port)
 
 

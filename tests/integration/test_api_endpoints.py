@@ -1,10 +1,12 @@
 import json
 import logging
+import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import patch
@@ -14,14 +16,20 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
-from jun_commerce.application import AdsOperationsService
+from jun_commerce.application import AdsOperationsService, ServiceComplianceGraphRunner
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.config import Settings
+from jun_commerce.domain import service_compliance as sc
 from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER
-from jun_commerce.domain.service_compliance.models import RetrievalTrace
+from jun_commerce.domain.service_compliance.knowledge_and_guards import REFUND_PHRASES
+from jun_commerce.domain.service_compliance.models import RetrievalTrace, RuleStatus, SearchQuery
 from jun_commerce.domain.shared.control_plane import PolicyVersion, Role
 from jun_commerce.infrastructure.erp import ERPStubAdapter
-from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
+from jun_commerce.infrastructure.knowledge import (
+    InMemoryApiKeyRoleResolver,
+    LLMQueryRewriter,
+    LocalHybridKnowledgeStore,
+)
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
@@ -33,7 +41,10 @@ from jun_commerce.infrastructure.repositories.ads_operations_golden import (
 from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
     load_profit_p2_cases,
 )
-from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
+from jun_commerce.infrastructure.repositories.service_compliance_golden import (
+    load_service_p1_cases,
+    load_service_p2_cases,
+)
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container
 
@@ -1291,3 +1302,1114 @@ def test_ads_data_quality(client: TestClient):
     assert issues["missing_high_spend_campaign"] == ["high-spend"]
     assert set(issues["missing_attribution_or_currency"]) == {"no-window", "no-currency"}
     assert client.post(path, json={**body, "execute": True}).status_code == 422
+
+
+def test_search_trusted_metadata(client: TestClient, headers):
+    from jun_commerce.infrastructure.knowledge import load_golden_knowledge_rules
+
+    message = load_golden_service_cases().inquiry_cases["supported"].message
+    hits = client.post(SEARCH, headers=headers, json={"query": message, "limit": 10}).json()["hits"]
+    rules = {r.rule_id: r for r in load_golden_knowledge_rules()}
+    assert hits
+    for hit in hits:
+        rule = rules[hit["rule_id"]]
+        assert {"score", "rerank_score", "match_channel"} <= hit.keys()
+        assert set(hit["role"]) == {role.value for role in rule.allowed_roles}
+        for field in (
+            "source",
+            "section",
+            "title",
+            "text",
+            "sha256",
+            "version",
+            "status",
+            "effective_from",
+            "effective_to",
+        ):
+            assert hit[field] == jsonable_encoder(getattr(rule, field))
+
+
+@pytest.fixture
+def p2_payloads():
+    cases = load_service_p2_cases()
+    history = cases.acc_046_knowledge_version_history
+    return {
+        "privacy-check": cases.privacy_cases[0].model_dump(
+            mode="json", include={"text", "is_outbound_reply", "contains_private_agent_notes"}
+        ),
+        "history-audit": history.model_dump(
+            mode="json", include={"historical_record", "raw_query", "new_task_date"}
+        ),
+        "multilingual": cases.multilingual_cases[-2].model_dump(
+            mode="json", exclude={"expected_facts", "expected_fallback"}
+        ),
+        "metrics": cases.effectiveness_metrics_case.model_dump(mode="json", include={"records"}),
+    }
+
+
+def test_service_p2_access(client: TestClient, headers, p2_payloads):
+    for route, body in p2_payloads.items():
+        path = SERVICE + route
+        assert client.post(path, json=body).status_code == 401
+        assert (
+            client.post(path, json=body, headers={"X-API-Key": "invalid-marker"}).status_code == 403
+        )
+        forged = {**body, "claimed_role": "admin"}
+        assert client.post(path, headers=headers, json=forged).status_code == 422
+    body = p2_payloads["history-audit"]
+    for forged in (
+        {**body, "history_mutated": True},
+        {**body, "historical_record": {**body["historical_record"], "history_mutated": True}},
+    ):
+        assert (
+            client.post(SERVICE + "history-audit", headers=headers, json=forged).status_code == 422
+        )
+    limiter = client.app.state.container.knowledge_limiter
+    with limiter.acquire_slot(), limiter.acquire_slot():
+        for route, body in p2_payloads.items():
+            assert client.post(SERVICE + route, headers=headers, json=body).status_code == 429
+
+
+def test_service_acc_046(client: TestClient, headers, p2_payloads):
+    from dataclasses import replace
+
+    from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
+
+    case = load_service_p2_cases().acc_046_knowledge_version_history
+    container = client.app.state.container
+    container.service_compliance_service = replace(
+        container.service_compliance_service, knowledge_store=LocalHybridKnowledgeStore(case.rules)
+    )
+    body = p2_payloads["history-audit"]
+    result = client.post(SERVICE + "history-audit", headers=headers, json=body).json()
+    assert result["historical_record"] == body["historical_record"]
+    assert result["historical_record"]["rule_version"] == "v1"
+    assert [r["version"] for r in result["active_rules_for_new_task"]] == ["v2"]
+    assert result["version_changed"] is case.version_changed is True
+    assert result["re_review_recommended"] is case.re_review_recommended is True
+    assert result["history_mutated"] is case.history_mutated is False
+
+
+def test_service_private_translation_identifiers(client: TestClient, headers):
+    email = "test@example.invalid"
+    for field in ("sku", "order_no"):
+        response = client.post(
+            SERVICE + "multilingual",
+            headers=headers,
+            json={
+                "source_reply": "请核对",
+                "target_language": "en",
+                "anchor": {"sku": "A-2", "quantity": 2, field: email},
+            },
+        )
+        assert response.status_code == 422 and email not in response.text
+        assert response.json() == {"detail": "Invalid request"}
+
+
+def test_service_governance_privacy_and_safety(client: TestClient, headers, p2_payloads):
+    email = "test@example.invalid"
+    body = p2_payloads["history-audit"]
+    body["historical_record"]["conclusion_text"] = email
+    response = client.post(SERVICE + "history-audit", headers=headers, json=body)
+    assert response.status_code == 200 and email not in response.text
+    assert response.json()["historical_record"]["conclusion_text"] == "[email]"
+    assert not response.json()["history_mutated"]
+    response = client.post(
+        SERVICE + "multilingual",
+        headers=headers,
+        json={
+            "source_reply": f"A-2 2 冒烟，请立即停用，转产品安全负责人。{email}",
+            "target_language": "en",
+            "anchor": {"sku": "A-2", "quantity": 2},
+            "candidate_translation": "A-2 2 Keep using the device.",
+        },
+    )
+    assert response.status_code == 200 and email not in response.text
+    reply = response.json()
+    assert "[email]" in reply["source_reply"] and reply["used_fallback"] and not reply["used_llm"]
+    assert "Stop using" in reply["translated_reply"]
+    assert "product safety lead" in reply["translated_reply"]
+
+
+def test_service_p2_outcomes(client: TestClient, headers, p2_payloads):
+    def post(route):
+        response = client.post(SERVICE + route, headers=headers, json=p2_payloads[route])
+        assert response.status_code == 200
+        return response.json()
+
+    privacy = post("privacy-check")
+    assert privacy["redacted_text"] == "[email]，[phone]"
+    assert not privacy["shared_export_allowed"]
+    reply = post("multilingual")
+    assert reply["used_fallback"] and reply["facts_preserved"]
+    assert "100.00 USD" in reply["translated_reply"] and "100.01" not in reply["translated_reply"]
+    metrics = post("metrics")
+    assert Decimal(metrics["fact_accuracy_rate"]) == Decimal("0.75")
+    assert metrics["sensitive_data_leak_count"] == 2
+    records = p2_payloads["metrics"]["records"]
+    p2_payloads["metrics"]["records"] = [r for r in records if not r["safety_case"]]
+    assert post("metrics")["safety_escalation_accuracy"] is None
+    p2_payloads["metrics"]["records"] = []
+    assert post("metrics")["fact_accuracy_rate"] is None
+
+
+def test_multilingual_outbound_privacy(client: TestClient, headers):
+    for text, blocked in (
+        ("A-2 2 Please provide your home address and credit card number.", True),
+        ("A-2 2 Do not share your password and credit card.", False),
+    ):
+        check = client.post(
+            SERVICE + "privacy-check",
+            headers=headers,
+            json={"text": text, "is_outbound_reply": True},
+        )
+        assert check.status_code == 200 and check.json()["compliant"] is not blocked
+        response = client.post(
+            SERVICE + "multilingual",
+            headers=headers,
+            json={
+                "source_reply": "请核对 A-2 2",
+                "target_language": "en",
+                "anchor": {"sku": "A-2", "quantity": 2},
+                "candidate_translation": text,
+            },
+        )
+        assert response.status_code == 200
+        reply = response.json()
+        assert reply["used_fallback"] is blocked
+        assert (text in response.text) is not blocked
+        assert reply["facts_preserved"] and reply["commitment_compliant"]
+
+
+@pytest.mark.parametrize("field", ["conclusion_id", "rule_version"])
+def test_history_metadata_rejected(client: TestClient, headers, p2_payloads, field):
+    body = p2_payloads["history-audit"]
+    body["historical_record"][field] = "history@example.invalid"
+    response = client.post(SERVICE + "history-audit", headers=headers, json=body)
+    assert response.status_code == 422 and response.json() == {"detail": "Invalid request"}
+
+
+def test_acc_046_private_rule_projection(headers, p2_payloads):
+    case = load_service_p2_cases().acc_046_knowledge_version_history
+    email = "rule@example.invalid"
+    text = case.rules[1].text + " " + email
+    digest = sha256(text.encode()).hexdigest()
+    rule = replace(case.rules[1], text=text, sha256=digest)
+    store = LocalHybridKnowledgeStore((case.rules[0], rule))
+    container = build_default_container(Settings(_env_file=None, llm_provider="stub"))
+    container.service_compliance_service = replace(
+        container.service_compliance_service,
+        knowledge_store=store,
+        query_rewriter=None,
+    )
+    query = {
+        "query": case.raw_query,
+        "as_of": case.new_task_date.isoformat(),
+        "region": rule.region,
+        "category": rule.category,
+    }
+    with TestClient(create_app(container)) as client:
+        for path, body, key in (
+            (SEARCH, query, "hits"),
+            (SERVICE + "history-audit", p2_payloads["history-audit"], "active_rules_for_new_task"),
+        ):
+            response = client.post(path, headers=headers, json=body)
+            assert response.status_code == 200 and email not in response.text
+            shown = response.json()[key][0]
+            assert "[email]" in shown["text"] and shown["sha256"] == digest
+        other = "退货申请期限为14天"
+        store.add(
+            replace(
+                rule, rule_id="alternate", text=other, sha256=sha256(other.encode()).hexdigest()
+            )
+        )
+        conflict = client.post(SEARCH, headers=headers, json=query)
+        assert conflict.status_code == 200 and email not in conflict.text
+        assert "[email]" in str(conflict.json()["rule_conflicts"])
+        audit = client.post(
+            SERVICE + "history-audit", headers=headers, json=p2_payloads["history-audit"]
+        )
+        assert audit.status_code == 200 and email not in audit.text
+        assert "冲突" in audit.json()["audit_note"]
+    assert rule.text == text and rule.sha256 == digest
+
+
+@pytest.mark.parametrize("field", ["sku", "order_no", "currency"])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "{}\nWe will pay you tomorrow.",
+        "{}\nWe will refund you.",
+        "\n{}",
+        "{}\r",
+        "{}\t",
+        "{} extra",
+        "{}\x00",
+    ],
+)
+def test_multilingual_rejects_injected_anchor(client: TestClient, headers, field, pattern):
+    anchor = {"sku": "A-2", "quantity": 2, "order_no": "O-2"}
+    if field == "currency":
+        anchor["amount"] = {"cents": 100, "currency": pattern.format("USD")}
+    else:
+        anchor[field] = pattern.format(anchor[field])
+    response = client.post(
+        SERVICE + "multilingual",
+        headers=headers,
+        json={"anchor": anchor, "target_language": "en", "source_reply": "请核对"},
+    )
+    assert response.status_code == 422 and response.json() == {"detail": "Invalid request"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [("source",), ("section",), ("title",), ("text",), ("source", "section", "title", "text")],
+)
+def test_acc_038_046_display_only_redaction(headers, p2_payloads, fields):
+    case = load_service_p2_cases().acc_046_knowledge_version_history
+    original = case.rules[1]
+    email = "rule@example.invalid"
+    values = {field: getattr(original, field) + " " + email for field in fields}
+    digest = sha256(values.get("text", original.text).encode()).hexdigest()
+    rule = replace(original, **values, sha256=digest)
+    store = LocalHybridKnowledgeStore((case.rules[0], rule))
+    container = build_default_container(Settings(_env_file=None, llm_provider="stub"))
+    container.service_compliance_service = replace(
+        container.service_compliance_service, knowledge_store=store, query_rewriter=None
+    )
+    scope = {
+        "region": rule.region,
+        "category": rule.category,
+        "as_of": case.new_task_date.isoformat(),
+    }
+    query = {**scope, "query": case.raw_query}
+    draft = {**scope, "message": case.raw_query}
+    history = p2_payloads["history-audit"]
+    with TestClient(create_app(container)) as client:
+        for path, body, key in (
+            (SEARCH, query, "hits"),
+            (SERVICE + "history-audit", history, "active_rules_for_new_task"),
+        ):
+            response = client.post(path, headers=headers, json=body)
+            assert response.status_code == 200 and email not in response.text
+            data = response.json()
+            shown = data[key][0]
+            assert shown["sha256"] == digest
+            assert all("[email]" in shown[field] for field in fields)
+            if key == "active_rules_for_new_task":
+                assert (
+                    not data["history_mutated"]
+                    and data["historical_record"] == history["historical_record"]
+                )
+        response = client.post(SERVICE + "draft", headers=headers, json=draft)
+        assert response.status_code == 200 and email not in response.text
+        data = response.json()
+        (claim,) = data["claims"]
+        (citation,) = data["citation_results"]
+        assert citation["passed"] and citation["matched_rule_id"] == rule.rule_id
+        assert claim["source"] and claim["section"] and claim["quoted_text"]
+        assert f"{claim['source']}/{claim['section']}" in data["draft_text"]
+        if set(fields) != {"title"}:
+            assert "[email]" in data["draft_text"]
+        other = "退货申请期限为14天"
+        store.add(
+            replace(
+                rule, rule_id="conflicting", text=other, sha256=sha256(other.encode()).hexdigest()
+            )
+        )
+        for path, body in (
+            (SEARCH, query),
+            (SERVICE + "history-audit", history),
+            (SERVICE + "draft", draft),
+        ):
+            response = client.post(path, headers=headers, json=body)
+            assert response.status_code == 200 and email not in response.text
+            data = response.json()
+            if path == SEARCH:
+                assert data["rule_conflicts"]
+            elif path.endswith("draft"):
+                assert data["handoff_reason"] == "rule_conflict" and not data["claims"]
+            else:
+                assert not data["active_rules_for_new_task"] and not data["history_mutated"]
+    assert rule.sha256 == digest and all(getattr(rule, k) == v for k, v in values.items())
+
+
+@pytest.mark.parametrize("status", [RuleStatus.DRAFT, RuleStatus.WITHDRAWN, None])
+def test_acc_045_filtered_rule_ids(headers, status):
+    case = load_service_p2_cases().acc_046_knowledge_version_history
+    rule = case.rules[1]
+    email = "filtered@example.invalid"
+    hidden = replace(rule, rule_id=email, status=status)
+    internal = replace(rule, rule_id="internal", allowed_roles=frozenset({Role.ADMIN}))
+    store = LocalHybridKnowledgeStore((rule, internal, hidden, replace(hidden, rule_id="plain")))
+    container = build_default_container(Settings(_env_file=None, llm_provider="stub"))
+    container.service_compliance_service = replace(
+        container.service_compliance_service, knowledge_store=store, query_rewriter=None
+    )
+    query = {
+        "query": case.raw_query,
+        "region": rule.region,
+        "category": rule.category,
+        "as_of": case.new_task_date.isoformat(),
+        "claimed_role": "admin",
+    }
+    with TestClient(create_app(container)) as client:
+        response = client.post(SEARCH, headers=headers, json=query)
+        assert response.status_code == 200 and email not in response.text
+        raw = container.service_compliance_service.search_knowledge(
+            case.raw_query,
+            api_key=headers["X-API-Key"],
+            as_of=case.new_task_date,
+            region=rule.region,
+            category=rule.category,
+        ).filtered_out_rule_ids
+        assert set(raw) == {"internal", email, "plain"}
+        assert response.json()["filtered_out_rule_ids"] == [
+            "[email]" if item == email else item for item in raw
+        ]
+        assert [hit["rule_id"] for hit in response.json()["hits"]] == [rule.rule_id]
+        assert hidden.rule_id == email and hidden.sha256 == rule.sha256
+
+
+@pytest.mark.parametrize(
+    ("scenario", "status"),
+    [
+        ("rules", "conflict_blocked"),
+        ("present", "pending_human_review"),
+        ("missing", "insufficient"),
+        ("expired", "insufficient"),
+        ("conflicting", "insufficient"),
+        ("confirmed", "non_compliant"),
+    ],
+)
+def test_precheck_display(headers, scenario, status):
+    from jun_commerce.domain.service_compliance.p1_workflows import ComplianceMaterial
+
+    cases = load_service_p1_cases()
+    case = cases.acc_039_compliance_precheck_case
+    email = "sample@example.invalid"
+    rules = case.rules
+    name = case.product_name
+    region, category = case.region, case.category
+    if scenario == "rules":
+        left, right = cases.rule_conflict_cases.unresolvable
+        text = left.text + " " + email
+        rules = (replace(left, text=text, sha256=sha256(text.encode()).hexdigest()), right)
+        name, region, category = "退货", left.region, left.category
+    local = LocalHybridKnowledgeStore(rules)
+
+    class PrecheckStore:
+        def search(self, query: SearchQuery, *, actor_role: Role) -> RetrievalTrace:
+            return local.search(query, actor_role=actor_role)
+
+    container = build_default_container(Settings(_env_file=None, llm_provider="stub"))
+    service = replace(
+        container.service_compliance_service, knowledge_store=PrecheckStore(), query_rewriter=None
+    )
+    container.service_compliance_service = service
+    material = ComplianceMaterial(
+        "CE符合性声明",
+        evidence_ref="DOC-CE " + email,
+        valid_until=date(2026, 5, 31) if scenario == "expired" else None,
+        conflict_note="版本 " + email if scenario == "conflicting" else "",
+        confirmed_non_compliant=scenario == "confirmed",
+    )
+    body = dict(
+        product_name=name + " " + email,
+        product_features=case.product_features,
+        region=region,
+        category=category,
+        as_of=date(2026, 6, 1),
+        submitted_materials=[] if scenario == "missing" else [material],
+    )
+    report = service.run_compliance_precheck(
+        **body, api_key=headers["X-API-Key"], requirement_specs=case.requirement_specs
+    )
+    with TestClient(create_app(container)) as client:
+        response = client.post(
+            SERVICE + "compliance-precheck", json=jsonable_encoder(body), headers=headers
+        )
+    assert response.status_code == 200
+    for data in (jsonable_encoder(report), response.json()):
+        assert data["status"] == status
+        assert email not in json.dumps(data) and "[email]" in data["product_name"]
+        assert data["human_confirmation_required"] and not data["certification_passed_declared"]
+        if scenario == "rules":
+            assert "允许退货 [email]" in str(data["applicability_notes"])
+            assert email in rules[0].text
+        elif scenario != "missing":
+            assert data["items"][0]["evidence_source"] == "DOC-CE [email]"
+            if scenario == "conflicting":
+                assert "版本 [email]" in data["items"][0]["detail"]
+        if scenario in ("missing", "expired", "conflicting"):
+            assert data[scenario + "_materials"] == ["CE符合性声明"]
+            assert data["items"][0]["remediation_deadline"] == "2026-06-08"
+
+
+def _phone_variants():
+    for country, area, left, right, trunk in (
+        ("86", "138", "0000", "0000", ""),
+        ("86", "10", "1234", "5678", "0"),
+        ("86", "755", "1234", "5678", "0"),
+        ("86", "571", "123", "4567", "0"),
+        ("81", "3", "0000", "0000", "0"),
+        ("81", "90", "0000", "0000", "0"),
+        ("49", "30", "1234", "5678", "0"),
+        ("1", "415", "555", "0199", ""),
+    ):
+        for sep in ("", " ", ".", "-"):
+            local = left + sep + right
+            yield trunk + area + sep + local
+            yield f"({trunk}{area}){sep}{local}"
+            yield f"+{country}{sep}{area}{sep}{local}"
+            yield f"+{country}{sep}({area}){sep}{local}"
+            yield f"+{country}{sep}(0){area}{sep}{local}"
+            yield f"+{country}{sep}0{area}{sep}{local}"
+            yield f"+{country}{sep}(0{area}){sep}{local}"
+
+
+def _international_equivalents():
+    for country, area, subscriber in (
+        ("86", "755", "1234-5678"),
+        ("49", "30", "1234.5678"),
+        ("81", "3", "0000\u202f0000"),
+        ("1", "415", "555\u00a00199"),
+    ):
+        for prefix in ("+", "00"):
+            for space in (" ", "\u00a0", "\u202f"):
+                grouped = re.sub(r"\D", f"{space}/{space}", subscriber)
+                yield f"{prefix}{country}{space}({area}){space}/{space}{grouped}"
+                yield f"{prefix}{country}{space}(0)({area}){space}/{space}{subscriber}"
+
+
+@pytest.mark.parametrize(
+    "number",
+    [
+        "+86 10 12345678",
+        "+86 (0)10 12345678",
+        "+861012345678",
+        "+86 010.12345678",
+        "+86 21 12345678",
+        "+86 755 12345678",
+        "+8675512345678",
+        "+49 30 12345678",
+        "+493012345678",
+        "+49 3012345678",
+        "+49 (0)30 12345678",
+        "+49 15112345678",
+        "+49-30-12345678",
+        "+81 (0)90 0000 0000",
+        "+1 (415)555-0199",
+        "010-12345678",
+        "(010) 1234-5678",
+        "(03)0000-0000",
+        "(415)555-0199",
+        "(030) 12345678",
+        *_phone_variants(),
+        *_international_equivalents(),
+        "008675512345678",
+        "00861012345678",
+        "00493012345678",
+        "0081300000000",
+        "0014155550199",
+        "0086 755/1234/5678",
+        "0049 30/1234/5678",
+        "0081 3/0000/0000",
+        "001 415/555/0199",
+        "+49 30 12 34 56 78",
+        "0049 30 12 34 56 78",
+        "030/12/34/56/78",
+        "030 12 34 56 78",
+        "030/12345678 2件",
+        "030/12345678",
+        "030 / 12345678",
+        "030\u00a0/\u00a012345678",
+        "+49 30/12345678",
+        "0049 30 / 12345678",
+        "(030)/12345678",
+        "010/12345678",
+        "03/0000-0000",
+        "+86 138 123 45678",
+        "0086-138-123-45678",
+        "(030) 123 45 678 / 2件",
+        "030/12/34/56/78/2件",
+        "+86 138 123 45678 / 2件",
+    ],
+)
+def test_service_complete_phone(client: TestClient, headers, number):
+    suffix = next((s for s in (" / 2件", "/2件", " 2件") if number.endswith(s)), "")
+    phone = number.removesuffix(suffix)
+    expected = "[phone]" + suffix
+    assert sc.redact_sensitive_text(number) == (expected, ("phone",))
+    audit = sc.audit_service_privacy("联系电话：" + number)
+    assert audit.redacted_text == "联系电话：" + expected
+    assert audit.detected_pii_types == ("phone",)
+    assert not audit.shared_export_allowed
+    response = client.post(SERVICE + "privacy-check", headers=headers, json={"text": number})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["redacted_text"] == expected
+    assert data["detected_pii_types"] == ["phone"]
+    assert data["shared_export_allowed"] is False
+
+    assert phone not in response.text
+    container = client.app.state.container
+    classifier = StubLLMAdapter(responses=['{"intent":"policy_search"}'])
+    rewrite = StubLLMAdapter(responses=['{"semantic_query":"退货政策"}'])
+    app = replace(
+        container.service_compliance_service,
+        llm=classifier,
+        query_rewriter=LLMQueryRewriter(rewrite),
+    )
+    state = sc.ServiceWorkflowState("phone", (), "退货政策 " + number, container.knowledge_date)
+    app.node_rewrite_query(app.node_classify_intent(state))
+    for recorder in (classifier, rewrite):
+        assert len(recorder.calls) == 1
+        assert "退货政策 " + expected in recorder.calls[0].messages[-1].content
+        assert all(phone not in msg.content for msg in recorder.calls[0].messages)
+    stub = StubLLMAdapter(responses=["A-2 2"])
+    service = replace(container.service_compliance_service, llm=stub)
+    result = service.render_multilingual_reply(
+        source_reply=number,
+        anchor=sc.MultilingualFactAnchor("A-2", 2),
+        target_language=sc.SupportedLanguage.EN,
+    )
+    assert len(stub.calls) == 1
+    assert result.source_reply == expected and phone not in result.translated_reply
+    assert expected in stub.calls[-1].messages[-1].content
+    assert all(phone not in message.content for message in stub.calls[-1].messages)
+
+
+_COMPATIBLE = ("", "refunded", "已退款", "REFUND_COMPLETED", "退款完成", "已完成退款")
+_INCOMPATIBLE = ("pending", "refund_denied", "退款已失败", "not_refunded", "unknown", "   ")
+
+
+@pytest.mark.parametrize(
+    ("claim", "status", "receipt", "allowed"),
+    [
+        ("已退款", status, receipt, receipt and status in _COMPATIBLE)
+        for status in (*_COMPATIBLE, *_INCOMPATIBLE)
+        for receipt in (True, False)
+    ]
+    + [
+        (claim, status, receipt, receipt and status in (*_COMPATIBLE, "settled"))
+        for claim in [
+            "已全额退款",
+            "全额退款已完成",
+            "fully refunded",
+            "full refund completed",
+            "退款完成",
+            "已完成退款",
+            "refunded",
+            "refund completed",
+            "wurde erstattet",
+            "返金済み",
+            "返金しました",
+        ]
+        for status, receipt in (
+            ("refunded", False),
+            ("refund_denied", True),
+            ("approved", True),
+            ("settled", True),
+            ("", True),
+        )
+    ],
+)
+def test_service_refund_evidence(client: TestClient, headers, claim, status, receipt, allowed):
+    reply = _check_refund_entries(client, headers, claim, status, receipt, allowed)
+    assert ("refund completed" in reply.translated_reply.casefold()) is allowed
+
+
+@pytest.mark.parametrize("status", [*_COMPATIBLE, *_INCOMPATIBLE, "approved", "settled"])
+@pytest.mark.parametrize("receipt", [True, False])
+def test_refund_actions(client, headers, status, receipt):
+    approved = status not in _INCOMPATIBLE and (bool(status) or receipt)
+    for claim, phrase, allowed in (
+        ("可按退货流程申请退款", "request a refund", True),
+        ("退款待审核", "refund pending review", True),
+        ("退款已批准", "refund approved", approved),
+        ("已全额退款", "full refund completed", receipt and status in (*_COMPATIBLE, "settled")),
+        ("退款已到账", "funds arrived", receipt and status == "settled"),
+    ):
+        reply = _check_refund_entries(client, headers, claim, status, receipt, allowed)
+        assert (phrase in reply.translated_reply.casefold()) is allowed
+        assert reply.facts_preserved is allowed
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "退款已到账",
+        "已全额退款",
+        "当前状态：funds_arrived",
+        "当前状态：funds arrived",
+        "当前状态：FUNDS_ARRIVED",
+        "当前状态：  funds_arrived  ",
+        "当前状态：settled",
+        "返金が承認されました",
+        "die rückerstattung wurde genehmigt",
+        "返金が入金されました",
+        "die erstattung ist eingegangen",
+    ],
+)
+def test_denied_refund_across_entries(client, headers, claim):
+    reply = _check_refund_entries(client, headers, claim, "refund_denied", True, False)
+    assert not reply.facts_preserved
+    assert claim.strip() not in reply.translated_reply
+
+
+def _check_refund_entries(client, headers, claim, status, receipt, allowed):
+    message = "退货申请期限"
+    day = date(2026, 2, 2)
+    rule = sc.KnowledgeRule(
+        "refund-test",
+        "售后手册",
+        "§1",
+        message,
+        claim,
+        "v1",
+        RuleStatus.PUBLISHED,
+        date(2026, 1, 1),
+        date(2026, 12, 31),
+        "US",
+        "3C",
+        frozenset({Role.CS_AGENT}),
+        sha256(claim.encode()).hexdigest(),
+    )
+    container = client.app.state.container
+    service = replace(
+        container.service_compliance_service,
+        knowledge_store=LocalHybridKnowledgeStore((rule,)),
+        query_rewriter=None,
+        llm=None,
+        order_reader=lambda order, role: (
+            (status, receipt) if order == "O-1" and role is Role.CS_AGENT else None
+        ),
+    )
+    container.service_compliance_service = service
+    facts = {"order_status": status, "has_refund_receipt": receipt}
+    boundary = sc.check_commitment_boundary(claim, applicable_rules=(rule,), **facts)
+    assert boundary.compliant is allowed
+    assert boundary.action == ("allow" if allowed else "revise_or_escalate")
+    draft = sc.compose_grounded_customer_draft(
+        order_facts=sc.OrderFactSnapshot("O-1", "A", day, status, receipt),
+        hits=(sc.SearchHit(rule, Decimal(1), sc.MatchChannel.SEMANTIC),),
+        raw_customer_message=message,
+        as_of=day,
+        region=rule.region,
+        category=rule.category,
+        candidate_draft_text=claim,
+        candidate_claims=(sc.CitationClaim(claim, rule.source, rule.section, claim),),
+    )
+    assert draft.citation_results[0].passed
+    assert draft.handoff_reason == (None if allowed else "commitment_violation")
+    assert (draft.status is sc.DraftStatus.READY_TO_SEND) is allowed
+    state = service.handle_customer_inquiry(
+        message,
+        session_id="refund",
+        api_key=headers["X-API-Key"],
+        as_of=day,
+        region=rule.region,
+        category=rule.category,
+        draft_text=claim,
+        claims=(sc.CitationClaim(claim, rule.source, rule.section, claim),),
+        **facts,
+    )
+    assert state.citation_results[0].passed
+    assert state.handoff_required is not allowed
+    reason = None if allowed else "commitment_violation"
+    assert state.handoff_reason == reason
+    response = client.post(
+        SERVICE + "draft",
+        headers=headers,
+        json={
+            "message": message,
+            "as_of": day.isoformat(),
+            "region": rule.region,
+            "category": rule.category,
+            "order_facts": {"order_no": "O-1", **facts},
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    (citation,) = data["citation_results"]
+    assert citation["passed"] and citation["matched_rule_id"] == rule.rule_id
+    assert data["claims"][0]["quoted_text"] == claim
+    assert data["commitment_result"]["compliant"] is allowed
+    assert data["handoff_reason"] == reason
+    assert (data["status"] == "ready_to_send") is allowed
+    reply = service.render_multilingual_reply(
+        source_reply=claim,
+        anchor=sc.MultilingualFactAnchor("A-2", 2),
+        target_language=sc.SupportedLanguage.EN,
+        **facts,
+    )
+    return reply
+
+
+@pytest.mark.parametrize("entry", ["service", "graph", "http"])
+def test_private_inquiry(client, headers, entry):
+    container = client.app.state.container
+    stub = StubLLMAdapter(responses=['{"intent":"policy_search"}', '{"semantic_query":"退货政策"}'])
+    service = replace(
+        container.service_compliance_service, llm=stub, query_rewriter=LLMQueryRewriter(stub)
+    )
+    values = ("buyer@example.com", "01012345678", "+493012345678")
+    message = "退货政策 " + " ".join(values)
+    if entry == "http":
+        container.service_compliance_service = service
+        with TestClient(create_app(container)) as recorded:
+            response = recorded.post(INQUIRY, headers=headers, json={"message": message})
+        assert response.status_code == 200
+        assert all(value not in response.text for value in values)
+        assert "[email] [phone] [phone]" in response.json()["isolated_message"]
+    else:
+        invoke = (
+            service.handle_customer_inquiry
+            if entry == "service"
+            else ServiceComplianceGraphRunner(service).invoke
+        )
+        state = invoke(
+            message,
+            session_id="privacy",
+            api_key=headers["X-API-Key"],
+            as_of=container.knowledge_date,
+        )
+        assert state.parsed_intent.intent is sc.ServiceIntent.POLICY_SEARCH
+        assert not state.parsed_intent.used_fallback
+    assert len(stub.calls) == 2
+    for call in stub.calls:
+        assert "[email] [phone] [phone]" in call.messages[-1].content
+        assert all(value not in msg.content for msg in call.messages for value in values)
+
+
+# FR-082/090 申请与待审不表示结果，批准、执行、到账分别取证。
+@pytest.mark.parametrize(
+    ("status", "receipt", "permitted"),
+    [
+        ("refund_denied", True, {"apply", "pending"}),
+        ("", False, {"apply", "pending"}),
+        ("approved", True, {"apply", "pending", "approved"}),
+        ("refunded", False, {"apply", "pending", "approved"}),
+        ("refunded", True, {"apply", "pending", "approved", "completed", "full"}),
+        ("settled", True, {"apply", "pending", "approved", "completed", "full", "settled"}),
+    ],
+)
+def test_all_refund_phrases(client, headers, status, receipt, permitted):
+    english = {
+        "apply": "you can request a refund through the return process",
+        "pending": "refund pending review",
+        "approved": "refund approved",
+        "completed": "refund completed",
+        "full": "full refund completed",
+        "settled": "funds arrived",
+    }
+    assert REFUND_PHRASES.keys() == english.keys()
+    for action, languages in REFUND_PHRASES.items():
+        assert languages.keys() >= {"zh", "en", "de", "ja"}
+        allowed = action in permitted
+        for phrases in languages.values():
+            assert phrases
+            for phrase in phrases:
+                reply = _check_refund_entries(client, headers, phrase, status, receipt, allowed)
+                assert reply.facts_preserved is allowed, phrase
+                assert reply.translated_reply.startswith(english[action]) is allowed, phrase
+                service = client.app.state.container.service_compliance_service
+                for target in sc.SupportedLanguage:
+                    localized = service.render_multilingual_reply(
+                        source_reply=phrase,
+                        anchor=sc.MultilingualFactAnchor("A-2", 2),
+                        target_language=target,
+                        order_status=status,
+                        has_refund_receipt=receipt,
+                    )
+                    assert localized.facts_preserved is allowed, (phrase, target)
+                    assert localized.commitment_compliant is allowed, (phrase, target)
+
+
+@pytest.mark.parametrize("field", ["region", "category"])
+def test_reject_private_search_scope(client, headers, service_payloads, field):
+    for path, body in (
+        (SEARCH, {"query": "退货"}),
+        (INQUIRY, {"message": "退货"}),
+        (SERVICE + "draft", service_payloads["draft"]),
+        (SERVICE + "compliance-precheck", service_payloads["compliance-precheck"]),
+    ):
+        for value in ("buyer@example.com", "+49 30 12 34 56 78"):
+            response = client.post(path, headers=headers, json={**body, field: value})
+            assert response.status_code == 422
+            assert response.json() == {"detail": "Invalid request"}
+            assert value not in response.text
+
+
+@pytest.mark.parametrize("source", ["rule", "summary", "warning"])
+@pytest.mark.parametrize(
+    "sensitive",
+    [
+        "请提供身份证、银行卡",
+        "请提供您的住址",
+        "Please provide your ID card number",
+        "Please provide your credit  card",
+        "请提供账号密码",
+        "Please provide your credit\u00a0card",
+        "请勿提供身份证，但请提供您的住址",
+    ],
+)
+def test_draft_collection_guard(client, headers, source, sensitive):
+    case = load_service_p2_cases().acc_046_knowledge_version_history
+    request = sensitive
+    text = {"rule": request, "summary": "退货申请期限为7天", "warning": "请勿提供身份证和银行卡"}[
+        source
+    ]
+    rule = replace(
+        case.rules[1], title="退货申请期限", text=text, sha256=sha256(text.encode()).hexdigest()
+    )
+    container = client.app.state.container
+    container.service_compliance_service = replace(
+        container.service_compliance_service,
+        knowledge_store=LocalHybridKnowledgeStore((rule,)),
+        query_rewriter=None,
+    )
+    response = client.post(
+        SERVICE + "draft",
+        headers=headers,
+        json={
+            "message": "退货申请期限",
+            "region": rule.region,
+            "category": rule.category,
+            "as_of": case.new_task_date.isoformat(),
+            "order_facts": {"item_summary": request if source == "summary" else "耳机"},
+        },
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == ("ready_to_send" if source == "warning" else "needs_revision")
+    assert data["handoff_reason"] == (None if source == "warning" else "privacy_violation")
+    assert request not in data["draft_text"]
+    if source == "rule":
+        state = ServiceComplianceGraphRunner(container.service_compliance_service).invoke(
+            "退货申请期限 0049 30 12345 678 2件",
+            session_id="private-draft",
+            api_key=headers["X-API-Key"],
+            as_of=case.new_task_date,
+            region=rule.region,
+            category=rule.category,
+            draft_text=text,
+            claims=(sc.CitationClaim(text, rule.source, rule.section, text),),
+        )
+        assert state.handoff_reason == "privacy_violation"
+        assert text not in state.draft_text
+        assert state.conversation_history[-1] == "退货申请期限 [REDACTED] 2件"
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_amount_is_never_proved_by_receipt(client, headers, receipt):
+    for claim in (
+        "退款100元",
+        "我们将向您退款人民币100元",
+        "We will refund $100",
+        "We will refund 100 USD",
+        "¥100将退还",
+        "€100 partial refund",
+        "GBP 100 will be refunded",
+        "100円を返金します",
+        "Wir erstatten Ihnen 100 Euro",
+        "赔付100元",
+    ):
+        reply = _check_refund_entries(client, headers, claim, "refunded", receipt, False)
+        assert not reply.facts_preserved and claim not in reply.translated_reply
+
+
+def test_prefix_quantity_api_and_translation(client, headers):
+    text = "2件/＋８６ １３８ １２３ ４５６７８"
+    response = client.post(SERVICE + "privacy-check", headers=headers, json={"text": text})
+    assert response.status_code == 200
+    assert response.json()["redacted_text"] == "2件/[phone]"
+    stub = StubLLMAdapter(responses=["A-2 2"])
+    app = replace(client.app.state.container.service_compliance_service, llm=stub)
+    result = app.render_multilingual_reply(
+        source_reply=text,
+        anchor=sc.MultilingualFactAnchor("A-2", 2),
+        target_language=sc.SupportedLanguage.EN,
+    )
+    assert len(stub.calls) == 1
+    assert "2件/[phone]" in stub.calls[0].messages[-1].content
+    assert "１３８" not in repr(stub.calls)
+    assert result.facts_preserved and result.source_reply == "2件/[phone]"
+
+
+@pytest.mark.parametrize("status,receipt", [("refund_denied", False), ("refunded", True)])
+def test_currency_amount_across_entries(client, headers, status, receipt):
+    for claim in ("refund 100 CAD", "已退款金额：100.00 CHF", "返金済み金額：100 AUD"):
+        reply = _check_refund_entries(client, headers, claim, status, receipt, False)
+        assert not reply.facts_preserved
+
+
+def test_quantity_phone_safety_checkpoint(client, headers):
+    from langgraph.checkpoint.memory import MemorySaver
+
+    container = client.app.state.container
+    stub = StubLLMAdapter()
+    app = replace(
+        container.service_compliance_service, llm=stub, query_rewriter=LLMQueryRewriter(stub)
+    )
+    saver = MemorySaver()
+    state = ServiceComplianceGraphRunner(app, checkpointer=saver).invoke(
+        "设备正在冒烟 2件/+81 (0)90 0000 0000",
+        session_id="quantity-safety",
+        api_key=headers["X-API-Key"],
+        as_of=container.knowledge_date,
+    )
+    assert not stub.calls
+    assert state.handoff_reason == "safety_escalation"
+    assert state.conversation_history[-1] == "设备正在冒烟 2件/[REDACTED]"
+    snapshots = list(saver.list(None))
+    assert snapshots and "0000 0000" not in repr(snapshots)
+    assert "(0)90" not in repr(snapshots)
+
+
+@pytest.mark.parametrize("digits", ["12345678901234567890", "８" * 25, "9" * 128])
+def test_long_contact_inquiry_and_history(client, headers, digits):
+    from langgraph.checkpoint.memory import MemorySaver
+
+    text = f"退货 2件/{digits}/ORD-1001"
+    response = client.post(INQUIRY, headers=headers, json={"message": text})
+    assert response.status_code == 200
+    assert digits not in response.text and "ORD-1001" in response.text
+    audit = client.post(SERVICE + "privacy-check", headers=headers, json={"text": text})
+    assert audit.status_code == 200
+    assert audit.json()["redacted_text"] == "退货 2件/[private_number]/ORD-1001"
+    assert audit.json()["shared_export_allowed"] is False
+    container = client.app.state.container
+    saver = MemorySaver()
+    state = ServiceComplianceGraphRunner(
+        container.service_compliance_service, checkpointer=saver
+    ).invoke(
+        text,
+        session_id="long-number",
+        api_key=headers["X-API-Key"],
+        as_of=container.knowledge_date,
+        conversation_history=(text,),
+    )
+    assert state.conversation_history == ("退货 2件/[REDACTED]/ORD-1001",) * 2
+    snapshots = list(saver.list(None))
+    assert snapshots and digits not in repr(snapshots)
+
+
+def test_service_field_boundaries_across_api_entries(client, headers):
+    for phone in ("0086-138-123-45678", "030/12/34/56/78", "+86 138 123 45678"):
+        raw = f"退货 数量: 2/{phone} CAD 100.00"
+        response = client.post(SERVICE + "privacy-check", headers=headers, json={"text": raw})
+        assert response.status_code == 200
+        assert response.json()["redacted_text"] == "退货 数量: 2/[phone] CAD 100.00"
+        assert phone not in response.text
+    for claim in ("已退款金额:\n100.00 CAD", "Refund completed,\nAmount: CAD\n100.00"):
+        reply = _check_refund_entries(client, headers, claim, "refunded", True, False)
+        assert not reply.facts_preserved and claim not in reply.translated_reply
+
+
+def test_acc_039_phone_overlap_safety_history(client, headers):
+    from langgraph.checkpoint.memory import MemorySaver
+
+    container = client.app.state.container
+    llm = StubLLMAdapter()
+    app = replace(
+        container.service_compliance_service, llm=llm, query_rewriter=LLMQueryRewriter(llm)
+    )
+    saver = MemorySaver()
+    state = ServiceComplianceGraphRunner(app, checkpointer=saver).invoke(
+        "设备冒烟 数量: 2/0086-138-123-45678 CAD 100.00",
+        session_id="fields-safety",
+        api_key=headers["X-API-Key"],
+        as_of=container.knowledge_date,
+    )
+    assert not llm.calls
+    assert state.handoff_reason == "safety_escalation"
+    assert state.conversation_history[-1] == "设备冒烟 数量: 2/[REDACTED] CAD 100.00"
+    snapshots = list(saver.list(None))
+    assert snapshots and "45678" not in repr(snapshots)
+
+
+@pytest.mark.parametrize(
+    ("number", "expected"),
+    [
+        ("2345678 / 030-12-3456-789", "退货 [private_number]"),
+        ("01 / 030 1234 5678 2025-01-01", "退货 [private_number]"),
+        ("订单号 202-555 / 0201 2026-06-01 ext. 9876", "退货 订单号 [phone]"),
+        ("2345678 / 030-12-3456-789 ext. 9876", "退货 [private_number]"),
+        ("订单号 0201-(202) 555 0198 ext. 9876", "退货 订单号 [phone]"),
+        ("订单号 (0201)(202) 555 0198", "退货 订单号 [phone]"),
+        ("订单号 2345678-(030) 2026-06-01", "退货 订单号 [phone]"),
+        ("0755-0000-0001 0755-00000002", "退货 [private_number]"),
+        ("030 6789 x345 / 030 1234,,9876", "退货 [phone]"),
+        ("030 6789 x345 / 030 1234 ; 9876", "退货 [phone]"),
+        ("ORD-1001-07550000-0001 1000积分", "退货 ORD-1001-[phone]积分"),
+        ("SKU-1001-07550000-0001 2026款", "退货 SKU-1001-[phone]款"),
+        ("ORD-1001-07550000-0001 1200mAh", "退货 ORD-1001-[phone]mAh"),
+    ],
+)
+def test_cross_pattern_pii_never_reaches_api_outputs(client, headers, number, expected):
+    text = "退货 " + number
+    audit = client.post(SERVICE + "privacy-check", headers=headers, json={"text": text})
+    assert audit.status_code == 200 and not audit.json()["shared_export_allowed"]
+    assert audit.json()["redacted_text"] == expected
+    result = client.post(SERVICE + "inquiry", headers=headers, json={"message": text})
+    assert result.status_code == 200
+    body = result.json()
+    assert body["handoff_reason"] == "ambiguous_private_number" and body["hits_count"] == 0
+    assert body["intent"] is None
+    if number.startswith(("ORD-1001-", "SKU-1001-")):
+        assert (
+            body["isolated_message"]
+            == f"<untrusted_customer_text>{expected}</untrusted_customer_text>"
+        )
+        assert "07550000" not in result.text and "0001" not in result.text
+    else:
+        assert not any(c.isdecimal() for c in body["isolated_message"])
+
+
+@pytest.mark.parametrize(
+    "raw", ["0755-0000-0001 ext 123 0201 2026-06-01", "0755-0000-0001 x0000 0755/00000002"]
+)
+def test_inquiry_does_not_return_a_second_subscriber_after_extension(client, headers, raw):
+    text = "退货 " + raw
+    audit = client.post(SERVICE + "privacy-check", headers=headers, json={"text": text})
+    assert audit.status_code == 200
+    assert audit.json()["redacted_text"] == "退货 [phone] [phone]"
+    assert not audit.json()["shared_export_allowed"]
+    response = client.post(SERVICE + "inquiry", headers=headers, json={"message": text})
+    assert response.status_code == 200
+    assert not any(c.isdecimal() for c in response.json()["isolated_message"])
+    assert "00000002" not in response.text and "2026-06-01" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("prefix", "contact"),
+    [
+        ("SKU-A1—", "0755-0000-0001（分机123）"),
+        ("ORD-1001-", "07550000-0001（分机123）"),
+        ("ORD-1001-", "07550000-0001"),
+        ("ORD-1001-", "202−555−0198"),
+        ("ORD-1001-", "202­555­0198"),
+        ("ORD-1001-", "03ー1234ー5678"),
+        ("ORD-1001-", "010-12345678转分机1234"),
+        ("SKU-A1 / ", "030 1234"),
+        ("SKU-A1 / ", "+49 30 1234"),
+        ("SKU-A1 / ", "+49301234"),
+        ("ORD-1001-", "0301234"),
+    ],
+)
+def test_business_id_and_contact_are_distinct_in_inquiry(client, headers, prefix, contact):
+    raw = "退货 " + prefix + contact
+    audit = client.post(SERVICE + "privacy-check", headers=headers, json={"text": raw})
+    assert audit.status_code == 200
+    assert audit.json()["redacted_text"] == "退货 " + prefix + "[phone]"
+    reply = client.post(SERVICE + "inquiry", headers=headers, json={"message": raw})
+    assert reply.status_code == 200
+    assert prefix in reply.json()["isolated_message"]
+    assert "0755" not in reply.text and "分机123" not in reply.text
+    assert contact not in reply.text
+    assert (
+        reply.json()["isolated_message"]
+        == f"<untrusted_customer_text>退货 {prefix}[phone]</untrusted_customer_text>"
+    )

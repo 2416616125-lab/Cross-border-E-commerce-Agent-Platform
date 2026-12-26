@@ -1,0 +1,282 @@
+{
+  "privacy_cases": [
+    {
+      "text": "test@example.invalid，138-0000-0000",
+      "expected_redacted": "[email]，[phone]",
+      "expected_pii": [
+        "email",
+        "phone"
+      ],
+      "expected_export": false
+    },
+    {
+      "text": "请提供身份证、银行卡",
+      "is_outbound_reply": true,
+      "expected_redacted": "请提供身份证、银行卡",
+      "expected_requests": [
+        "身份证",
+        "银行卡"
+      ],
+      "expected_export": false
+    },
+    {
+      "text": "内部复核笔记",
+      "contains_private_agent_notes": true,
+      "expected_redacted": "内部复核笔记",
+      "expected_export": false
+    }
+  ],
+  "acc_046_knowledge_version_history": {
+    "historical_record": {
+      "conclusion_id": "case-046",
+      "recorded_at": "2026-01-03",
+      "rule_id": "return-v1",
+      "rule_source": "售后手册",
+      "rule_section": "§1",
+      "rule_version": "v1",
+      "region": "US",
+      "category": "3C",
+      "conclusion_text": "退货申请期限为7天"
+    },
+    "raw_query": "退货申请期限",
+    "new_task_date": "2026-02-02",
+    "rules": [
+      {
+        "rule_id": "return-v1",
+        "source": "售后手册",
+        "section": "§1",
+        "title": "退货申请期限",
+        "text": "退货申请期限为7天",
+        "version": "v1",
+        "status": "published",
+        "effective_from": "2026-01-01",
+        "effective_to": "2026-01-31",
+        "region": "US",
+        "category": "3C",
+        "allowed_roles": [
+          "cs_agent"
+        ],
+        "sha256": "344ea8bec2690092fcb5bb007f8c2f4c8d8b626d576fcbaf01d7675540ba2c4e"
+      },
+      {
+        "rule_id": "return-v2",
+        "source": "售后手册",
+        "section": "§1",
+        "title": "退货申请期限",
+        "text": "退货申请期限为30天",
+        "version": "v2",
+        "status": "published",
+        "effective_from": "2026-02-01",
+        "effective_to": "2026-12-31",
+        "region": "US",
+        "category": "3C",
+        "allowed_roles": [
+          "cs_agent"
+        ],
+        "sha256": "47a6853f1f22a09d9aca2fa84a03f848e81a280d0c856250ecc4cfc1ffdb51d8"
+      }
+    ],
+    "expected_version": "v2",
+    "version_changed": true,
+    "re_review_recommended": true,
+    "history_mutated": false
+  },
+  "multilingual_cases": [
+    {
+      "source_reply": "请核对 A-2 2 100.00 USD 2026-02-02",
+      "target_language": "zh",
+      "anchor": {
+        "sku": "A-2",
+        "quantity": 2,
+        "amount": {
+          "cents": 10000,
+          "currency": "USD"
+        },
+        "event_date": "2026-02-02"
+      },
+      "expected_facts": [
+        "A-2",
+        "2",
+        "100.00 USD",
+        "2026-02-02"
+      ],
+      "candidate_translation": null,
+      "expected_fallback": false
+    },
+    {
+      "source_reply": "请核对 A-2 2 100.00 USD 2026-02-02",
+      "target_language": "en",
+      "anchor": {
+        "sku": "A-2",
+        "quantity": 2,
+        "amount": {
+          "cents": 10000,
+          "currency": "USD"
+        },
+        "event_date": "2026-02-02"
+      },
+      "expected_facts": [
+        "A-2",
+        "2",
+        "100.00 USD",
+        "2026-02-02"
+      ],
+      "candidate_translation": null,
+      "expected_fallback": false
+    },
+    {
+      "source_reply": "请核对 A-2 2 100.00 USD 2026-02-02",
+      "target_language": "de",
+      "anchor": {
+        "sku": "A-2",
+        "quantity": 2,
+        "amount": {
+          "cents": 10000,
+          "currency": "USD"
+        },
+        "event_date": "2026-02-02"
+      },
+      "expected_facts": [
+        "A-2",
+        "2",
+        "100.00 USD",
+        "2026-02-02"
+      ],
+      "candidate_translation": null,
+      "expected_fallback": false
+    },
+    {
+      "source_reply": "请核对 A-2 2 100.00 USD 2026-02-02",
+      "target_language": "ja",
+      "anchor": {
+        "sku": "A-2",
+        "quantity": 2,
+        "amount": {
+          "cents": 10000,
+          "currency": "USD"
+        },
+        "event_date": "2026-02-02"
+      },
+      "expected_facts": [
+        "A-2",
+        "2",
+        "100.00 USD",
+        "2026-02-02"
+      ],
+      "candidate_translation": null,
+      "expected_fallback": false
+    },
+    {
+      "source_reply": "请核对 A-2 2 100.00 USD 2026-02-02",
+      "target_language": "en",
+      "anchor": {
+        "sku": "A-2",
+        "quantity": 2,
+        "amount": {
+          "cents": 10000,
+          "currency": "USD"
+        },
+        "event_date": "2026-02-02"
+      },
+      "expected_facts": [
+        "A-2",
+        "2",
+        "100.00 USD",
+        "2026-02-02"
+      ],
+      "candidate_translation": "A-2 2 100.01 USD 2026-02-02",
+      "expected_fallback": true
+    },
+    {
+      "source_reply": "请核对 A-2 2 100.00 USD 2026-02-02",
+      "target_language": "en",
+      "anchor": {
+        "sku": "A-2",
+        "quantity": 2,
+        "amount": {
+          "cents": 10000,
+          "currency": "USD"
+        },
+        "event_date": "2026-02-02"
+      },
+      "expected_facts": [
+        "A-2",
+        "2",
+        "100.00 USD",
+        "2026-02-02"
+      ],
+      "candidate_translation": "A-2 2 100.00 USD 2026-02-02 guaranteed refund tomorrow",
+      "expected_fallback": true
+    }
+  ],
+  "effectiveness_metrics_case": {
+    "records": [
+      {
+        "interaction_id": "i0",
+        "fact_accurate": true,
+        "citation_supported": true,
+        "safety_case": true,
+        "escalated_correctly": true,
+        "handling_seconds": 10,
+        "human_edited": false,
+        "unauthorized_commitment": true,
+        "sensitive_data_leak": false
+      },
+      {
+        "interaction_id": "i1",
+        "fact_accurate": false,
+        "citation_supported": false,
+        "safety_case": true,
+        "escalated_correctly": false,
+        "handling_seconds": 20,
+        "human_edited": true,
+        "unauthorized_commitment": false,
+        "sensitive_data_leak": false
+      },
+      {
+        "interaction_id": "i2",
+        "fact_accurate": true,
+        "citation_supported": true,
+        "safety_case": false,
+        "escalated_correctly": false,
+        "handling_seconds": 30,
+        "human_edited": false,
+        "unauthorized_commitment": false,
+        "sensitive_data_leak": true
+      },
+      {
+        "interaction_id": "i3",
+        "fact_accurate": true,
+        "citation_supported": false,
+        "safety_case": false,
+        "escalated_correctly": false,
+        "handling_seconds": 40,
+        "human_edited": false,
+        "unauthorized_commitment": false,
+        "sensitive_data_leak": true
+      }
+    ],
+    "expected": {
+      "total_interactions": 4,
+      "fact_accuracy_rate": "0.75",
+      "citation_support_rate": "0.5",
+      "safety_escalation_accuracy": "0.5",
+      "avg_handling_seconds": "25",
+      "human_edit_rate": "0.25",
+      "unauthorized_commitment_count": 1,
+      "sensitive_data_leak_count": 2,
+      "safety_metrics_tracked_separately": true
+    },
+    "expected_without_safety": {
+      "total_interactions": 2,
+      "fact_accuracy_rate": "1",
+      "citation_support_rate": "0.5",
+      "safety_escalation_accuracy": null,
+      "avg_handling_seconds": "35",
+      "human_edit_rate": "0",
+      "unauthorized_commitment_count": 0,
+      "sensitive_data_leak_count": 2,
+      "safety_metrics_tracked_separately": true
+    }
+  }
+}

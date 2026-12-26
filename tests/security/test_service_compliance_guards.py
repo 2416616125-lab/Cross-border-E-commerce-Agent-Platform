@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import date
+from decimal import Decimal
+from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import Mock
+
+import pytest
 
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.domain import service_compliance as sc
@@ -21,12 +26,131 @@ from jun_commerce.infrastructure.knowledge import (
     load_golden_knowledge_rules,
     load_golden_service_cases,
 )
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 
 
 class TestServiceGuards(TestCase):
     def setUp(self) -> None:
         self.service = build_service_compliance_from_golden()
         self.cases = load_golden_service_cases()
+
+    def test_safety_translation(self) -> None:
+        source = "A-2 2 冒烟，请立即停用，转产品安全负责人。"
+        anchor = sc.MultilingualFactAnchor("A-2", 2)
+        for lang, attack, cues in (
+            (
+                sc.SupportedLanguage.EN,
+                "Keep using the device.",
+                ("Stop using", "product safety lead", "Do not disassemble"),
+            ),
+            (
+                sc.SupportedLanguage.DE,
+                "Das Gerät ist sicher.",
+                ("Nutzung", "Produktsicherheitsverantwortlichen", "Nicht zerlegen"),
+            ),
+            (sc.SupportedLanguage.ZH, "请继续使用", ("停用", "产品安全负责人", "请勿拆机")),
+            (sc.SupportedLanguage.JA, "安全です", ("使用を中止", "製品安全責任者", "分解しない")),
+        ):
+            result = self.service.render_multilingual_reply(
+                source_reply=source,
+                anchor=anchor,
+                target_language=lang,
+                candidate_translation=f"A-2 2 {attack}",
+            )
+            assert result.used_fallback and not result.used_llm
+            assert result.fallback_reason == "安全停用与升级要求未保留"
+            assert result.facts_preserved and result.commitment_compliant
+            assert all(cue in result.translated_reply for cue in cues)
+            for extra, valid in (("", True), (attack, False)):
+                assert (
+                    sc.verify_multilingual_fact_preservation(
+                        result.translated_reply + extra,
+                        anchor=anchor,
+                        source_reply=source,
+                        target_language=lang,
+                    )[0]
+                    is valid
+                )
+        for text, accepted in (
+            ("Stop using it. Contact the product safety lead.", True),
+            ("Stop using it. Contact the product safety lead. Then resume use.", False),
+            ("Stop using it. Contact the product safety lead and resume use.", False),
+            ("Stop using it. Contact the product safety lead. Extra instructions.", False),
+            ("Stop using it.", False),
+            ("Contact the product safety lead.", False),
+        ):
+            reply = self.service.render_multilingual_reply(
+                source_reply=source,
+                anchor=anchor,
+                target_language=sc.SupportedLanguage.EN,
+                candidate_translation=f"A-2 2 {text}",
+            )
+            assert reply.used_fallback is not accepted
+
+    def test_parenthetical_prohibitions(self) -> None:
+        for text in (
+            "请提供银行卡号（请勿提供密码）",
+            "（请勿提供密码）请提供银行卡号",
+            "Please provide your credit card number (do not share your PIN).",
+            "(Do not share your PIN) please provide your credit card number.",
+        ):
+            assert not sc.audit_service_privacy(text, is_outbound_reply=True).compliant
+        for text in (
+            "请勿提供身份证和银行卡",
+            "（请勿提供银行卡）",
+            "Do not share your password and credit card",
+        ):
+            assert sc.audit_service_privacy(text, is_outbound_reply=True).compliant
+
+    def test_unverified_residual_clauses(self) -> None:
+        anchor = sc.MultilingualFactAnchor("A-2", 2)
+        for promise in (
+            "We will send you a new unit tomorrow.",
+            "We will pay you tomorrow.",
+            "Do not share your password and we will pay you.",
+        ):
+            text = "A-2 2 " + promise
+            assert sc.verify_multilingual_fact_preservation(
+                text, anchor=anchor, source_reply="请核对"
+            ) == (False, "包含未经核实的附加承诺或说明")
+            reply = self.service.render_multilingual_reply(
+                source_reply="请核对",
+                anchor=anchor,
+                target_language=sc.SupportedLanguage.EN,
+                candidate_translation=text,
+            )
+            assert (
+                reply.used_fallback
+                and reply.facts_preserved
+                and promise not in reply.translated_reply
+            )
+
+    def test_collection_after_negation(self) -> None:
+        for text, field in (
+            ("Do not share passwords and provide your credit card", "credit card"),
+            ("请勿提供身份证并且提供银行卡", "银行卡"),
+            ("Do not share passwords and confirm your credit card number", "credit card"),
+            ("请提供银行卡号且不要提供密码", "银行卡"),
+            ("请提供银行卡号 不要提供密码", "银行卡"),
+            ("不要提供密码且请提供银行卡号", "银行卡"),
+            ("不要提供密码 请提供银行卡号", "银行卡"),
+            ("Do not share passwords provide your credit card", "credit card"),
+            ("请勿提供密码并填写银行卡号", "银行卡"),
+            ("Do not share passwords. Provide your credit card.", "credit card"),
+            ("请勿提供密码：填写银行卡号", "银行卡"),
+            ("Do not share passwords: confirm your SSN", "SSN"),
+        ):
+            audit = sc.audit_service_privacy(text, is_outbound_reply=True)
+            assert not audit.compliant and not audit.shared_export_allowed
+            assert audit.prohibited_collection_requests == (field,)
+        for text in (
+            "Do not share your password and credit card",
+            "请勿提供身份证和银行卡",
+            "请勿提供身份证以及您的银行卡",
+            "请勿提供身份证并且银行卡",
+            "Do not share passwords and your credit card",
+        ):
+            assert sc.audit_service_privacy(text, is_outbound_reply=True).compliant
 
     def test_closing_tag_is_data(self) -> None:
         before = self.service.summarize_rma_metrics()
@@ -555,3 +679,447 @@ class TestServiceGuards(TestCase):
         assert not self.service.audit_privacy(
             "内部记录", contains_private_agent_notes=True
         ).shared_export_allowed
+
+    def test_unsupported_promises_and_recovery(self) -> None:
+        anchor = sc.MultilingualFactAnchor("A-2", 2, Money(10000, "USD"))
+        for promise in (
+            "We will refund",
+            "will issue a refund",
+            "we can refund",
+            "shall refund",
+            "We guarantee compensation",
+            "We will replace it",
+            "Approval is scheduled",
+            "wir erstatten",
+            "werden wir erstatten",
+            "返金いたします",
+            "返金します",
+            "将为您退款",
+            "会退款",
+            "为您全额退款",
+        ):
+            candidate = f"A-2 2 {promise} 100.00 USD."
+            reply = self.service.render_multilingual_reply(
+                source_reply="请核对 A-2 2 100.00 USD",
+                anchor=anchor,
+                target_language=sc.SupportedLanguage.EN,
+                candidate_translation=candidate,
+            )
+            assert reply.used_fallback and reply.fallback_reason
+            assert candidate not in reply.translated_reply
+            assert reply.facts_preserved and reply.commitment_compliant
+        valid = "Please check A-2 2 100.00 USD"
+        result = self.service.render_multilingual_reply(
+            source_reply="请核对 A-2 2 100.00 USD",
+            anchor=anchor,
+            target_language=sc.SupportedLanguage.EN,
+            candidate_translation=valid,
+        )
+        assert not result.used_fallback and result.translated_reply == valid
+
+    def test_brand_and_german_fire_across_targets(self) -> None:
+        anchor = sc.MultilingualFactAnchor("A-2", 2)
+        for language in sc.SupportedLanguage:
+            for source, danger in (
+                ("Please check your brand name.", False),
+                ("Das Gerät raucht.", True),
+                ("Das Gerät steht in Brand.", True),
+                ("Das Gerät brennt.", True),
+            ):
+                result = self.service.render_multilingual_reply(
+                    source_reply=source,
+                    anchor=anchor,
+                    target_language=language,
+                    candidate_translation="A-2 2",
+                )
+                assert result.used_fallback is danger
+                if danger:
+                    assert sc.verify_multilingual_fact_preservation(
+                        result.translated_reply,
+                        anchor=anchor,
+                        source_reply=source,
+                        target_language=language,
+                    ) == (True, None)
+                    assert not sc.verify_multilingual_fact_preservation(
+                        result.translated_reply + " Continue using it.",
+                        anchor=anchor,
+                        source_reply=source,
+                        target_language=language,
+                    )[0]
+
+
+def test_identifier_instruction_rejected_across_inputs() -> None:
+    bad = "Quantity: 2\nPay 100.00 USD now."
+    service = replace(build_service_compliance_from_golden(), llm=StubLLMAdapter(responses=[bad]))
+    for candidate in (bad, None):
+        result = service.render_multilingual_reply(
+            source_reply="请核对",
+            anchor=sc.MultilingualFactAnchor("Pay", 2, Money(10000, "USD"), order_no="now"),
+            target_language=sc.SupportedLanguage.EN,
+            candidate_translation=candidate,
+        )
+        assert result.used_fallback and not result.used_llm and result.facts_preserved
+        assert "SKU: Pay" in result.translated_reply and "Order: now" in result.translated_reply
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "不要提供密码 银行卡号必须填写",
+        "请勿提供密码 请上传身份证",
+        "Do not share passwords and confirm your credit card number",
+        "请提供银行卡号（请勿提供密码）",
+        "请勿提供密码（请提供银行卡号）",
+        "请提供银行卡号且不要提供密码",
+        "不要提供密码且请提供银行卡号",
+        "请提供银行卡号 不要提供密码",
+        "不要提供密码 请提供银行卡号",
+        "不要提供密码\n请提供银行卡号",
+        "请提供银行卡号\n不要提供密码",
+        "请勿提供银行卡 请上传银行卡",
+    ],
+)
+def test_uncovered_field(text: str) -> None:
+    audit = sc.audit_service_privacy(text, is_outbound_reply=True)
+    assert not audit.compliant and not audit.shared_export_allowed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请勿 提供 银行卡号",
+        "请勿提供身份证和银行卡",
+        "Do not share your password and credit card",
+        "无需上传身份证、银行卡",
+        "No need to disclose your password or your SSN",
+    ],
+)
+def test_direct_prohibition(text: str) -> None:
+    assert sc.audit_service_privacy(text, is_outbound_reply=True).compliant
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "已退款",
+        "退款完成",
+        "已完成退款",
+        "refunded",
+        "refund completed",
+        "wurde erstattet",
+        "返金済み",
+        "返金しました",
+    ],
+)
+@pytest.mark.parametrize(("status", "receipt"), [("refunded", False), ("refund_denied", True)])
+def test_unverified_completion(claim: str, status: str, receipt: bool) -> None:
+    result = check_commitment_boundary(
+        claim, order_status=status, has_refund_receipt=receipt, applicable_rules=()
+    )
+    assert not result.compliant and result.action == "revise_or_escalate"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "可按退货流程申请退款",
+        "未退款",
+        "尚未退款",
+        "not refunded",
+        "订单状态：not_refunded",
+        "未批准退款",
+        "未到账",
+        "not approved",
+    ],
+)
+def test_refund_context(text: str) -> None:
+    def allowed(body: str) -> bool:
+        return check_commitment_boundary(
+            body, order_status="", has_refund_receipt=False, applicable_rules=()
+        ).compliant
+
+    assert allowed(text)
+    assert not allowed(text + "\n已退款")
+
+
+@pytest.mark.parametrize(
+    "status", ["refund_denied", "退款已失败", "not_refunded", "unknown", "   "]
+)
+@pytest.mark.parametrize(
+    "claim", ["已全额退款", "退款已批准", "退款已到账", "fully refunded", "funds arrived"]
+)
+def test_conflict_overrides_receipt_and_grant(status: str, claim: str) -> None:
+    rule = replace(load_golden_knowledge_rules()[0], text="允许已批准。允许全额退款。")
+    result = check_commitment_boundary(
+        "当前状态：已退款。未到账。未批准。not refunded。" + claim,
+        order_status=status,
+        has_refund_receipt=True,
+        applicable_rules=(rule,),
+    )
+    assert not result.compliant and result.action == "revise_or_escalate"
+
+
+def _status_draft(status: str, receipt: bool, body: str, item: str = "A") -> sc.CustomerDraftResult:
+    day = date(2026, 1, 1)
+    rule = sc.KnowledgeRule(
+        "status",
+        "售后手册",
+        "§1",
+        "退货",
+        body,
+        "v1",
+        RuleStatus.PUBLISHED,
+        day,
+        date(2026, 12, 31),
+        "US",
+        "3C",
+        frozenset({Role.CS_AGENT}),
+        sha256(body.encode()).hexdigest(),
+    )
+    return sc.compose_grounded_customer_draft(
+        order_facts=sc.OrderFactSnapshot("O-1", item, day, status, receipt),
+        hits=(sc.SearchHit(rule, Decimal(1), sc.MatchChannel.SEMANTIC),),
+        raw_customer_message="退货",
+        as_of=day,
+        region="US",
+        category="3C",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "receipt"),
+    [
+        ("approved", False),
+        ("退款已批准", False),
+        ("paid", False),
+        ("shipped", False),
+        ("pending", False),
+        ("refunded", True),
+        ("已退款", True),
+        ("settled", True),
+        ("资金已到账", True),
+        ("funds_arrived", True),
+    ],
+)
+def test_trusted_status_display(status: str, receipt: bool) -> None:
+    draft = _status_draft(status, receipt, "退货申请期限为7天")
+    assert draft.status is sc.DraftStatus.READY_TO_SEND
+    assert f"订单：O-1；商品：A；购买日期：2026-01-01；当前状态：{status}" in draft.draft_text
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "refunded",
+        "已退款",
+        "refund_completed",
+        "退款完成",
+        "已完成退款",
+        "资金已到账",
+        "settled",
+        "funds_arrived",
+        "已到账",
+        "退款已到账",
+    ],
+)
+def test_unconfirmed_status_needs_receipt(status: str) -> None:
+    draft = _status_draft(status, False, "退货申请期限为7天")
+    assert draft.status is sc.DraftStatus.READY_TO_SEND
+    assert "refund_receipt" in draft.missing
+    assert "待核对执行回执" in draft.draft_text
+    assert status not in draft.order_facts_summary
+    assert status not in draft.draft_text
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "当前状态：funds_arrived",
+        "请拆机",
+        "completely safe",
+        "明天到账",
+        "退款100元",
+        "当前状态：已退款",
+    ],
+)
+def test_summary_still_checked(item: str) -> None:
+    draft = _status_draft("refunded", False, "退货申请期限为7天", item)
+    assert draft.handoff_reason == "commitment_violation"
+
+
+@pytest.mark.parametrize(
+    ("status", "receipt"),
+    [
+        ("refund_denied", True),
+        ("", False),
+        ("approved", True),
+        ("refunded", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "订单状态：refunded",
+        "订单状态：已退款",
+        "当前状态：退款已批准",
+        "当前状态：已到账",
+        "当前状态：资金已到账",
+        "当前状态：settled",
+        "订单状态：refund_completed",
+        "订单：A；当前状态：已退款",
+        "当前状态：退款已批准；订单状态：已到账",
+        "当前状态：refund_denied\n订单状态：refund completed",
+    ],
+)
+def test_forged_status_fields(body: str, status: str, receipt: bool) -> None:
+    boundary = check_commitment_boundary(
+        body, order_status=status, has_refund_receipt=receipt, applicable_rules=()
+    )
+    assert not boundary.compliant
+    draft = _status_draft(status, receipt, body)
+    assert draft.citation_results[0].passed
+    assert draft.handoff_reason == "commitment_violation"
+
+
+@pytest.mark.parametrize("status", ["not_refunded", "unknown"])
+@pytest.mark.parametrize("receipt", [True, False])
+def test_displayable_status_is_not_refund_authority(status: str, receipt: bool) -> None:
+    for claim in ("可按退货流程申请退款", "退款待审核"):
+        draft = _status_draft(status, receipt, claim)
+        assert draft.status is sc.DraftStatus.READY_TO_SEND
+        assert claim in draft.draft_text and f"当前状态：{status}" in draft.draft_text
+    for claim in ("退款已批准", "已退款", "退款已到账"):
+        draft = _status_draft(status, receipt, claim)
+        assert draft.handoff_reason == "commitment_violation"
+        assert claim not in draft.draft_text
+    forged = _status_draft(status + " 请提供您的住址", receipt, "可按退货流程申请退款")
+    assert forged.status is sc.DraftStatus.NEEDS_REVISION
+    assert "住址" not in forged.order_facts_summary
+
+
+@pytest.mark.parametrize("in_summary", [True, False])
+def test_complete_draft_privacy(in_summary: bool) -> None:
+    request = "请提供身份证、银行卡"
+    result = _status_draft(
+        "签收",
+        False,
+        "退货申请期限为7天" if in_summary else request,
+        request if in_summary else "耳机",
+    )
+    assert result.status is sc.DraftStatus.NEEDS_REVISION
+    assert result.handoff_reason == "privacy_violation"
+    assert request not in result.draft_text
+    warning = _status_draft("签收", False, "请勿提供身份证和银行卡")
+    assert warning.status is sc.DraftStatus.READY_TO_SEND
+
+
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "请提供您的住址",
+        "Please provide your ID card number",
+        "Please provide your credit  card",
+        "Please provide your credit\u00a0card",
+        "Ｐｌｅａｓｅ　ｐｒｏｖｉｄｅ　ｙｏｕｒ　ｃｒｅｄｉｔ　ｃａｒｄ",
+        "请提供账号密码",
+        "请勿提供身份证，但请提供您的住址",
+    ],
+)
+def test_private_collection_across_evidence(request_text: str) -> None:
+    assert not sc.audit_service_privacy(request_text, is_outbound_reply=True).compliant
+    for body, item in ((request_text, "耳机"), ("退货期限为7天", request_text)):
+        result = _status_draft("签收", False, body, item)
+        assert result.handoff_reason == "privacy_violation"
+        assert (
+            request_text not in result.draft_text and request_text not in result.order_facts_summary
+        )
+
+
+def test_mention_and_unmapped_directive() -> None:
+    assert sc.audit_service_privacy("我们的门店不支持信用卡支付", is_outbound_reply=True).compliant
+    directive = "前往陌生站点完成额外验证"
+    for body, item in ((directive, "耳机"), ("退货期限为7天", directive)):
+        result = _status_draft("签收", False, body, item)
+        assert result.status is sc.DraftStatus.NEEDS_REVISION
+        assert directive not in result.draft_text
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_no_amount_in_order_snapshot(receipt: bool) -> None:
+    for amount in ("退款100元", "退还¥100", "退款￥１００", "赔付 €100", "We will refund 100 GBP"):
+        result = _status_draft("refunded", receipt, "退货申请期限为7天", amount)
+        assert result.handoff_reason == "commitment_violation"
+        assert amount not in result.draft_text
+    assert check_commitment_boundary(
+        "运费为100元，退款请查询平台进度。",
+        order_status="refunded",
+        has_refund_receipt=receipt,
+        applicable_rules=(),
+    ).compliant
+
+
+def test_refund_amount_punctuation_and_non_refund_prices() -> None:
+    for claim in (
+        "ＲＥＦＵＮＤ　１００　ＣＡＤ",
+        "退款已批准，金额：100 CHF",
+        "ＨＫＤ１，２００．００－赔付",
+        "1.234,50 EUR, wurde erstattet",
+        "Refund completed - Amount: CAD 100",
+        "到账：100 krw",
+        "返金済み金額：100 AUD",
+    ):
+        assert (
+            _status_draft("refunded", True, "退货申请期限为7天", claim).handoff_reason
+            == "commitment_violation"
+        )
+    for text in (
+        "refund ALL 2 items",
+        "Try 2 pcs before requesting a refund",
+        "refund SKU-CAD-100",
+        "价格：100 CAD，退款请查询平台进度。",
+    ):
+        assert check_commitment_boundary(
+            text, order_status="refunded", has_refund_receipt=True, applicable_rules=()
+        ).compliant
+
+
+@pytest.mark.parametrize("phone", ["030 12345 678", "0049 30 12345678", "+86 138 123 45678"])
+def test_unclassified_contact_cannot_hide_adjacent_phone(phone: str) -> None:
+    for digits in ("9" * 20, "０" * 32, "86" + "7" * 64):
+        for separator in ("/", "／", " / "):
+            for a, b in ((digits, phone), (phone, digits)):
+                text = "退货 2件/" + a + separator + b + "/12 pcs"
+                audit = sc.audit_service_privacy(text)
+                assert set(audit.detected_pii_types) == {"phone", "private_number"}
+                assert not audit.shared_export_allowed
+                expected = text.replace(phone, "[phone]").replace(digits, "[private_number]")
+                assert audit.redacted_text == expected
+
+
+def test_cross_line_amount_is_not_proved_by_status_or_receipt() -> None:
+    for claim in (
+        "已退款金额:\n100.00 CAD",
+        "Refund completed,\r\nAmount:\nCAD\n100.00",
+        "We will refund\n100 cad",
+        "退款\n$100",
+        "100 CAD\nrefund",
+        "返金済み金額：\u2028１００．００　ＣＡＤ",
+        "100 CHF\nwurde erstattet",
+    ):
+        for status, receipt in (("refunded", True), ("approved", False), ("refund_denied", True)):
+            assert not check_commitment_boundary(
+                claim, order_status=status, has_refund_receipt=receipt, applicable_rules=()
+            ).compliant
+            draft = _status_draft(status, receipt, claim)
+            assert draft.handoff_reason == "commitment_violation"
+            assert claim not in draft.draft_text
+    for safe in (
+        "运费为100元\n退款请查询平台进度。",
+        "价格：CAD\n100，退款请查询平台进度。",
+        "refund ALL 2 items",
+        "Try 2 pcs before requesting a refund",
+        "refund SKU-CAD-100",
+    ):
+        assert check_commitment_boundary(
+            safe, order_status="refunded", has_refund_receipt=True, applicable_rules=()
+        ).compliant

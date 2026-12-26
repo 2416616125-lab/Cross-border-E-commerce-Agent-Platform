@@ -25,9 +25,12 @@ from jun_commerce.domain.service_compliance import (
     rewrite_query_deterministic,
 )
 from jun_commerce.domain.service_compliance.p1_workflows import CustomerDraftQuery
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.service_compliance.prompts import build_query_rewrite_system_prompt
 from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
+
+from .redaction import clean, embed_safe, rerank_safe, sanitize_search_query
 
 _TOKEN = re.compile(r"[a-z0-9_]+|[\u3400-\u9fff]+")
 
@@ -52,8 +55,9 @@ class LexicalBgeM3StubEmbedding:
         return {word: Decimal(n) / norm for word, n in counts.items()}
 
 
-def _document(rule: KnowledgeRule) -> str:
-    return " ".join((rule.rule_id, rule.title, rule.section, rule.text))
+def _document(rule: KnowledgeRule, *, for_model: bool = False) -> str:
+    fields = (rule.rule_id, rule.title, rule.section, rule.text)
+    return " ".join(map(clean, fields) if for_model else fields)
 
 
 def _exact_count(query: SearchQuery, rule: KnowledgeRule) -> int:
@@ -130,6 +134,10 @@ class LLMQueryRewriter:
         self.llm = llm
 
     def rewrite(self, raw_query: str) -> RewrittenQuery:
+        privacy = analyze_privacy(raw_query)
+        if not privacy.sanitized_export_allowed:
+            return rewrite_query_deterministic("[private_number]")
+        raw_query = privacy.redacted_text
         identifiers = extract_exact_identifiers(raw_query)
         fallback = rewrite_query_deterministic(raw_query)
         # 隔离标签中的下划线词不属于业务标识符。
@@ -150,7 +158,10 @@ class LLMQueryRewriter:
                 )
             if not isinstance(content, str):
                 return fallback
-            cleaned = rewrite_query_deterministic(content)
+            projected = analyze_privacy(content)
+            if not projected.sanitized_export_allowed:
+                return fallback
+            cleaned = rewrite_query_deterministic(projected.redacted_text)
         except Exception:
             return fallback
         if not cleaned.semantic_query:
@@ -191,12 +202,15 @@ class LocalHybridKnowledgeStore:
     def add(self, rule: KnowledgeRule) -> None:
         if rule.rule_id in self._rules:
             raise ValueError("重复 rule_id")
-        self._vectors[rule.rule_id] = self.embedding.embed(_document(rule))
+        self._vectors[rule.rule_id] = embed_safe(
+            self.embedding.embed, _document(rule, for_model=True)
+        )
         self._rules[rule.rule_id] = rule
 
     def search(self, query: SearchQuery, *, actor_role: Role) -> RetrievalTrace:
+        query = sanitize_search_query(query)
         exact = _rank({key: _exact_count(query, rule) for key, rule in self._rules.items()})
-        vector = self.embedding.embed(query.semantic_query)
+        vector = embed_safe(self.embedding.embed, query.semantic_query)
         zero = Decimal(0)
         semantic = _rank(
             {
@@ -263,11 +277,7 @@ class LocalHybridKnowledgeStore:
             else:
                 match = MatchChannel.SEMANTIC
             hits.append(SearchHit(rule, scores[key], match))
-        ranked = self.reranker.rerank(query, tuple(hits), top_k=query.limit)
-        allowed = {hit.rule.rule_id: hit for hit in hits}
-        for hit in ranked:
-            if allowed.pop(hit.rule.rule_id, None) != replace(hit, rerank_score=None):
-                raise ValueError("重排结果超出授权候选范围")
+        ranked = rerank_safe(self.reranker, query, hits, top_k=query.limit)
         rewritten = RewrittenQuery(
             query.raw_query, query.semantic_query, query.exact_identifiers, "provided"
         )

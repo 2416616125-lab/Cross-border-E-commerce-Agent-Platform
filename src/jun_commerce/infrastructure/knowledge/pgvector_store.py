@@ -1,5 +1,4 @@
 from collections.abc import Sequence
-from dataclasses import replace
 from decimal import Decimal
 from typing import Protocol
 
@@ -21,7 +20,13 @@ from jun_commerce.domain.service_compliance import (
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.repositories.postgres_store import SqlConnection
 
-from .local_hybrid_store import DeterministicReranker, _document, _exact_count, _rank
+from .local_hybrid_store import (
+    DeterministicReranker,
+    _document,
+    _exact_count,
+    _rank,
+)
+from .redaction import embed_safe, rerank_safe, sanitize_search_query
 
 
 class DenseEmbeddingPort(Protocol):
@@ -108,8 +113,9 @@ class PgVectorHybridKnowledgeStore:
         )
 
     def search(self, query: SearchQuery, *, actor_role: Role) -> RetrievalTrace:
+        query = sanitize_search_query(query)
         vector = (
-            _literal(self.embedding.embed_dense(query.semantic_query))
+            _literal(embed_safe(self.embedding.embed_dense, query.semantic_query))
             if self.embedding is not None
             else None
         )
@@ -173,11 +179,7 @@ class PgVectorHybridKnowledgeStore:
                     MatchChannel.HYBRID if key in semantic_ids else MatchChannel.EXACT_IDENTIFIER
                 )
             hits.append(SearchHit(rule, scores[key], match))
-        ranked = self.reranker.rerank(query, tuple(hits), top_k=query.limit)
-        allowed = {hit.rule.rule_id: hit for hit in hits}
-        for hit in ranked:
-            if allowed.pop(hit.rule.rule_id, None) != replace(hit, rerank_score=None):
-                raise ValueError("重排结果超出授权候选范围")
+        ranked = rerank_safe(self.reranker, query, hits, top_k=query.limit)
         rewritten = RewrittenQuery(
             query.raw_query, query.semantic_query, query.exact_identifiers, "provided"
         )

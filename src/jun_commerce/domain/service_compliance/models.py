@@ -50,7 +50,33 @@ class ServiceIntent(str, Enum):  # noqa: UP042
     RMA_RETURN_RATE = "rma_return_rate"
     POLICY_SEARCH = "policy_search"
     DRAFT_VERIFICATION = "draft_verification"
+    PRODUCT = "product"
+    ORDER = "order"
+    LOGISTICS = "logistics"
+    AFTER_SALES = "after_sales"
+    PROMOTION = "promotion"
+    COMPLAINT = "complaint"
     GENERAL_SERVICE = "general_service"
+
+
+class ServiceTopic(str, Enum):  # noqa: UP042
+    REFUND_PROGRESS = "refund_progress"
+    REFUND_AMOUNT = "refund_amount"
+    REFUND_APPLICATION = "refund_application"
+    COMPENSATION_REQUEST = "compensation_request"
+    RETURN_POLICY = "return_policy"
+    DELIVERY = "delivery"
+    PRODUCT_USAGE = "product_usage"
+    ORDER_INQUIRY = "order_inquiry"
+
+
+class ServiceRoute(str, Enum):  # noqa: UP042
+    KNOWLEDGE = "knowledge"
+    SAFETY = "safety"
+    CLARIFY = "clarify"
+    REFUND = "refund_verification"
+    COMPENSATION = "compensation_review"
+    PRIVACY = "privacy_review"
 
 
 class ThreeCTriageCategory(str, Enum):  # noqa: UP042
@@ -260,6 +286,7 @@ class ParsedServiceIntent:
     extracted_category: str | None = None
     exact_identifiers: tuple[str, ...] = ()
     used_fallback: bool = False
+    secondary_intents: tuple[ServiceTopic, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -334,3 +361,6 @@ class ServiceWorkflowState:
     commitment_result: CommitmentCheckResult | None = None
     handoff_required: bool = False
     handoff_reason: str | None = None
+    route: ServiceRoute = ServiceRoute.KNOWLEDGE
+    next_action: str = "retrieve_rules"
+    return_no: str | None = None

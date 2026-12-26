@@ -11,6 +11,8 @@ from pydantic import SecretStr
 
 from jun_commerce.domain.service_compliance import RerankerPort, SearchHit, SearchQuery
 
+from .redaction import clean, rerank_safe
+
 Transport = Callable[[Request, float], bytes]
 
 
@@ -95,7 +97,9 @@ class HttpEmbeddingAdapter:
         self._client = _Client(base_url, "embeddings", api_key, timeout, transport)
 
     def embed_dense(self, text: str) -> tuple[Decimal, ...]:
-        data = self._client.post({"model": self.model_name, "input": text}).get("data")
+        data = self._client.post({"model": clean(self.model_name), "input": clean(text)}).get(
+            "data"
+        )
         if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
             raise ValueError("Invalid embedding response")
         vector = data[0].get("embedding")
@@ -130,9 +134,9 @@ class HttpRerankerAdapter:
         try:
             results = self._client.post(
                 {
-                    "model": self.name,
-                    "query": query.semantic_query,
-                    "documents": [hit.rule.text for hit in hits],
+                    "model": clean(self.name),
+                    "query": clean(query.semantic_query),
+                    "documents": [clean(hit.rule.text) for hit in hits],
                     "top_n": min(top_k, len(hits)),
                     "return_documents": False,
                 }
@@ -140,13 +144,7 @@ class HttpRerankerAdapter:
         except _TransportError:
             if self._fallback is None:
                 raise
-            ranked = self._fallback.rerank(query, hits, top_k=top_k)
-            allowed = {hit.rule.rule_id: hit for hit in hits}
-            for hit in ranked:
-                original = allowed.pop(hit.rule.rule_id, None)
-                if original is None or replace(original, rerank_score=hit.rerank_score) != hit:
-                    raise ValueError("Invalid fallback candidate") from None
-            return ranked[:top_k]
+            return rerank_safe(self._fallback, query, hits, top_k=top_k)
         if not isinstance(results, list):
             raise ValueError("Invalid rerank response")
         seen: set[int] = set()

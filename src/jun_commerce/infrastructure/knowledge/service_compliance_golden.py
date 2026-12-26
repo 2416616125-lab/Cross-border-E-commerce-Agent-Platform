@@ -21,6 +21,7 @@ from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.ports import LLMPort
+from jun_commerce.infrastructure.phone_numbers import is_possible_international
 
 from .local_hybrid_store import (
     DeterministicReranker,
@@ -278,4 +279,5 @@ def build_service_compliance_from_golden(
         safety_catalog=cases.safety_keywords,
         query_rewriter=LLMQueryRewriter(llm),
         llm=llm,
+        international_check=is_possible_international,
     )

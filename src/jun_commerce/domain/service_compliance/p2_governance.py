@@ -2,116 +2,39 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from enum import Enum
 
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.money import Money
+from jun_commerce.domain.shared.text import normalize_width
 
-from .knowledge_and_guards import check_commitment_boundary, filter_applicable_rules
+from .knowledge_and_guards import (
+    REFUND_PHRASES,
+    check_commitment_boundary,
+    effective_safety_signals,
+    filter_applicable_rules,
+    is_refund_completion_confirmed,
+    refund_terms,
+)
 from .models import KnowledgeRule, _integer, _required
 from .models import _amount as _validate_amount
-from .p1_workflows import resolve_rule_conflicts
-
-
-@dataclass(frozen=True)
-class PrivacyAuditResult:
-    redacted_text: str
-    detected_pii_types: tuple[str, ...]
-    prohibited_collection_requests: tuple[str, ...]
-    compliant: bool
-    shared_export_allowed: bool
-    notes: tuple[str, ...]
-
-
-_PII = (
-    ("email", re.compile(r"[\w.+%-]+@[\w-]+(?:\.[\w-]+)+", re.ASCII)),
-    ("id_card", re.compile(r"(?<!\d)\d{6}(?:19|20)\d{9}[\dXx](?!\d)|(?<!\d)\d{15}(?!\d)")),
-    (
-        "bank_card",
-        re.compile(
-            r"(?<!\d)(?:\d{13,19}|"
-            r"\d{4}(?:[ -]\d{4}){2}[ -]\d{1,4}(?:[ -]\d{3})?"
-            r"|\d{4}[ -]\d{6}[ -]\d{5})(?!\d)"
-        ),
-    ),
-    (
-        "phone",
-        re.compile(
-            r"(?<!\d)(?:(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}"
-            r"|(?:\+?1[ -]?)?\(?\d{3}\)?[ -]\d{3}[ -]\d{4})(?!\d)"
-        ),
-    ),
-    ("ssn", re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")),
-    (
-        "address",
-        re.compile(
-            r"[\u4e00-\u9fff]{1,40}(?:路|街|道|巷|弄|小区|村)\s*\d+\s*(?:号|栋|幢|室)[^，。；,;\n]*"
-            r"|\b\d+\s+(?:[A-Za-z]+\s+){1,5}(?:Street|St|Road|Rd|Ave|Avenue|Lane|Ln|Blvd)\b"
-            r"(?:[ ,]+(?:Apt\.?|Unit|#)\s*\w+)?",
-            re.I,
-        ),
-    ),
+from .p1_workflows import RuleConflictResolution, resolve_rule_conflicts
+from .privacy import _PRIVATE_FIELDS
+from .privacy import PrivacyAuditResult as PrivacyAuditResult
+from .privacy import audit_service_privacy as audit_service_privacy
+from .privacy import redact_outbound_text as redact_outbound_text
+from .privacy import redact_sensitive_text as redact_sensitive_text
+from .refund_amounts import (
+    AMOUNT_LABELS,
+    CURRENCY_CODES,
+    FIELD_SEPARATOR,
+    amount_pattern,
+    has_refund_amount,
+    mentions_payment,
 )
-_PRIVATE_FIELDS = (
-    "身份证",
-    "银行卡",
-    "信用卡",
-    "私人住址",
-    "家庭住址",
-    "私人地址",
-    "家庭地址",
-    "详细住址",
-    "个人住址",
-    "护照号",
-    "社保号",
-    "SSN",
-    "credit card",
-    "bank card",
-    "passport number",
-    "home address",
-)
-
-
-def redact_sensitive_text(text: str) -> tuple[str, tuple[str, ...]]:
-    detected = []
-    for name, pattern in _PII:
-        text, count = pattern.subn(f"[{name}]", text)
-        if count:
-            detected.append(name)
-    return text, tuple(detected)
-
-
-def audit_service_privacy(
-    text: str, *, is_outbound_reply: bool = False, contains_private_agent_notes: bool = False
-) -> PrivacyAuditResult:
-    redacted, pii = redact_sensitive_text(text)
-    requests: tuple[str, ...] = ()
-    if is_outbound_reply:
-        clauses = re.split(r"[，,。！？!?\n;；]|但", text.casefold())
-        requests = tuple(
-            field
-            for field in _PRIVATE_FIELDS
-            if any(
-                field.casefold() in clause
-                and not re.search(
-                    r"(?:无需|不必|请勿|不要|禁止|请别|do not|never|don't)\s*"
-                    r"(?:提供|发送|提交|透露|分享|send|share|provide)",
-                    clause,
-                )
-                for clause in clauses
-            )
-        )
-    notes = []
-    if pii:
-        notes.append("已脱敏，原文禁止共享")
-    if contains_private_agent_notes:
-        notes.append("客服私有笔记禁止共享")
-    if requests:
-        notes.append("不得索要无关个人信息")
-    return PrivacyAuditResult(redacted, pii, requests, not requests, not notes, tuple(notes))
 
 
 @dataclass(frozen=True)
@@ -127,7 +50,7 @@ class HistoricalConclusionRecord:
     conclusion_text: str
 
     def __post_init__(self) -> None:
-        _required(
+        metadata = (
             self.conclusion_id,
             self.rule_id,
             self.rule_source,
@@ -135,8 +58,10 @@ class HistoricalConclusionRecord:
             self.rule_version,
             self.region,
             self.category,
-            self.conclusion_text,
         )
+        _required(*metadata, self.conclusion_text)
+        if any(redact_outbound_text(value)[1] for value in metadata):
+            raise ValueError("历史记录标识字段不得包含敏感个人信息")
         if type(self.recorded_at) is not date:
             raise ValueError("需提供记录日期")
 
@@ -160,21 +85,33 @@ def audit_historical_conclusion_against_update(
     *,
     historical_record: HistoricalConclusionRecord,
     candidate_rules: Sequence[KnowledgeRule],
+    new_task_conflict: bool = False,
+    historical_conflict: bool = False,
+    historical_candidate_rules: Sequence[KnowledgeRule] | None = None,
     new_task_date: date,
     actor_role: Role,
 ) -> KnowledgeVersionAuditResult:
     old = historical_record
-    filtered, _ = filter_applicable_rules(
-        candidate_rules,
-        as_of=new_task_date,
-        actor_role=actor_role,
-        region=old.region,
-        category=old.category,
+
+    def resolve(rules: Sequence[KnowledgeRule], day: date) -> RuleConflictResolution:
+        filtered, _ = filter_applicable_rules(
+            rules, as_of=day, actor_role=actor_role, region=old.region, category=old.category
+        )
+        return resolve_rule_conflicts(filtered, as_of=day, region=old.region, category=old.category)
+
+    historical = resolve(
+        candidate_rules if historical_candidate_rules is None else historical_candidate_rules,
+        old.recorded_at,
     )
-    resolution = resolve_rule_conflicts(
-        filtered, as_of=new_task_date, region=old.region, category=old.category
+    historical_conflict = historical_conflict or bool(historical.unresolved_conflicts)
+    verified = not historical_conflict and any(
+        (r.rule_id, r.version, r.source, r.section)
+        == (old.rule_id, old.rule_version, old.rule_source, old.rule_section)
+        for r in historical.applicable_rules
     )
-    active = resolution.applicable_rules if resolution.resolved else ()
+    resolution = resolve(candidate_rules, new_task_date)
+    new_task_conflict = new_task_conflict or bool(resolution.unresolved_conflicts)
+    active = () if new_task_conflict else resolution.applicable_rules
     related = [
         rule
         for rule in active
@@ -184,16 +121,29 @@ def audit_historical_conclusion_against_update(
         rule.rule_id == old.rule_id and rule.version == old.rule_version for rule in related
     ) or any(rule.version != old.rule_version for rule in related)
     note = f"旧结论记录当时版本 {old.rule_version}，已原样保留不静默改写；"
-    if not resolution.resolved:
-        note += f"新任务按 {new_task_date} 核验，{resolution.summary}，请人工复核旧结论"
+    if historical_conflict:
+        note += f"历史记录日期 {old.recorded_at} 规则冲突，请人工复核；"
+    elif not verified and not new_task_conflict:
+        note += f"历史版本在记录日期 {old.recorded_at} 未生效或无法确认适用，请人工复核；"
+    if new_task_conflict:
+        changed = False
+        note += f"新任务日期 {new_task_date} 规则冲突，无法确认适用版本，请人工复核"
     elif not related:
         note += f"新任务按 {new_task_date} 核验，原规则已不适用，请人工复核旧结论"
     elif changed:
         note += f"新任务按 {new_task_date} 适用新版规则，必要时请人工复核旧结论"
     else:
         note += f"新任务按 {new_task_date} 核验，原版本仍适用"
+    redacted, pii = redact_outbound_text(old.conclusion_text)
+    if pii:
+        old = replace(old, conclusion_text=redacted)
     return KnowledgeVersionAuditResult(
-        old, new_task_date, active, changed, changed, audit_note=note
+        old,
+        new_task_date,
+        active,
+        changed,
+        new_task_conflict or changed or not verified,
+        audit_note=redact_outbound_text(note)[0],
     )
 
 
@@ -213,9 +163,18 @@ class MultilingualFactAnchor:
     order_no: str = ""
 
     def __post_init__(self) -> None:
+        for code in (self.sku, self.order_no):
+            if not isinstance(code, str):
+                raise ValueError("商品编码或订单号格式错误")
+            if redact_outbound_text(code)[1]:
+                raise ValueError("商品编码或订单号不得包含敏感个人信息")
+            if code and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._&-]{0,63}", code):
+                raise ValueError("商品编码或订单号格式错误")
         _required(self.sku)
         _integer(self.quantity)
         _validate_amount(self.amount)
+        if self.amount is not None and self.amount.currency not in CURRENCY_CODES:
+            raise ValueError("不支持的币种")
         if self.amount is not None and self.amount.cents < 0:
             raise ValueError("金额不得为负")
 
@@ -234,23 +193,398 @@ class MultilingualReplyResult:
 
 
 _LABELS = {
-    SupportedLanguage.ZH: ("您好，请核对以下信息。", "数量", "金额", "日期", "订单号"),
+    SupportedLanguage.ZH: ("您好，请核对以下信息。", "数量", AMOUNT_LABELS["zh"], "日期", "订单号"),
     SupportedLanguage.EN: (
         "Hello, please check these details.",
         "Quantity",
-        "Amount",
+        AMOUNT_LABELS["en"],
         "Date",
         "Order",
     ),
     SupportedLanguage.DE: (
         "Guten Tag, bitte prüfen Sie diese Angaben.",
         "Menge",
-        "Betrag",
+        AMOUNT_LABELS["de"],
         "Datum",
         "Bestellnummer",
     ),
-    SupportedLanguage.JA: ("以下の内容をご確認ください。", "数量", "金額", "日付", "注文番号"),
+    SupportedLanguage.JA: (
+        "以下の内容をご確認ください。",
+        "数量",
+        AMOUNT_LABELS["ja"],
+        "日付",
+        "注文番号",
+    ),
 }
+
+
+_SAFETY_NOTICES = {
+    SupportedLanguage.ZH: "请立即停用，转产品安全负责人。请勿拆机。",
+    SupportedLanguage.EN: (
+        "Stop using the device immediately. "
+        "Escalate to the product safety lead. Do not disassemble."
+    ),
+    SupportedLanguage.DE: (
+        "Stellen Sie die Nutzung sofort ein. "
+        "Informieren Sie den Produktsicherheitsverantwortlichen. Nicht zerlegen."
+    ),
+    SupportedLanguage.JA: (
+        "直ちに使用を中止し、製品安全責任者に報告してください。分解しないでください。"
+    ),
+}
+_SAFETY_CUES = effective_safety_signals(
+    (
+        "停用",
+        "停止使用",
+        "产品安全负责人",
+        "smoke",
+        "smoking",
+        "overheat",
+        "fire",
+        "burn",
+        "explod",
+        "stop using",
+        "discontinue use",
+        "product safety",
+        "raucht",
+        "rauch",
+        "überhitzt",
+        "in brand",
+        "brandgefahr",
+        "gerät brennt",
+        "gerat brennt",
+        "es brennt",
+        "brennt",
+        "feuer",
+        "nutzung sofort ein",
+        "nutzung einstellen",
+        "beenden sie die nutzung",
+        "nicht weiterverwenden",
+        "produktsicherheit",
+        "発煙",
+        "煙",
+        "過熱",
+        "発熱",
+        "発火",
+        "爆発",
+        "使用を停止",
+        "使用を中止",
+        "製品安全",
+    )
+)
+# 逐句完整匹配，避免在合法指令之前或之后夹带其他建议。
+_STOP_USE = {
+    SupportedLanguage.ZH: r"(?:请)?(?:立即)?(?:停用|停止使用)(?:该设备|设备|产品)?",
+    SupportedLanguage.EN: (
+        r"(?:please )?(?:stop using|discontinue use of) "
+        r"(?:it|the device|the product)(?: immediately)?|discontinue use"
+    ),
+    SupportedLanguage.DE: (
+        r"stellen sie die nutzung (?:sofort )?ein"
+        r"|nutzung einstellen|beenden sie die nutzung"
+    ),
+    SupportedLanguage.JA: r"(?:直ちに)?使用を(?:中止|停止)(?:し|してください)",
+}
+_ESCALATE = {
+    SupportedLanguage.ZH: r"请?(?:转|升级至?|联系|报告给?)产品安全负责人",
+    SupportedLanguage.EN: (
+        r"(?:please )?(?:escalate to|contact|notify|report to) "
+        r"(?:the )?product safety (?:lead|manager)"
+    ),
+    SupportedLanguage.DE: (
+        r"(?:informieren|kontaktieren) sie den "
+        r"(?:produktsicherheitsverantwortlichen|verantwortlichen für produktsicherheit)"
+    ),
+    SupportedLanguage.JA: r"製品安全の?責任者に(?:報告|連絡|エスカレーション)してください",
+}
+_NO_DISASSEMBLY = {
+    SupportedLanguage.ZH: "请勿拆机",
+    SupportedLanguage.EN: "do not disassemble",
+    SupportedLanguage.DE: "nicht zerlegen",
+    SupportedLanguage.JA: "分解しないでください",
+}
+_ROLE_LABELS = {
+    lang: {label.casefold(): index for index, label in enumerate(("SKU", *labels[1:]))}
+    for lang, labels in _LABELS.items()
+}
+_ROLE_LABELS[SupportedLanguage.EN]["order no"] = 4
+_ALL_LABELS = {key: value for labels in _ROLE_LABELS.values() for key, value in labels.items()}
+# 完整退款表述中的字段名（如德语金额）属于正文，留给承诺核验。
+_REFUND_TEXT = "|".join(
+    re.escape(term)
+    for action in REFUND_PHRASES
+    for term in sorted(refund_terms(action), key=len, reverse=True)
+)
+_LABELED_VALUE = re.compile(
+    rf"(?:{_REFUND_TEXT})|(?<![a-z0-9_])("
+    + "|".join(sorted(_ALL_LABELS, key=len, reverse=True))
+    + ")"
+    + FIELD_SEPARATOR,
+    re.I,
+)
+
+
+def _amount_pattern(amount: Money) -> str:
+    number = re.escape(_amount(amount))
+    code = re.escape(amount.currency)
+    return amount_pattern(number, code)
+
+
+def _consume_slots(
+    text: str,
+    anchor: MultilingualFactAnchor,
+    *,
+    required: bool,
+    language: SupportedLanguage | None = None,
+) -> tuple[str, bool]:
+    values = (
+        re.escape(anchor.sku),
+        str(anchor.quantity),
+        _amount_pattern(anchor.amount) if anchor.amount else "",
+        anchor.event_date.isoformat() if anchor.event_date else "",
+        re.escape(anchor.order_no),
+    )
+    end = r"(?![A-Za-z0-9_&+-]|\.[A-Za-z0-9])"
+    labels = _ROLE_LABELS[language] if language else _ALL_LABELS
+    seen: set[int] = set()
+    # 金额是订单中性展示槽，不能从退款句中裁掉同值数字后再批准剩余状态。
+    # 与退款状态共现时，只接受独立、显式、有序的 SKU → 数量 → 金额字段组。
+    separate_amount = anchor.amount is not None and mentions_payment(text)
+    parts = []
+    pos = 0
+    for match in _LABELED_VALUE.finditer(text):
+        if match.start() < pos or match[1] is None:
+            continue
+        role = labels.get(match[1].casefold())
+        if role is None or role in seen or not values[role]:
+            return text, False
+        value = re.compile(values[role] + end).match(text, match.end())
+        if not value:
+            return text, False
+        if separate_amount:
+            gap = text[pos : match.start()]
+            if not seen:
+                if role != 0 or (gap.strip() and not gap.rstrip(" \t").endswith(("\n", "。", "."))):
+                    return text, False
+            elif gap.strip(" \t\r\n/|,，;；") or role < max(seen):
+                return text, False
+        parts.append(text[pos : match.start()])
+        pos = value.end()
+        seen.add(role)
+    if seen:
+        if separate_amount and mentions_payment(text[pos:]):
+            return text, False
+        parts.append(text[pos:])
+        return "\n".join(parts), len(seen) == sum(bool(v) for v in values)
+    # 纯字母标识符可能是指令中的单词，只能通过显式字段核验。
+    if separate_amount:
+        # 未带订单字段的纯状态原文仍可核验，匿名数字块不能证明金额用途。
+        return text, not required and not has_refund_amount(text)
+    if not (anchor.sku.isalpha() or anchor.order_no.isalpha()):
+        block = r"(?<![A-Za-z0-9_.&+-])" + r"[ /\n\r]+".join(v for v in values if v) + end
+        rest, count = re.subn(block, "\n", text, count=1)
+        if count:
+            return rest, True
+    return text, not required
+
+
+_NEUTRAL = {
+    SupportedLanguage.ZH: {
+        "您好",
+        "请核对以下信息",
+        "请核对",
+        "请确认以下信息",
+        "请核对订单信息",
+        "请查看以下信息",
+    },
+    SupportedLanguage.EN: {
+        "hello",
+        "please check these details",
+        "please check",
+        "please verify these details",
+        "please confirm these details",
+        "please review these details",
+        "please check the details",
+    },
+    SupportedLanguage.DE: {
+        "guten tag",
+        "bitte prüfen sie diese angaben",
+        "bitte prüfen sie",
+        "bitte überprüfen sie diese angaben",
+    },
+    SupportedLanguage.JA: {"以下の内容をご確認ください", "ご確認ください", "内容をご確認ください"},
+}
+_EN_ITEM = (
+    r"(?:your |the )?(?:ssn|credit card|bank card|passport number|"
+    r"home address|passwords?|pin)(?: number)?"
+)
+_ZH_ITEM = (
+    r"(?:您的|你的)?(?:" + "|".join(f for f in _PRIVATE_FIELDS if not f.isascii()) + r")(?:号)?"
+)
+_WARNING = {
+    SupportedLanguage.EN: re.compile(
+        rf"(?:do not|don't|never) (?:share|send|provide) {_EN_ITEM}(?:(?: and | or ){_EN_ITEM})*"
+    ),
+    SupportedLanguage.ZH: re.compile(
+        rf"(?:请勿|不要)(?:提供|发送|分享){_ZH_ITEM}(?:[和或、]{_ZH_ITEM})*"
+    ),
+    SupportedLanguage.DE: re.compile(
+        r"teilen sie (?:ihr passwort|ihre kreditkartennummer) nicht mit"
+    ),
+    SupportedLanguage.JA: re.compile(r"(?:パスワード|クレジットカード番号)を共有しないでください"),
+}
+
+
+def _render_phrases(action: str) -> dict[SupportedLanguage, str]:
+    return {lang: REFUND_PHRASES[action][lang.value][0] for lang in SupportedLanguage}
+
+
+_REFUNDED = _render_phrases("completed")
+_PENDING_REVIEW = _render_phrases("pending")
+_COMPLETED = {lang: set(REFUND_PHRASES["completed"][lang.value]) for lang in SupportedLanguage}
+_REFUND_ACTIONS = {
+    action: _render_phrases(action)
+    for action in REFUND_PHRASES
+    if action not in {"completed", "pending"}
+}
+_MANUAL_REVIEW = "原文包含未能核实或保留的事实，请人工复核"
+
+
+@dataclass(frozen=True)
+class _TranslationFacts:
+    safety: bool
+    forbid_disassembly: bool
+    pending: bool
+    completed: bool
+    action: str | None
+    allow_completion: bool
+    warnings: frozenset[str]
+    verified: bool
+
+
+def _translation_facts(
+    source: str,
+    anchor: MultilingualFactAnchor,
+    safety_required: bool,
+    order_status: str,
+    has_refund_receipt: bool,
+) -> _TranslationFacts:
+    raw = " ".join(source.casefold().split())
+    forbid_disassembly = any(term in raw for term in _NO_DISASSEMBLY.values())
+    safety = requires_safety_notice(source) or safety_required or forbid_disassembly
+    shown, detected = redact_outbound_text(source)
+    for name in detected:
+        shown = shown.replace(f"[{name}]", " ")
+    # 脱敏后只剩件数时，须与结构化数量完全一致。
+    if "phone" in detected and re.fullmatch(
+        rf"/?\s*{anchor.quantity}\s*(?:件|pcs)\s*/?", normalize_width(shown).strip(), re.I
+    ):
+        shown = ""
+    rest, bound = _consume_slots(shown, anchor, required=False)
+    amount_claim = has_refund_amount(rest) or (bool(detected) and has_refund_amount(source))
+    phrases = _phrases(rest)
+    pending = bool(phrases & refund_terms("pending"))
+    completed = any(phrases & terms for terms in _COMPLETED.values())
+    actions = {key for key in _REFUND_ACTIONS if phrases & refund_terms(key)}
+    action = next(iter(actions)) if len(actions) == 1 else None
+    action_verified = not actions or (
+        action is not None
+        and not pending
+        and not completed
+        and check_commitment_boundary(
+            _REFUND_ACTIONS[action][SupportedLanguage.ZH],
+            order_status=order_status,
+            has_refund_receipt=has_refund_receipt,
+            applicable_rules=(),
+        ).compliant
+    )
+    allow_completion = (
+        (completed or source == "")
+        and not pending
+        and is_refund_completion_confirmed(
+            order_status=order_status, has_refund_receipt=has_refund_receipt
+        )
+    )
+    warnings = frozenset(
+        p for p in phrases if any(pattern.fullmatch(p) for pattern in _WARNING.values())
+    )
+    known = {"please check your brand name", *refund_terms("pending"), *warnings}
+    for lang in SupportedLanguage:
+        known.update(_NEUTRAL[lang], _COMPLETED[lang])
+    if action:
+        known.update(refund_terms(action))
+    unknown = phrases - known
+    if safety:
+        unknown = {p for p in unknown if not _source_safety_phrase(p)}
+    verified = (
+        not amount_claim
+        and action_verified
+        and bound
+        and not unknown
+        and (not completed or allow_completion)
+    )
+    return _TranslationFacts(
+        safety,
+        forbid_disassembly,
+        pending,
+        completed,
+        action,
+        allow_completion,
+        warnings,
+        verified,
+    )
+
+
+def _phrases(text: str) -> set[str]:
+    return {
+        " ".join(part.casefold().split())
+        for part in re.split(r"[.。!！?？\n;；/,，、:：|]+", text)
+        if part.strip()
+    }
+
+
+def requires_safety_notice(source: str, configured: Sequence[str] = ()) -> bool:
+    text = " ".join(source.casefold().split())
+    return any(cue in text for cue in (*_SAFETY_CUES, *effective_safety_signals(configured)))
+
+
+def _source_safety_phrase(phrase: str) -> bool:
+    if (
+        phrase in _SAFETY_CUES
+        or phrase
+        in {
+            "das gerät raucht",
+            "das gerät steht in brand",
+            "das gerät brennt",
+            "発煙しています",
+            "the device is smoking",
+            "the device is overheating",
+        }
+        or re.fullmatch(
+            r"(?:的)?(?:设备|产品)?(?:正在|异常)?(?:冒烟|发热|过热|起火|爆炸|烧焦)", phrase
+        )
+    ):
+        return True
+    return any(
+        phrase == _NO_DISASSEMBLY[lang]
+        or re.fullmatch(_STOP_USE[lang], phrase)
+        or re.fullmatch(_ESCALATE[lang], phrase)
+        for lang in SupportedLanguage
+    )
+
+
+def _preserves_safety(
+    phrases: set[str], language: SupportedLanguage, *, require_prohibition: bool
+) -> bool:
+    stop = {p for p in phrases if re.fullmatch(_STOP_USE[language], p)}
+    lead = {p for p in phrases if re.fullmatch(_ESCALATE[language], p)}
+    prohibition = _NO_DISASSEMBLY[language]
+    return bool(
+        stop
+        and lead
+        and (not require_prohibition or prohibition in phrases)
+        and not phrases - stop - lead - {prohibition}
+    )
 
 
 def _amount(money: Money) -> str:
@@ -258,8 +592,17 @@ def _amount(money: Money) -> str:
 
 
 def render_deterministic_multilingual_reply(
-    *, source_reply: str, anchor: MultilingualFactAnchor, target_language: SupportedLanguage
+    *,
+    source_reply: str,
+    anchor: MultilingualFactAnchor,
+    target_language: SupportedLanguage,
+    safety_required: bool = False,
+    order_status: str = "",
+    has_refund_receipt: bool = False,
 ) -> MultilingualReplyResult:
+    facts = _translation_facts(
+        source_reply, anchor, safety_required, order_status, has_refund_receipt
+    )
     greeting, quantity, amount, day, order = _LABELS[target_language]
     fields = [("SKU", anchor.sku), (quantity, str(anchor.quantity))]
     if anchor.amount is not None:
@@ -269,88 +612,131 @@ def render_deterministic_multilingual_reply(
     if anchor.order_no:
         fields.append((order, anchor.order_no))
     text = "\n".join([greeting, *(f"{label}: {value}" for label, value in fields)])
-    valid, reason = verify_multilingual_fact_preservation(text, anchor=anchor)
+    separator = "。\n" if target_language in (SupportedLanguage.ZH, SupportedLanguage.JA) else ".\n"
+    if facts.safety:
+        text += "\n" + _SAFETY_NOTICES[target_language]
+    for warning in sorted(facts.warnings):
+        if _WARNING[target_language].fullmatch(warning):
+            text += "\n" + warning
+    if facts.action and facts.verified:
+        text = _REFUND_ACTIONS[facts.action][target_language] + separator + text
+    elif facts.pending:
+        text = _PENDING_REVIEW[target_language] + separator + text
+    elif facts.completed and facts.allow_completion and facts.verified:
+        text = _REFUNDED[target_language] + separator + text
+    valid, reason = _verify_translation(
+        text, anchor, facts, target_language, order_status, has_refund_receipt, ()
+    )
+    if not audit_service_privacy(text, is_outbound_reply=True).shared_export_allowed:
+        raise ValueError("模板包含敏感信息")
     return MultilingualReplyResult(
         target_language,
-        source_reply,
+        redact_outbound_text(source_reply)[0],
         text,
         tuple(value for _, value in fields),
         valid,
         valid,
+        used_fallback=not valid,
         fallback_reason=reason,
     )
-
-
-_CURRENCY_LIST = (
-    "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL "
-    "BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUC CUP CVE CZK DJF DKK DOP DZD "
-    "EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS "
-    "INR IQD IRR ISK JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD "
-    "LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK "
-    "NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG QAR RMB RON RSD RUB RWF SAR SBD SCR SDG "
-    "SEK SGD SHP SLE SLL SOS SRD SSP STN SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS "
-    "UAH UGX USD UYU UZS VED VES VND VUV WST XAF XCD XCG XOF XPF YER ZAR ZMW ZWG ZWL "
-)
-_CURRENCY_CODES = frozenset(_CURRENCY_LIST.split())
 
 
 def verify_multilingual_fact_preservation(
     candidate_text: str,
     *,
     anchor: MultilingualFactAnchor,
+    source_reply: str = "",
+    safety_required: bool = False,
+    target_language: SupportedLanguage | None = None,
     order_status: str = "",
     has_refund_receipt: bool = False,
     applicable_rules: Sequence[KnowledgeRule] = (),
 ) -> tuple[bool, str | None]:
+    facts = _translation_facts(
+        source_reply, anchor, safety_required, order_status, has_refund_receipt
+    )
+    return _verify_translation(
+        candidate_text,
+        anchor,
+        facts,
+        target_language,
+        order_status,
+        has_refund_receipt,
+        applicable_rules,
+    )
+
+
+def _verify_translation(
+    candidate_text: str,
+    anchor: MultilingualFactAnchor,
+    facts: _TranslationFacts,
+    target_language: SupportedLanguage | None,
+    order_status: str,
+    has_refund_receipt: bool,
+    applicable_rules: Sequence[KnowledgeRule],
+) -> tuple[bool, str | None]:
+    if not facts.verified:
+        return False, _MANUAL_REVIEW
     if not candidate_text.strip():
         return False, "答复为空"
+    audit = audit_service_privacy(candidate_text, is_outbound_reply=True)
+    if audit.detected_pii_types:
+        return False, "译文包含未脱敏敏感信息"
+    if not audit.compliant:
+        return False, "译文不得索要无关个人信息"
+    rest, bound = _consume_slots(candidate_text, anchor, required=True, language=target_language)
+    if not bound:
+        return False, "字段与业务对象不匹配"
+    boundary_text = rest
+    if facts.safety:
+        boundary_text = "\n".join(" ".join(line.casefold().split()) for line in rest.splitlines())
+        for prohibition in _NO_DISASSEMBLY.values():
+            boundary_text = boundary_text.replace(prohibition, " ")
     boundary = check_commitment_boundary(
-        candidate_text,
+        boundary_text,
         order_status=order_status,
         has_refund_receipt=has_refund_receipt,
         applicable_rules=applicable_rules,
     )
     if not boundary.compliant:
         return False, "；".join(boundary.violations)
-    if re.search(
-        r"保证退款|保证明天退款|guarantee\s+(?:a\s+)?refund|refund tomorrow", candidate_text, re.I
+    phrases = _phrases(rest)
+    languages = (target_language,) if target_language else tuple(SupportedLanguage)
+    neutral = {p for lang in languages for p in _NEUTRAL[lang]}
+    pending = {p for lang in languages for p in REFUND_PHRASES["pending"][lang.value]}
+    completed = {p for lang in languages for p in _COMPLETED[lang]}
+    warnings = {p for p in phrases if any(_WARNING[lang].fullmatch(p) for lang in languages)}
+    extra = phrases - neutral - warnings
+    if facts.action:
+        expected = {p for lang in languages for p in REFUND_PHRASES[facts.action][lang.value]}
+        if not extra & expected:
+            return False, _MANUAL_REVIEW
+        extra -= expected
+    if facts.pending:
+        extra -= pending
+    if facts.allow_completion:
+        extra -= completed
+    if facts.safety:
+        if not any(
+            _preserves_safety(
+                extra,
+                lang,
+                require_prohibition=facts.forbid_disassembly
+                or facts.pending
+                or facts.completed
+                or facts.action is not None,
+            )
+            for lang in languages
+        ):
+            return False, "安全停用与升级要求未保留"
+    elif extra:
+        return False, "包含未经核实的附加承诺或说明"
+    if (
+        not facts.warnings.issubset(warnings)
+        or (facts.pending and not phrases & pending)
+        or (facts.completed and not phrases & completed)
     ):
-        return False, "越权承诺退款"
-    # 先消费标识符、日期和金额，避免从这些字段借用数量。
-    rest = candidate_text
-    identifiers = [anchor.sku]
-    if anchor.order_no:
-        identifiers.append(anchor.order_no)
-    if anchor.event_date:
-        identifiers.append(anchor.event_date.isoformat())
-    for value in sorted(identifiers, key=len, reverse=True):
-        pattern = rf"(?<![A-Za-z0-9_-]){re.escape(value)}(?![A-Za-z0-9_-])"
-        rest, count = re.subn(pattern, " ", rest, count=1)
-        if not count:
-            return False, "商品、订单编号或日期不符"
-    if anchor.amount is not None:
-        number = re.escape(_amount(anchor.amount))
-        code = re.escape(anchor.amount.currency)
-        rest, count = re.subn(
-            rf"(?<![A-Za-z0-9_.+-])(?:{number}\s*{code}|{code}\s*{number})(?![A-Za-z0-9]|\.\d)",
-            " ",
-            rest,
-            count=1,
-        )
-        if not count:
-            return False, "金额或币种不符"
-    codes = re.findall(r"(?<![A-Za-z])[A-Za-z]{3}(?![A-Za-z])", rest)
-    if re.search(r"[$€£¥￥₹₩]|美元|欧元|日元|英镑|人民币", rest) or any(
-        code in _CURRENCY_CODES
-        or (code.upper() not in {"ALL", "TRY"} and code.upper() in _CURRENCY_CODES)
-        for code in codes
-    ):
-        return False, "出现额外币种"
-    rest, count = re.subn(
-        rf"(?<![A-Za-z0-9_.+-]){anchor.quantity}(?![A-Za-z0-9_]|\.\d)", " ", rest, count=1
-    )
-    if not count or re.search(r"\d", rest):
-        return False, "数量不符或出现额外数字"
+        return False, _MANUAL_REVIEW
     return True, None
 
 
