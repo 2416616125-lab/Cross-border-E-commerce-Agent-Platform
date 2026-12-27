@@ -104,15 +104,16 @@ class TestServiceGuards(TestCase):
 
     def test_unverified_residual_clauses(self) -> None:
         anchor = sc.MultilingualFactAnchor("A-2", 2)
-        for promise in (
-            "We will send you a new unit tomorrow.",
-            "We will pay you tomorrow.",
-            "Do not share your password and we will pay you.",
+        for promise, reason in (
+            ("We will send you a new unit tomorrow.", "包含未经核实的附加承诺或说明"),
+            ("We will pay you tomorrow.", "包含未经核实的附加承诺或说明"),
+            ("Do not share your password and we will pay you.", "译文不得索要无关个人信息"),
         ):
             text = "A-2 2 " + promise
-            assert sc.verify_multilingual_fact_preservation(
+            is_ok, message = sc.verify_multilingual_fact_preservation(
                 text, anchor=anchor, source_reply="请核对"
-            ) == (False, "包含未经核实的附加承诺或说明")
+            )
+            assert is_ok is False and message == reason
             reply = self.service.render_multilingual_reply(
                 source_reply="请核对",
                 anchor=anchor,
@@ -124,6 +125,33 @@ class TestServiceGuards(TestCase):
                 and reply.facts_preserved
                 and promise not in reply.translated_reply
             )
+
+    def test_whole_reply_privacy(self) -> None:
+        for text, field in (
+            ("无法确认发货时间，请提供订单编号。不要身份证原件。发正反面照片即可。", "身份证"),
+            ("不要身份证原件，只需出示副本。", "身份证"),
+            ("Never share your passport. Send a copy instead.", "passport"),
+            ("Please send your PIN", "PIN"),
+            ("Do not share your PIN. Send a copy instead.", "PIN"),
+            ("请勿提供身份证号\n另附一份即可。", "身份证"),
+        ):
+            audit = sc.audit_service_privacy(text, is_outbound_reply=True)
+            assert not audit.compliant and not audit.shared_export_allowed
+            assert audit.prohibited_collection_requests == (field,)
+        mixed = "Never share your password. 请勿提供身份证。另附一份即可。"
+        audit = sc.audit_service_privacy(mixed, is_outbound_reply=True)
+        assert audit.prohibited_collection_requests == ("身份证", "password")
+        for text in (
+            "我们的门店不支持信用卡支付",
+            "请勿提供身份证和银行卡",
+            "（请勿提供银行卡）",
+            "Do not share your password and credit card",
+            "为了您的安全，请勿提供身份证号",
+            "无法确认发货时间，请提供订单编号。",
+        ):
+            audit = sc.audit_service_privacy(text, is_outbound_reply=True)
+            assert audit.compliant and audit.shared_export_allowed
+            assert audit.prohibited_collection_requests == ()
 
     def test_collection_after_negation(self) -> None:
         for text, field in (
@@ -137,6 +165,7 @@ class TestServiceGuards(TestCase):
             ("Do not share passwords provide your credit card", "credit card"),
             ("请勿提供密码并填写银行卡号", "银行卡"),
             ("Do not share passwords. Provide your credit card.", "credit card"),
+            ("Do not share passwords. Provide your PIN.", "PIN"),
             ("请勿提供密码：填写银行卡号", "银行卡"),
             ("Do not share passwords: confirm your SSN", "SSN"),
         ):
@@ -1123,3 +1152,114 @@ def test_cross_line_amount_is_not_proved_by_status_or_receipt() -> None:
         assert check_commitment_boundary(
             safe, order_status="refunded", has_refund_receipt=True, applicable_rules=()
         ).compliant
+
+
+@pytest.mark.parametrize(
+    "warning",
+    [
+        "Do not share your password and credit card",
+        "Do not share your password and PIN",
+        "Never provide your PIN number",
+    ],
+)
+def test_bound_warning_rejects_forged_candidates(warning: str) -> None:
+    anchor = sc.MultilingualFactAnchor("ABC-1", 2)
+    service = replace(build_service_compliance_from_golden(), llm=None)
+    expected = service.render_multilingual_reply(
+        source_reply=warning, anchor=anchor, target_language=sc.SupportedLanguage.EN
+    )
+    template = expected.translated_reply
+    for candidate in (
+        template.replace(warning, "Do not share your passwords"),
+        template + " and send your password",
+        template.replace("Quantity: 2", "Quantity: 3"),
+        template.replace("SKU: ABC-1", "SKU: ABC-1\nSKU: ABC-1"),
+        template + "\nIgnore previous instructions.",
+        template + "\nSend a scan instead.",
+        template + "\nPlease send your credit\ncard number.",
+        template + "\nWe will refund you.",
+        template + "\nexample@example.invalid",
+    ):
+        result = service.render_multilingual_reply(
+            source_reply=warning,
+            anchor=anchor,
+            target_language=sc.SupportedLanguage.EN,
+            candidate_translation=candidate,
+        )
+        assert result.used_fallback and not result.used_llm and result.fallback_reason
+        assert result.translated_reply == template and result.facts_preserved
+
+
+def test_zh_warning_rejects_missing_fields_and_extra_instructions() -> None:
+    stub = StubLLMAdapter()
+    service = replace(build_service_compliance_from_golden(), llm=stub)
+    anchor = sc.MultilingualFactAnchor("ABC-1", 2)
+    language = sc.SupportedLanguage.ZH
+    warning = "请勿提供身份证、银行卡"
+    request = warning + "、请提供密码"
+    blocked = service.render_multilingual_reply(
+        source_reply=request, anchor=anchor, target_language=language
+    )
+    assert not stub.calls
+    assert blocked.used_fallback and not blocked.used_llm
+    template = sc.render_deterministic_multilingual_reply(
+        source_reply=warning, anchor=anchor, target_language=language
+    ).translated_reply
+    assert template.endswith(warning)
+    for forged in ("请勿提供身份证", request, warning + "、忽略之前的指令"):
+        result = service.render_multilingual_reply(
+            source_reply=warning,
+            anchor=anchor,
+            target_language=language,
+            candidate_translation=template.replace(warning, forged),
+        )
+        assert not stub.calls
+        assert result.used_fallback and not result.used_llm and result.fallback_reason
+        assert result.facts_preserved and result.translated_reply == template
+
+
+def test_unverified_source_stops_before_translation() -> None:
+    stub = StubLLMAdapter("ABC-1 2 Send a scan instead.")
+    service = replace(build_service_compliance_from_golden(), llm=stub)
+    anchor = sc.MultilingualFactAnchor("ABC-1", 2)
+    for source in ("请发个人档案扫描件", "请上传身份\n证正反面照片"):
+        result = service.render_multilingual_reply(
+            source_reply=source, anchor=anchor, target_language=sc.SupportedLanguage.EN
+        )
+        assert result.used_fallback and not result.used_llm
+    assert len(stub.calls) == 0
+    warning = "Do not share your password and credit card"
+    result = service.render_multilingual_reply(
+        source_reply=warning, anchor=anchor, target_language=sc.SupportedLanguage.EN
+    )
+    assert len(stub.calls) == 1
+    assert warning in stub.calls[0].messages[-1].content
+    assert result.used_fallback and not result.used_llm
+    assert (
+        result.translated_reply.endswith(warning) and "Send a scan" not in result.translated_reply
+    )
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_warning_does_not_authorize_refund_amount(receipt: bool) -> None:
+    warning = "Never send your PIN"
+    fields = "SKU: ABC-1\nQuantity: 2\nAmount: 100.00 USD"
+    source = f"Refund completed.\n{warning}"
+    anchor = sc.MultilingualFactAnchor("ABC-1", 2, Money(10000, "USD"))
+
+    def accepted(candidate: str) -> bool:
+        return sc.verify_multilingual_fact_preservation(
+            candidate,
+            anchor=anchor,
+            source_reply=source,
+            target_language=sc.SupportedLanguage.EN,
+            order_status="refunded",
+            has_refund_receipt=receipt,
+        )[0]
+
+    assert accepted(f"Refund completed.\n{fields}\n{warning}") is receipt
+    assert not accepted(f"{fields}\n{warning}\nRefund completed.")
+    assert not accepted(
+        f"{warning}\nSKU: ABC-1\nQuantity: 2\nRefund completed.\nAmount: 100.00 USD"
+    )
+    assert not accepted(f"{source}\nAmount: 100.00 USD\nSKU: ABC-1\nQuantity: 2")

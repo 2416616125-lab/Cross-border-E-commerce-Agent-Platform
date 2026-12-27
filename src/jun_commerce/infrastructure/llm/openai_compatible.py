@@ -150,7 +150,11 @@ def build_llm_adapter(settings: Settings) -> LLMPort:
         base = settings.openai_base_url or "https://api.openai.com/v1"
         model = settings.openai_model or "gpt-4o-mini"
     elif provider == "local_sft":
-        raise NotImplementedError("local_sft 本地 SFT 模型接入已规划至后续阶段")
+        from .local_sft import LocalSFTAdapter
+
+        if settings.cs_sft_base_model_path is None:
+            raise ValueError("CS_SFT_BASE_MODEL_PATH is required")
+        return LocalSFTAdapter(settings.cs_sft_base_model_path, settings.cs_sft_lora_adapter_path)
     else:
         raise NotImplementedError("anthropic 接入尚未实现")
     token = key.get_secret_value().strip() if key else ""

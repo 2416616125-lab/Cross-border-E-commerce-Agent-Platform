@@ -97,6 +97,12 @@ _PRICE = re.compile(
     r"versand|(?:original|ursprungs)?preis)\s*[:为=]?\s*" + amount_pattern(_NUMBER, _CURRENCY),
     re.I,
 )
+_PROMO_FIELD = re.compile(
+    rf"(?:满\s*{_NUMBER}\s*元?\s*减\s*{_NUMBER}\s*元?"
+    rf"|(?:达到|满|还差)\s*{_NUMBER}\s*元"
+    rf"|(?:您目前的)?(?:商品金额|订单金额)(?:是|为)?\s*{_NUMBER}\s*元"
+    rf"|需要单笔订单商品金额达到\s*{_NUMBER}\s*元才能享受满\s*{_NUMBER}\s*减\s*{_NUMBER}\s*的优惠)"
+)
 _TERM_NUMBER = r"\d{1,16}(?:\.\d{1,8})?"
 _DURATION = rf"{_TERM_NUMBER}\s*(?:天|日|自然日|工作日|小时)"
 POLICY_VALUE = re.compile(
@@ -138,7 +144,8 @@ _NUMBER_WORDS = frozenset((_EN_NUMERALS + " " + _DE_NUMERALS).split())
 
 
 def _has_number(text: str) -> bool:
-    if any(c.isnumeric() for c in text.replace("进一步", "")):
+    numeric_text = text.replace("进一步", "").replace("提供一下订单编号", "")
+    if any(c.isnumeric() for c in numeric_text):
         return True
     words = re.findall(r"[a-zäöü]+", text)
     return any(
@@ -210,13 +217,22 @@ def amount_purpose(text: str, *, customer_request: str = "") -> StatementPurpose
     # 明确的分项标点能隔开完整字段与另一项陈述。
     continuous = " ".join(normalized.split())
     statements = re.split(r"(?<!\d)[,.]|[,.](?!\d)|[。;!?]", continuous)
-    residual = " ".join(field for field in statements if not _neutral_field(field))
+    # 退款语境中，订单金额、优惠差额仍可能是承诺的依据。
+    payment = mentions_payment(text)
+    # 独立拒绝只覆盖本分句的金额。混合正文不能作为整句拒绝放行。
+    residual = " ".join(
+        field
+        for field in statements
+        if not _neutral_field(field)
+        and (payment or not _PROMO_FIELD.fullmatch(field.strip()))
+        and _non_promissory(field, "") is not StatementPurpose.REFUSAL
+    )
     residual = _IDENTIFIER.sub(" ", residual)
     # 明确钱款即使未出现约定动词也不能由模型自行确认。中性订单金额只经
     # 译文锚点或独立标价字段授权，不从客服自由文本推导金额用途。
     if _MONEY_SLOT.search(residual):
         return StatementPurpose.UNVERIFIED_AMOUNT
-    if mentions_payment(text) and _has_number(residual):
+    if payment and _has_number(residual):
         return StatementPurpose.UNVERIFIED_AMOUNT
     return StatementPurpose.NEUTRAL
 

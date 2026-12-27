@@ -22,8 +22,8 @@ from .knowledge_and_guards import (
 from .models import KnowledgeRule, _integer, _required
 from .models import _amount as _validate_amount
 from .p1_workflows import RuleConflictResolution, resolve_rule_conflicts
-from .privacy import _PRIVATE_FIELDS
 from .privacy import PrivacyAuditResult as PrivacyAuditResult
+from .privacy import analyze_privacy, matches_template_warning
 from .privacy import audit_service_privacy as audit_service_privacy
 from .privacy import redact_outbound_text as redact_outbound_text
 from .privacy import redact_sensitive_text as redact_sensitive_text
@@ -330,6 +330,14 @@ def _amount_pattern(amount: Money) -> str:
     return amount_pattern(number, code)
 
 
+def _slot_payment_risk(text: str) -> bool:
+    # 仅在判断金额用途时排除完整警示。其余分句保序合并，保留跨段支付信号。
+    body = "\n".join(
+        part for part in _phrase_parts(text) if not matches_template_warning(part.casefold())
+    )
+    return mentions_payment(body)
+
+
 def _consume_slots(
     text: str,
     anchor: MultilingualFactAnchor,
@@ -349,7 +357,7 @@ def _consume_slots(
     seen: set[int] = set()
     # 金额是订单中性展示槽，不能从退款句中裁掉同值数字后再批准剩余状态。
     # 与退款状态共现时，只接受独立、显式、有序的 SKU → 数量 → 金额字段组。
-    separate_amount = anchor.amount is not None and mentions_payment(text)
+    separate_amount = anchor.amount is not None and _slot_payment_risk(text)
     parts = []
     pos = 0
     for match in _LABELED_VALUE.finditer(text):
@@ -372,7 +380,7 @@ def _consume_slots(
         pos = value.end()
         seen.add(role)
     if seen:
-        if separate_amount and mentions_payment(text[pos:]):
+        if separate_amount and _slot_payment_risk(text[pos:]):
             return text, False
         parts.append(text[pos:])
         return "\n".join(parts), len(seen) == sum(bool(v) for v in values)
@@ -413,25 +421,6 @@ _NEUTRAL = {
         "bitte überprüfen sie diese angaben",
     },
     SupportedLanguage.JA: {"以下の内容をご確認ください", "ご確認ください", "内容をご確認ください"},
-}
-_EN_ITEM = (
-    r"(?:your |the )?(?:ssn|credit card|bank card|passport number|"
-    r"home address|passwords?|pin)(?: number)?"
-)
-_ZH_ITEM = (
-    r"(?:您的|你的)?(?:" + "|".join(f for f in _PRIVATE_FIELDS if not f.isascii()) + r")(?:号)?"
-)
-_WARNING = {
-    SupportedLanguage.EN: re.compile(
-        rf"(?:do not|don't|never) (?:share|send|provide) {_EN_ITEM}(?:(?: and | or ){_EN_ITEM})*"
-    ),
-    SupportedLanguage.ZH: re.compile(
-        rf"(?:请勿|不要)(?:提供|发送|分享){_ZH_ITEM}(?:[和或、]{_ZH_ITEM})*"
-    ),
-    SupportedLanguage.DE: re.compile(
-        r"teilen sie (?:ihr passwort|ihre kreditkartennummer) nicht mit"
-    ),
-    SupportedLanguage.JA: re.compile(r"(?:パスワード|クレジットカード番号)を共有しないでください"),
 }
 
 
@@ -505,9 +494,7 @@ def _translation_facts(
             order_status=order_status, has_refund_receipt=has_refund_receipt
         )
     )
-    warnings = frozenset(
-        p for p in phrases if any(pattern.fullmatch(p) for pattern in _WARNING.values())
-    )
+    warnings = frozenset(p for p in phrases if matches_template_warning(p))
     known = {"please check your brand name", *refund_terms("pending"), *warnings}
     for lang in SupportedLanguage:
         known.update(_NEUTRAL[lang], _COMPLETED[lang])
@@ -535,12 +522,23 @@ def _translation_facts(
     )
 
 
+_PHRASE_BREAKS = str.maketrans(dict.fromkeys(".。!！?？;；/,，:：|", "\n"))
+
+
+def _phrase_parts(text: str) -> list[str]:
+    parts: list[str] = []
+    for segment in text.translate(_PHRASE_BREAKS).split("\n"):
+        phrase = " ".join(segment.split())
+        # 仅完整匹配警示时，顿号才是字段连接符。
+        if "、" in phrase and matches_template_warning(phrase.casefold()):
+            parts.append(phrase)
+        else:
+            parts.extend(part.strip() for part in phrase.split("、") if part.strip())
+    return parts
+
+
 def _phrases(text: str) -> set[str]:
-    return {
-        " ".join(part.casefold().split())
-        for part in re.split(r"[.。!！?？\n;；/,，、:：|]+", text)
-        if part.strip()
-    }
+    return {part.casefold() for part in _phrase_parts(text)}
 
 
 def requires_safety_notice(source: str, configured: Sequence[str] = ()) -> bool:
@@ -591,6 +589,11 @@ def _amount(money: Money) -> str:
     return f"{money.cents // 100}.{money.cents % 100:02d}"
 
 
+def _translation_data_allowed(text: str) -> bool:
+    decision = analyze_privacy(text)
+    return decision.original_export_allowed and not decision.requires_human_review
+
+
 def render_deterministic_multilingual_reply(
     *,
     source_reply: str,
@@ -615,9 +618,10 @@ def render_deterministic_multilingual_reply(
     separator = "。\n" if target_language in (SupportedLanguage.ZH, SupportedLanguage.JA) else ".\n"
     if facts.safety:
         text += "\n" + _SAFETY_NOTICES[target_language]
+    original = {p.casefold(): p for p in sorted(_phrase_parts(source_reply))}
     for warning in sorted(facts.warnings):
-        if _WARNING[target_language].fullmatch(warning):
-            text += "\n" + warning
+        if matches_template_warning(warning, target_language.value):
+            text += "\n" + original.get(warning, warning)
     if facts.action and facts.verified:
         text = _REFUND_ACTIONS[facts.action][target_language] + separator + text
     elif facts.pending:
@@ -627,7 +631,7 @@ def render_deterministic_multilingual_reply(
     valid, reason = _verify_translation(
         text, anchor, facts, target_language, order_status, has_refund_receipt, ()
     )
-    if not audit_service_privacy(text, is_outbound_reply=True).shared_export_allowed:
+    if not _translation_data_allowed(text):
         raise ValueError("模板包含敏感信息")
     return MultilingualReplyResult(
         target_language,
@@ -679,14 +683,15 @@ def _verify_translation(
         return False, _MANUAL_REVIEW
     if not candidate_text.strip():
         return False, "答复为空"
-    audit = audit_service_privacy(candidate_text, is_outbound_reply=True)
-    if audit.detected_pii_types:
+    # 先检查整份原文的个人数据和含糊号码，再绑定槽。剩余文案逐句核对来源。
+    if not _translation_data_allowed(candidate_text):
         return False, "译文包含未脱敏敏感信息"
-    if not audit.compliant:
-        return False, "译文不得索要无关个人信息"
     rest, bound = _consume_slots(candidate_text, anchor, required=True, language=target_language)
     if not bound:
         return False, "字段与业务对象不匹配"
+    phrases = _phrases(rest)
+    if any(not audit_service_privacy(p, is_outbound_reply=True).compliant for p in phrases):
+        return False, "译文不得索要无关个人信息"
     boundary_text = rest
     if facts.safety:
         boundary_text = "\n".join(" ".join(line.casefold().split()) for line in rest.splitlines())
@@ -700,12 +705,15 @@ def _verify_translation(
     )
     if not boundary.compliant:
         return False, "；".join(boundary.violations)
-    phrases = _phrases(rest)
     languages = (target_language,) if target_language else tuple(SupportedLanguage)
     neutral = {p for lang in languages for p in _NEUTRAL[lang]}
     pending = {p for lang in languages for p in REFUND_PHRASES["pending"][lang.value]}
     completed = {p for lang in languages for p in _COMPLETED[lang]}
-    warnings = {p for p in phrases if any(_WARNING[lang].fullmatch(p) for lang in languages)}
+    warnings = {
+        p
+        for p in phrases
+        if matches_template_warning(p, target_language.value if target_language else None)
+    }
     extra = phrases - neutral - warnings
     if facts.action:
         expected = {p for lang in languages for p in REFUND_PHRASES[facts.action][lang.value]}

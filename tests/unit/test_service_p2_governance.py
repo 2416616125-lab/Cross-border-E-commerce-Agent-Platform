@@ -8,6 +8,7 @@ import pytest
 
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.domain import service_compliance as sc
+from jun_commerce.domain.service_compliance.outbound_policy import outbound_rejection
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.knowledge import (
@@ -1438,3 +1439,101 @@ def test_valid_german_fixed_lines_are_not_negative_examples(number: str) -> None
     assert sc.redact_sensitive_text(number) == ("[phone]", ("phone",))
     audit = sc.audit_service_privacy(number)
     assert audit.redacted_text == "[phone]" and not audit.shared_export_allowed
+
+
+def test_outbound_authorization_is_independent_of_detection() -> None:
+    unknown = "请把个人档案的扫描件交给我"
+    assert sc.audit_service_privacy(unknown).shared_export_allowed
+    for text in (unknown, "请提供订单编号。" + unknown, "A-2 2 Do not share your password"):
+        result = sc.audit_service_privacy(text, is_outbound_reply=True)
+        assert result.compliant and not result.prohibited_collection_requests
+        assert not result.shared_export_allowed and result.notes
+    for text in ("请提供订单编号", "请核对订单号", "请勿提供银行卡", "本店支持信用卡支付"):
+        assert sc.audit_service_privacy(text, is_outbound_reply=True).shared_export_allowed
+        assert not sc.audit_service_privacy(
+            text, is_outbound_reply=True, contains_private_agent_notes=True
+        ).shared_export_allowed
+
+
+@pytest.mark.parametrize(
+    ("language", "warning", "quantity"),
+    [
+        (sc.SupportedLanguage.ZH, "请勿提供银行卡", "数量: 2"),
+        (sc.SupportedLanguage.ZH, "请勿提供身份证、银行卡", "数量: 2"),
+        (sc.SupportedLanguage.ZH, "请勿提供身份证、银行卡和密码", "数量: 2"),
+        (sc.SupportedLanguage.DE, "Teilen Sie Ihr Passwort nicht mit", "Menge: 2"),
+        (sc.SupportedLanguage.JA, "パスワードを共有しないでください", "数量: 2"),
+        (sc.SupportedLanguage.EN, "Do not share your password and PIN", "Quantity: 2"),
+        (sc.SupportedLanguage.EN, "Do not share your PIN and password", "Quantity: 2"),
+        (sc.SupportedLanguage.EN, "Never send your PIN", "Quantity: 2"),
+        (sc.SupportedLanguage.EN, "Never provide passwords", "Quantity: 2"),
+        (sc.SupportedLanguage.EN, "Do not share passwords or PIN number and SSN", "Quantity: 2"),
+        (sc.SupportedLanguage.EN, "Do not share your password and credit card", "Quantity: 2"),
+    ],
+)
+def test_bound_warning_template(language, warning, quantity) -> None:
+    audit = sc.audit_service_privacy(warning, is_outbound_reply=True)
+    assert audit.compliant and audit.shared_export_allowed
+    anchor = sc.MultilingualFactAnchor("ABC-1", 2)
+    result = sc.render_deterministic_multilingual_reply(
+        source_reply=warning, anchor=anchor, target_language=language
+    )
+    assert result.facts_preserved and result.commitment_compliant and not result.used_fallback
+    assert result.translated_reply.splitlines()[1:] == ["SKU: ABC-1", quantity, warning]
+    assert sc.verify_multilingual_fact_preservation(
+        result.translated_reply, anchor=anchor, source_reply=warning, target_language=language
+    ) == (True, None)
+
+
+@pytest.mark.parametrize("channel", ["我们的门店", "本店", "本平台"])
+@pytest.mark.parametrize("card", ["信用卡", "银行卡"])
+def test_payment_policy_scope(channel: str, card: str) -> None:
+    policy = f"{channel}不支持{card}支付"
+    assert outbound_rejection(policy, (), ()) is None
+    assert outbound_rejection(policy + "，请提供密码", (), ()) == "privacy_violation"
+
+
+def test_privacy_only_statements() -> None:
+    for text in ("支持信用卡支付", "我们的门店支持信用卡支付", "门店不支持信用卡支付"):
+        assert sc.audit_service_privacy(text, is_outbound_reply=True).shared_export_allowed
+        assert outbound_rejection(text, (), ()) == "unsupported_draft"
+    audit = sc.audit_service_privacy("Do not share shipping", is_outbound_reply=True)
+    assert audit.compliant and not audit.shared_export_allowed
+
+
+def test_pin_word_boundaries() -> None:
+    for word in ("shipping", "shopping", "spinning", "pinpoint"):
+        audit = sc.audit_service_privacy(f"Please check {word}", is_outbound_reply=True)
+        assert audit.compliant and not audit.prohibited_collection_requests
+        assert not audit.shared_export_allowed
+    assert sc.audit_service_privacy("Please send your PIN").shared_export_allowed
+    audit = sc.audit_service_privacy("Please send your (PiN).", is_outbound_reply=True)
+    assert audit.prohibited_collection_requests == ("PIN",)
+    assert not audit.compliant and not audit.shared_export_allowed
+
+
+@pytest.mark.parametrize(
+    ("language", "warning"),
+    [
+        (sc.SupportedLanguage.EN, "Do not share your password and PIN"),
+        (sc.SupportedLanguage.EN, "Never send your PIN"),
+        (sc.SupportedLanguage.EN, "Do not share your password and credit card"),
+        (sc.SupportedLanguage.EN, "Do not share your credit card and password"),
+        (sc.SupportedLanguage.ZH, "请勿提供身份证、银行卡和密码"),
+    ],
+)
+def test_warning_translation_calls_and_slots(language, warning) -> None:
+    anchor = sc.MultilingualFactAnchor("ABC-1", 2, Money(10000, "USD"))
+    template = sc.render_deterministic_multilingual_reply(
+        source_reply=warning, anchor=anchor, target_language=language
+    ).translated_reply
+    stub = StubLLMAdapter(responses=[template, template.replace("100.00", "101.00")])
+    service = build_service_compliance_from_golden(stub)
+    for count, fallback in enumerate((False, True), 1):
+        result = service.render_multilingual_reply(
+            source_reply=warning, anchor=anchor, target_language=language
+        )
+        assert len(stub.calls) == count
+        assert warning in stub.calls[-1].messages[-1].content
+        assert result.used_fallback is fallback and result.used_llm is not fallback
+        assert result.translated_reply == template and "100.00 USD" in template
