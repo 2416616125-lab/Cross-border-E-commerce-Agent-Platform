@@ -1,0 +1,246 @@
+{
+  "as_of": "2026-01-01",
+  "horizon_days": 30,
+  "currency": "CNY",
+  "cases": {
+    "budget_insufficient": {
+      "budget_cents": 10000000,
+      "facts": [
+        {
+          "sku_key": "LOW",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 1000,
+          "gross_margin_rate": "0.45",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-LOW"
+        },
+        {
+          "sku_key": "HIGH",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-HIGH"
+        }
+      ],
+      "investigations": []
+    },
+    "sales_spike_promo": {
+      "budget_cents": 20000000,
+      "facts": [
+        {
+          "sku_key": "HIGH",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-HIGH"
+        },
+        {
+          "sku_key": "SPIKE",
+          "daily_sales": "40",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-SPIKE"
+        }
+      ],
+      "investigations": [
+        {
+          "sku_key": "SPIKE",
+          "finding": "promo_ending_soon",
+          "verified": true,
+          "evidence_source": "campaign_calendar"
+        }
+      ]
+    },
+    "sales_spike_unverified": {
+      "budget_cents": 20000000,
+      "facts": [
+        {
+          "sku_key": "HIGH",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-HIGH"
+        },
+        {
+          "sku_key": "SPIKE",
+          "daily_sales": "40",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-SPIKE"
+        }
+      ],
+      "investigations": [
+        {
+          "sku_key": "SPIKE",
+          "finding": "promo_ending_soon",
+          "verified": false,
+          "evidence_source": "campaign_calendar"
+        }
+      ]
+    },
+    "constraint_conflict": {
+      "budget_cents": 5990000,
+      "facts": [
+        {
+          "sku_key": "BOX",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 6,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-BOX"
+        },
+        {
+          "sku_key": "SMALL",
+          "daily_sales": "1",
+          "baseline_daily_sales": "1",
+          "available_qty": 25,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 5,
+          "carton_qty": 5,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-SMALL"
+        }
+      ],
+      "investigations": []
+    },
+    "constraint_infeasible": {
+      "budget_cents": 190000,
+      "facts": [
+        {
+          "sku_key": "BOX",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 15,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-BOX"
+        }
+      ],
+      "investigations": []
+    },
+    "missing_data": {
+      "budget_cents": 10000000,
+      "facts": [
+        {
+          "sku_key": "HIGH",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-HIGH"
+        },
+        {
+          "sku_key": "NO_PROFIT",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": null,
+          "gross_margin_rate": null,
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-NO_PROFIT"
+        },
+        {
+          "sku_key": "NO_LEAD",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": null,
+          "supplier_id": "SUP-NO_LEAD"
+        }
+      ],
+      "investigations": []
+    },
+    "all_missing": {
+      "budget_cents": 10000000,
+      "facts": [
+        {
+          "sku_key": "NO_PROFIT",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": null,
+          "gross_margin_rate": null,
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": 2,
+          "supplier_id": "SUP-NO_PROFIT"
+        },
+        {
+          "sku_key": "NO_LEAD",
+          "daily_sales": "20",
+          "baseline_daily_sales": "20",
+          "available_qty": 0,
+          "unit_cost_cents": 10000,
+          "unit_profit_cents": 2000,
+          "gross_margin_rate": "0.30",
+          "moq": 10,
+          "carton_qty": 10,
+          "lead_time_days": null,
+          "supplier_id": "SUP-NO_LEAD"
+        }
+      ],
+      "investigations": []
+    }
+  }
+}
+

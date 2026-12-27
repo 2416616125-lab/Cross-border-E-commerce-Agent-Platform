@@ -1,11 +1,15 @@
 """Offline checks for account navigation and workbench transports."""
 
+import json
 from collections.abc import Callable, Iterator
+from datetime import date
 from decimal import Decimal
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 
+from jun_commerce.interfaces.web import view_supply
 from jun_commerce.interfaces.web.api_client import Row, WorkbenchApiClient
 from jun_commerce.interfaces.web.app import build_navigation
 from jun_commerce.interfaces.web.charts import (
@@ -414,3 +418,60 @@ def test_login_failure_discards_backend_and_credentials(endpoint: str) -> None:
     ui.error.assert_called_once()
     message = ui.error.call_args.args[0]
     assert message and endpoint not in message and "marker" not in message and "pass" not in message
+
+
+def test_procurement_v2_transport():
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(200, json={"executed_orders": 0})
+
+    transport = httpx.MockTransport(respond)
+    with (
+        pytest.raises(ValueError),
+        WorkbenchApiClient("http://remote.test", "marker", transport=transport) as api,
+    ):
+        api.procurement_v2_plan("采购")
+    assert not calls
+    with WorkbenchApiClient("https://remote.test", "marker", transport=transport) as api:
+        result = api.procurement_v2_plan(
+            "采购",
+            scenario_id="budget_insufficient",
+            as_of=date(2026, 1, 1),
+            sku_keys=["HIGH"],
+            budget_currency="CNY",
+            profit_metric="unit_contribution_margin",
+            api_key="unused",
+        )
+    assert result == {"executed_orders": 0} and len(calls) == 1
+    request = calls[0]
+    assert (
+        request.method == "POST"
+        and str(request.url) == "https://remote.test/api/v1/procurement/v2/plan"
+    )
+    assert (
+        request.headers["Authorization"] == "Bearer marker" and "X-API-Key" not in request.headers
+    )
+    assert json.loads(request.content) == {
+        "query": "采购",
+        "scenario_id": "budget_insufficient",
+        "as_of": "2026-01-01",
+        "sku_keys": ["HIGH"],
+        "budget_currency": "CNY",
+        "profit_metric": "unit_contribution_margin",
+    }
+
+
+@pytest.mark.parametrize("grant", ["supply_chain:plan", "supply_chain:buy", "supply_chain:view"])
+def test_procurement_v2_tab(grant):
+    with patch.object(view_supply, "st") as ui:
+        ui.tabs.side_effect = lambda titles: [MagicMock() for _ in titles]
+        ui.form_submit_button.return_value = False
+        ui.button.return_value = False
+        ui.columns.return_value = (MagicMock(), MagicMock())
+        with patch.object(view_supply, "operation", return_value=None):
+            view_supply.supply(MagicMock(), {grant})
+    visible = grant == "supply_chain:plan"
+    assert ("V2 智能采购规划" in ui.tabs.call_args.args[0]) == visible
+    assert ui.text_area.called == visible

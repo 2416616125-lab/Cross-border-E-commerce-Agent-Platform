@@ -9,6 +9,7 @@ from threading import BoundedSemaphore
 from jun_commerce.application.account_service import AccountService
 from jun_commerce.application.ads_operations_service import AdsOperationsService
 from jun_commerce.application.checkpoint import InMemoryCheckpointStore
+from jun_commerce.application.procurement_v2_service import ProcurementV2Service
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.application.profit_reconciliation_service import ProfitReconciliationService
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
@@ -44,6 +45,7 @@ from jun_commerce.infrastructure.repositories.ads_operations_golden import (
     load_ad_traffic_cases,
     load_ads_p1_cases,
 )
+from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
 from jun_commerce.infrastructure.repositories.profit_reconciliation_golden import (
     build_profit_service_from_golden,
 )
@@ -132,6 +134,7 @@ class AppContainer:
     tool_registry: ToolRegistry
     control_plane: ControlPlane
     product_research_service: ProductResearchService
+    procurement_v2_service: ProcurementV2Service
     supply_chain_service: SupplyChainService
     profit_service: ProfitReconciliationService
     ads_service: AdsOperationsService
@@ -162,6 +165,20 @@ class AppContainer:
 
 
 DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
+
+
+def build_procurement_v2_service_from_golden(llm: LLMPort | None = None) -> ProcurementV2Service:
+    cases = load_procurement_v2_cases()
+    default = cases["budget_insufficient"]
+    cases.update(
+        constraint_conflict_replan=cases["constraint_conflict"],
+        constraint_conflict_infeasible=cases["constraint_infeasible"],
+        missing_data_mixed=cases["missing_data"],
+        missing_data_all=cases["all_missing"],
+    )
+    return ProcurementV2Service(
+        default.port, llm=llm, golden_cases=cases, default_as_of=default.as_of
+    )
 
 
 def build_default_container(
@@ -278,6 +295,7 @@ def build_default_container(
             cache=ResearchTTLCache(ttl_seconds=settings.cache_ttl_hours * 3600),
             target_profit_margin=settings.default_target_profit_margin,
         ),
+        procurement_v2_service=build_procurement_v2_service_from_golden(llm),
         supply_chain_service=supply,
         profit_service=build_profit_service_from_golden(),
         ads_service=ads[DEFAULT_ADS_CASE].service,

@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
+from jun_commerce.application.procurement_v2_service import UnknownProcurementScenarioError
 from jun_commerce.config import get_settings
 from jun_commerce.domain.ads_operations import (
     AdDimension,
@@ -153,6 +154,7 @@ _ROUTE_POLICIES = {
     ("POST", "/api/v1/supply-chain/autonomy"): "configure_policy",
     ("POST", "/api/v1/supply-chain/policies/rollback"): "configure_policy",
     ("POST", "/api/v1/supply-chain/policies/replay"): "replay",
+    ("POST", "/api/v1/procurement/v2/plan"): "procurement_v2_plan",
     ("POST", "/api/v1/supply-chain/audit-dashboard"): "supply_chain_read",
     ("POST", "/api/v1/supply-chain/explain"): "supply_chain_read",
     ("POST", "/api/v1/supply-chain/runs"): "run",
@@ -190,6 +192,7 @@ _ROUTE_POLICIES = {
 }
 
 _LEGACY_ROLES = {
+    "procurement_v2_plan": {Role.PLANNER, Role.ADMIN},
     "product-research": {Role.PLANNER, Role.BUYER, Role.ADS_OPERATOR, Role.FINANCE, Role.ADMIN},
     "profit": {Role.FINANCE, Role.APPROVER_FINANCE, Role.ADMIN},
     "ads": {Role.ADS_OPERATOR, Role.PLANNER, Role.ADMIN},
@@ -220,6 +223,9 @@ def _authorize_business(
     elif policy in {"configure_policy", "replay"}:
         require_account_type(account, AccountType.MAINTAINER)
         return Role.ADMIN
+    elif policy == "procurement_v2_plan":
+        require_feature(account, FeatureCode.SUPPLY_CHAIN_PLAN)
+        return Role.PLANNER
     elif policy == "supply_chain_read":
         require_feature(account, FeatureCode.SUPPLY_CHAIN_VIEW)
         return Role.VIEWER
@@ -652,6 +658,20 @@ def create_app(
             existing_draft=case.service.draft_repo.get_by_idempotency_key(draft_key),
         )
         return service.explain_decision(decision, actor_role=role)
+
+    @api.post("/api/v1/procurement/v2/plan")
+    def procurement_v2_plan(body: s.ProcurementV2PlanRequest) -> object:
+        try:
+            result = c.procurement_v2_service.plan(**body.model_dump())
+        except UnknownProcurementScenarioError as exc:
+            raise HTTPException(404, "Unknown procurement scenario") from exc
+        if any(
+            issue.code == "currency_mismatch"
+            for plan in result.plans
+            for issue in plan.validation_issues
+        ):
+            raise HTTPException(422, "Budget currency requires a matching exchange rate")
+        return _json_value(result)
 
     @api.post("/api/v1/supply-chain/runs")
     def start_run(

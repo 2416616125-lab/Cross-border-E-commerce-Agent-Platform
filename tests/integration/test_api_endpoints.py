@@ -9,7 +9,7 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from threading import Barrier, Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.encoders import jsonable_encoder
@@ -2640,3 +2640,529 @@ def test_pin_collection_api(client: TestClient, headers, text, requests):
     assert audit["prohibited_collection_requests"] == requests
     assert audit["compliant"] is (not requests)
     assert audit["shared_export_allowed"] is (not requests)
+
+
+V2_PLAN = "/api/v1/procurement/v2/plan"
+
+
+def _v2_plan(client, scenario, budget):
+    response = client.post(
+        V2_PLAN,
+        headers=PLANNER,
+        json={"query": f"未来30天 预算{budget}元 高利润 单位贡献利润", "scenario_id": scenario},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["executed_orders"] == 0
+    assert result["goal"]["budget_limit"] == {"currency": "CNY", "cents": budget * 100}
+    for plan in result["plans"]:
+        cost = plan["total_cost"]["cents"]
+        assert sum(line["line_cost"]["cents"] for line in plan["lines"]) == cost
+        assert cost <= budget * 100
+        assert plan["remaining_budget"]["cents"] == budget * 100 - cost
+    return result
+
+
+def _recommended(result):
+    assert result["status"] == "planned"
+    plan = next(p for p in result["plans"] if p["plan_id"] == result["recommended_plan_id"])
+    assert plan["validation_passed"]
+    return plan
+
+
+@pytest.mark.parametrize(
+    ("scenario", "proposal", "rule", "winner"),
+    [
+        ("sales_spike_unverified", 2_000_000, 1_920_000, "proposed"),
+        ("budget_insufficient", 1_440_000, 1_520_000, "balanced_risk"),
+    ],
+)
+def test_procurement_v2_simulated_recommendation(client, scenario, proposal, rule, winner):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    goal = {
+        "horizon_days": 30,
+        "budget_limit": 100000,
+        "budget_currency": "CNY",
+        "priority": "balanced",
+        "profit_metric": "unit_contribution_margin",
+    }
+    spy = StubLLMAdapter(responses=[json.dumps(goal), '{"allocations":{"S0":560,"S1":440}}'])
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        spy
+    )
+    result = _procurement_result(client, "30天 采购预算10万元 单位贡献利润", scenario_id=scenario)
+    assert len(spy.calls) == 2
+    assert result["goal"]["priority"] == "balanced"
+    options = {p["name"]: p for p in result["plans"]}
+    assert options["proposed"]["total_protected_profit"]["cents"] == proposal
+    assert options["balanced_risk"]["total_protected_profit"]["cents"] == rule
+    assert _recommended(result)["name"] == winner
+    assert result["recommended_plan_id"] in result["recommendation_reason"]
+
+
+def test_procurement_v2_low_risk_compares_post_purchase_stockouts(client):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    goal = {
+        "horizon_days": 30,
+        "budget_limit": 59000,
+        "budget_currency": "CNY",
+        "priority": "low_stockout_risk",
+        "profit_metric": "unit_contribution_margin",
+    }
+    spy = StubLLMAdapter(responses=[json.dumps(goal), '{"allocations":{"S0":570,"S1":10}}'])
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        spy
+    )
+    result = _procurement_result(
+        client, "30天 采购预算59000元 低缺货风险 单位贡献利润", scenario_id="constraint_conflict"
+    )
+    assert len(spy.calls) == 2
+    assert result["goal"]["priority"] == "low_stockout_risk"
+    assert _recommended(result)["name"] == "proposed"
+    options = {p["name"]: p for p in result["plans"]}
+    for name, cost, profit, stockouts in (
+        ("proposed", 5_800_000, 1_130_000, 1),
+        ("balanced_risk", 5_900_000, 1_120_000, 2),
+    ):
+        plan = options[name]
+        lines = {line["sku_key"]: line for line in plan["lines"]}
+        assert lines["BOX"]["estimated_stockout_date"] == "2026-01-01"
+        expected = None if name == "proposed" else "2026-01-25"
+        assert lines["SMALL"]["estimated_stockout_date"] == expected
+        assert plan["total_cost"]["cents"] == cost
+        assert plan["total_protected_profit"]["cents"] == profit
+        comparison = (
+            f"{plan['plan_id']}: cost {cost}, protected profit {profit}, stockout SKUs {stockouts}"
+        )
+        assert comparison in result["recommendation_reason"]
+
+
+@pytest.mark.parametrize(
+    ("phrase", "priority", "expected_status"),
+    [
+        ("低缺货风险 ", None, "needs_clarification"),
+        ("低缺货风险 ", "high_profit", "needs_clarification"),
+        ("", "high_profit", "needs_clarification"),
+        ("低缺货风险 ", "low_stockout_risk", "planned"),
+    ],
+)
+def test_procurement_v2_priority_before_allocation(client, phrase, priority, expected_status):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    goal = {
+        "horizon_days": 30,
+        "budget_limit": 100000,
+        "budget_currency": "CNY",
+        "priority": priority,
+        "profit_metric": "unit_contribution_margin",
+    }
+    spy = StubLLMAdapter(responses=[json.dumps(goal), '{"allocations":{"S0":560,"S1":430}}'])
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        spy
+    )
+    result = _procurement_result(
+        client, f"30天 采购预算100000元 {phrase}单位贡献利润", scenario_id="budget_insufficient"
+    )
+    assert result["status"] == expected_status
+    if expected_status == "needs_clarification":
+        assert len(spy.calls) == 1
+        assert result["goal"]["clarification_needed"]
+        assert result["goal"]["budget_limit"] is None
+        assert not result["plans"]
+        return
+    assert len(spy.calls) == 2
+    assert result["goal"]["priority"] == "low_stockout_risk"
+    plan = _recommended(result)
+    assert plan["name"] == "proposed"
+    assert plan["total_cost"]["cents"] == 9_900_000
+    assert (
+        f"{plan['plan_id']}: cost 9900000, protected profit 1420000, "
+        "stockout SKUs 2, unmet demand 210"
+    ) in result["recommendation_reason"]
+
+
+def test_procurement_v2_low_risk_discounts_unsellable_excess(client):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    goal = {
+        "horizon_days": 30,
+        "budget_limit": 100000,
+        "budget_currency": "CNY",
+        "priority": "low_stockout_risk",
+        "profit_metric": "unit_contribution_margin",
+    }
+    spy = StubLLMAdapter(responses=[json.dumps(goal), '{"allocations":{"S0":420,"S1":570}}'])
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        spy
+    )
+    result = _procurement_result(
+        client, "30天 采购预算100000元 低缺货风险 单位贡献利润", scenario_id="budget_insufficient"
+    )
+    assert len(spy.calls) == 2
+    assert result["goal"]["priority"] == "low_stockout_risk"
+    options = {p["name"]: p for p in result["plans"]}
+    assert result["recommended_plan_id"] == options["proposed"]["plan_id"]
+    assert "fewest stockout SKUs, least unmet demand" in result["recommendation_reason"]
+    for name, low, high, cost, profit, unmet in (
+        ("proposed", 420, 570, 9_900_000, 1_540_000, 220),
+        ("balanced_risk", 400, 600, 10_000_000, 1_520_000, 240),
+    ):
+        plan = options[name]
+        assert {line["sku_key"]: line["order_qty"] for line in plan["lines"]} == {
+            "LOW": low,
+            "HIGH": high,
+        }
+        assert plan["total_cost"]["cents"] == cost
+        assert plan["total_protected_profit"]["cents"] == profit
+        assert (
+            f"{plan['plan_id']}: cost {cost}, protected profit {profit}, "
+            f"stockout SKUs 2, unmet demand {unmet}"
+        ) in result["recommendation_reason"]
+
+
+def test_procurement_v2_budget(client):
+    result = _v2_plan(client, "budget_insufficient", 100000)
+    assert not result["investigations"] and len(result["plans"]) == 2
+    plan = _recommended(result)
+    assert [(line["sku_key"], line["order_qty"]) for line in plan["lines"]] == [
+        ("HIGH", 600),
+        ("LOW", 400),
+    ]
+    assert plan["lines"][1]["deferred_qty"] == 200 and plan["lines"][1]["deferred_risk"]
+
+
+def test_procurement_v2_spike(client):
+    result = _v2_plan(client, "sales_spike_promo", 200000)
+    assert [(i["sku_key"], i["verified"]) for i in result["investigations"]] == [("SPIKE", True)]
+    assert {p["assumption_name"]: p["total_cost"]["cents"] for p in result["plans"]} == {
+        "recent_continuation": 18000000,
+        "post_promo_reversion": 12000000,
+    }
+    assert _recommended(result)["assumption_name"] == "post_promo_reversion"
+    assert "Verified promotion" in result["recommendation_reason"]
+
+
+def test_procurement_v2_constraints(client):
+    plan = _recommended(_v2_plan(client, "constraint_conflict_replan", 59900))
+    assert plan["replan_rounds"] == 1 and plan["total_cost"]["cents"] == 5950000
+    assert {i["code"] for i in plan["validation_issues"]} == {"carton_violation", "budget_exceeded"}
+    result = _v2_plan(client, "constraint_conflict_infeasible", 1900)
+    assert result["status"] == "infeasible" and result["recommended_plan_id"] is None
+    assert all(not p["lines"] and not p["validation_passed"] for p in result["plans"])
+    assert "minimum_batch_unaffordable" in {
+        i["code"] for i in result["plans"][0]["validation_issues"]
+    }
+
+
+@pytest.mark.parametrize("scenario", ["missing_data_mixed", "missing_data_all"])
+def test_procurement_v2_missing_data(client, scenario):
+    result = _v2_plan(client, scenario, 100000)
+    assert result["affected_missing_skus"] == ["NO_PROFIT", "NO_LEAD"]
+    assert "unit_profit" in result["missing_data_details"][0]
+    assert "lead_time_days" in result["missing_data_details"][1]
+    if scenario == "missing_data_all":
+        assert result["status"] == "incomplete_data" and not result["plans"]
+        assert result["recommended_plan_id"] is None
+    else:
+        assert [line["sku_key"] for line in _recommended(result)["lines"]] == ["HIGH"]
+
+
+def test_procurement_v2_clarification(client):
+    body = {"query": "未来30天 预算10万 高利润"}
+    response = client.post(V2_PLAN, headers=PLANNER, json=body)
+    assert response.status_code == 200
+    result = response.json()
+    assert (
+        result["status"] == "needs_clarification"
+        and len(result["goal"]["clarification_questions"]) == 2
+    )
+    assert result["executed_orders"] == 0 and not result["plans"]
+    body.update(budget_currency="CNY", profit_metric="unit_contribution_margin")
+    confirmed = client.post(V2_PLAN, headers=PLANNER, json=body)
+    assert confirmed.status_code == 200
+    assert _recommended(confirmed.json())["total_cost"]["cents"] == 10000000
+
+
+@pytest.mark.parametrize(
+    ("fields", "status"), [({"scenario_id": "unknown"}, 404), ({"profit_metric": "invented"}, 422)]
+)
+def test_procurement_v2_errors(client, fields, status):
+    response = client.post(
+        V2_PLAN, headers=PLANNER, json={"query": "未来30天 预算10万元 毛利率", **fields}
+    )
+    assert response.status_code == status
+
+
+def _procurement_result(client, query, **fields):
+    response = client.post(V2_PLAN, headers=PLANNER, json={"query": query, **fields})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["executed_orders"] == 0
+    return result
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "30天 上月 采购预算10万元 单位贡献利润",
+        "30天 物流 预算10万元 单位贡献利润",
+        "30天 采购预算10万元，尚未确定 单位贡献利润",
+    ],
+)
+def test_procurement_v2_unverified_context(client, query):
+    result = _procurement_result(client, query)
+    assert result["goal"]["raw_request"] == "[redacted_unverified_input]"
+    assert result["goal"]["clarification_needed"]
+    assert result["status"] == "needs_clarification" and not result["plans"]
+
+
+@pytest.mark.parametrize(
+    ("query", "currency"),
+    [
+        ("30天 采购预算10万元左右 单位贡献利润", None),
+        ("30天 预算10万左右 单位贡献利润", "CNY"),
+    ],
+)
+@pytest.mark.parametrize("path", ["offline", "empty", "exception", "matching"])
+def test_procurement_v2_approximate_budget(client, query, currency, path):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    goal = {
+        "horizon_days": 30,
+        "budget_limit": 100000,
+        "budget_currency": "CNY",
+        "profit_metric": "unit_contribution_margin",
+        "priority": "balanced",
+    }
+    model = None if path == "offline" else Mock(spec=["generate_json"])
+    if model is not None:
+        model.generate_json.return_value = json.dumps(goal) if path == "matching" else ""
+        if path == "exception":
+            model.generate_json.side_effect = RuntimeError
+    service = build_procurement_v2_service_from_golden(model)
+    client.app.state.container.procurement_v2_service = service
+    result = _procurement_result(client, query, budget_currency=currency)
+    assert result["status"] == "needs_clarification" and not result["plans"]
+    assert result["goal"]["budget_limit"] is None
+    if model is not None:
+        model.generate_json.assert_not_called()
+
+
+@pytest.mark.parametrize("phrase", ["预算10万元", "预算10万人民币", "本次采购预算10万元"])
+def test_procurement_v2_grounded_budget(client, phrase):
+    result = _procurement_result(client, f"30天 {phrase} 单位贡献利润")
+    assert not result["goal"]["clarification_needed"]
+    assert result["goal"]["budget_limit"] == {"currency": "CNY", "cents": 10000000}
+    assert result["status"] == "planned"
+
+
+def test_procurement_v2_usd_requires_fx(client):
+    from decimal import Decimal
+
+    from jun_commerce.application.procurement_v2_service import ProcurementV2Service
+    from jun_commerce.domain.shared.fx import ExchangeRate
+    from jun_commerce.infrastructure.repositories.procurement_v2_golden import (
+        load_procurement_v2_cases,
+    )
+
+    query = "30天 预算10000 USD 单位贡献利润"
+    response = client.post(V2_PLAN, headers=PLANNER, json={"query": query})
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Budget currency requires a matching exchange rate"
+    case = load_procurement_v2_cases()["budget_insufficient"]
+    client.app.state.container.procurement_v2_service = ProcurementV2Service(
+        case.port,
+        default_as_of=case.as_of,
+        default_fx=ExchangeRate(Decimal("7"), case.as_of, "fixture"),
+    )
+    result = _procurement_result(client, query)
+    assert result["goal"]["budget_limit"] == {"currency": "USD", "cents": 1000000}
+    assert result["status"] == "planned"
+
+
+def test_procurement_v2_profit_metric(client):
+    query = "30天 预算10万元 高利润"
+    for metric, first in (("unit_contribution_margin", "HIGH"), ("gross_margin_rate", "LOW")):
+        result = _procurement_result(client, query, profit_metric=metric)
+        option = _recommended(result)
+        assert option["lines"][0]["sku_key"] == first and option["lines"][0]["order_qty"] == 600
+        assert metric in result["recommendation_reason"] and metric in option["tradeoff_note"]
+    missing = _procurement_result(
+        client,
+        query,
+        profit_metric="gross_margin_rate",
+        scenario_id="missing_data_mixed",
+        sku_keys=["NO_PROFIT"],
+    )
+    assert missing["status"] == "incomplete_data" and missing["affected_missing_skus"] == [
+        "NO_PROFIT"
+    ]
+    assert "gross_margin_rate" in missing["missing_data_details"][0]
+
+
+@pytest.mark.parametrize("keys", [["HIGH", "UNKNOWN"], ["UNKNOWN"]])
+def test_procurement_v2_requested_snapshot(client, keys):
+    result = _procurement_result(client, "30天 预算10万元 单位贡献利润", sku_keys=keys)
+    assert result["affected_missing_skus"] == ["UNKNOWN"]
+    assert "UNKNOWN" in result["missing_data_details"][0]
+    if "HIGH" in keys:
+        assert [line["sku_key"] for line in _recommended(result)["lines"]] == ["HIGH"]
+    else:
+        assert result["status"] == "incomplete_data" and not result["plans"]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "销售额10万元",
+        "预算10万新加坡元",
+        "预算10万欧元",
+        "销量10万件 人民币",
+        "广告预算10万元，采购预算待定",
+        "物流预算10万元",
+        "上月采购预算10万元，本月采购预算未定",
+        "预算10万元，采购预算待定",
+        "本次预算10万元 本期采购预算20万元",
+    ],
+)
+def test_procurement_v2_unbound_budget(client, phrase):
+    result = _procurement_result(client, f"30天 {phrase} 单位贡献利润")
+    assert result["status"] == "needs_clarification" and not result["plans"]
+    assert result["goal"]["budget_limit"] is None
+    assert result["goal"]["budget_currency"] is None
+    assert result["executed_orders"] == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "cents"),
+    [
+        (
+            "帮我检查未来 30 天的库存风险，采购预算控制在 10 万人民币以内，"
+            "优先保障高利润商品，单位贡献利润，给我一个采购方案。",
+            10000000,
+        ),
+        ("未来30天 预算1900元 单位贡献利润", 190000),
+    ],
+)
+def test_procurement_v2_labeled_budget_with_limit(client, query, cents):
+    result = _procurement_result(client, query)
+    assert result["status"] == "planned"
+    assert result["goal"]["budget_limit"] == {"currency": "CNY", "cents": cents}
+
+
+@pytest.mark.parametrize(
+    ("suffix", "explicit", "expected"),
+    [
+        (" UNIT_CONTRIBUTION_MARGIN", "unit_contribution_margin", "unit_contribution_margin"),
+        (" 单位贡献利润", "gross_margin_rate", None),
+        (" 单位贡献利润", None, "unit_contribution_margin"),
+        ("", "gross_margin_rate", "gross_margin_rate"),
+        (" 单位贡献利润", "unit_contribution_margin", "unit_contribution_margin"),
+    ],
+)
+def test_procurement_v2_metric_agreement(client, suffix, explicit, expected):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    query = "30天 采购预算100000元 高利润" + suffix
+    model = Mock(spec=["generate_json"])
+    model.generate_json.side_effect = [
+        {
+            "horizon_days": 30,
+            "budget_limit": 100000,
+            "budget_currency": "CNY",
+            "priority": "high_profit",
+            "profit_metric": "unit_contribution_margin" if suffix else None,
+        },
+        {},
+    ]
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        model
+    )
+    fields = {"profit_metric": explicit} if explicit else {}
+    result = _procurement_result(client, query, scenario_id="budget_insufficient", **fields)
+    assert model.generate_json.call_count == (1 if expected is None else 2)
+    assert query in model.generate_json.call_args_list[0].args[0]
+    assert result["goal"]["profit_metric"] == expected
+    if expected is None:
+        assert result["status"] == "needs_clarification" and not result["plans"]
+        assert result["goal"]["clarification_needed"] and result["goal"]["budget_limit"] is None
+    else:
+        assert result["status"] == "planned"
+        if expected == "unit_contribution_margin":
+            assert _recommended(result)["total_protected_profit"]["cents"] == 1_520_000
+
+
+@pytest.mark.parametrize(
+    ("token", "conflicting"),
+    [
+        ("UNIT_CONTRIBUTION_MARGIN", "gross_margin_rate"),
+        ("Gross_Margin_Rate", "unit_contribution_margin"),
+    ],
+)
+@pytest.mark.parametrize("path", ["offline", "empty", "exception", "null_metric"])
+def test_procurement_v2_metric_case_conflict(client, token, conflicting, path):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    query = f"30天 采购预算100000元 高利润 {token}"
+    model = None
+    if path != "offline":
+        model = Mock(spec=["generate_json"])
+        response = {
+            "horizon_days": 30,
+            "budget_limit": 100000,
+            "budget_currency": "CNY",
+            "priority": "high_profit",
+            "profit_metric": None,
+        }
+        model.generate_json.side_effect = [
+            {"empty": "", "exception": RuntimeError(), "null_metric": response}[path]
+        ]
+    service = build_procurement_v2_service_from_golden(model)
+    client.app.state.container.procurement_v2_service = service
+    with patch.object(service, "_proposal") as proposal:
+        result = _procurement_result(client, query, profit_metric=conflicting)
+    proposal.assert_not_called()
+    if model is not None:
+        model.generate_json.assert_called_once()
+        assert query in model.generate_json.call_args.args[0]
+    assert result["status"] == "needs_clarification" and not result["plans"]
+    assert result["goal"]["profit_metric"] is None
+    assert result["goal"]["budget_limit"] is None
+
+
+@pytest.mark.parametrize("path", ["offline", "empty", "exception", "matching"])
+def test_procurement_v2_conflicting_horizons(client, path):
+    from jun_commerce.interfaces.api.deps import build_procurement_v2_service_from_golden
+
+    model = None if path == "offline" else Mock(spec=["generate_json"])
+    if model is not None:
+        matching = {
+            "horizon_days": 30,
+            "budget_limit": 100000,
+            "budget_currency": "CNY",
+            "priority": "high_profit",
+            "profit_metric": "unit_contribution_margin",
+        }
+        model.generate_json.side_effect = [
+            {"empty": "", "exception": RuntimeError(), "matching": matching}[path]
+        ]
+    service = build_procurement_v2_service_from_golden(model)
+    client.app.state.container.procurement_v2_service = service
+    query = "30天.7天 采购预算100000元 高利润 单位贡献利润"
+    with patch.object(service, "_proposal") as proposal:
+        result = _procurement_result(client, query)
+    proposal.assert_not_called()
+    if model is not None:
+        model.generate_json.assert_called_once()
+    assert result["status"] == "needs_clarification" and not result["plans"]
+    assert result["goal"]["horizon_days"] is None
+    assert result["goal"]["budget_limit"] is None
+
+
+@pytest.mark.parametrize(("horizon", "days"), [("30天.30天", 30), ("7天", 7)])
+def test_procurement_v2_consistent_horizons(client, horizon, days):
+    result = _procurement_result(client, f"{horizon} 采购预算100000元 高利润 单位贡献利润")
+    assert result["status"] == "planned" and result["plans"]
+    assert result["goal"]["horizon_days"] == days

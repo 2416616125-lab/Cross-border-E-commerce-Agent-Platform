@@ -1,0 +1,366 @@
+"""FR-092–095: authorization, read-only planning and untrusted model output."""
+
+import json
+from unittest.mock import Mock, patch
+
+import pytest
+from fastapi.encoders import jsonable_encoder
+from fastapi.testclient import TestClient
+
+from jun_commerce.domain.shared.control_plane import Role
+from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
+from jun_commerce.interfaces.api.app import create_app
+from jun_commerce.interfaces.api.deps import (
+    build_default_container,
+    build_procurement_v2_service_from_golden,
+)
+
+PATH = "/api/v1/procurement/v2/plan"
+QUERY = "未来30天 预算10万元 高利润 单位贡献利润"
+GOAL = dict(
+    horizon_days=30,
+    budget_limit=100000,
+    budget_currency="CNY",
+    priority="high_profit",
+    profit_metric="unit_contribution_margin",
+)
+
+
+@pytest.fixture
+def client():
+    container = build_default_container()
+    container.api_key_resolver = InMemoryApiKeyRoleResolver({role.value: role for role in Role})
+    with TestClient(create_app(container)) as api:
+        yield api
+
+
+def _login(client, name):
+    response = client.post(
+        "/api/v1/auth/login", json={"username": name, "password": name + "-demo"}
+    )
+    assert response.status_code == 200
+    return {"Authorization": "Bearer " + response.json()["access_token"]}
+
+
+def _post(client, headers, **fields):
+    container = client.app.state.container
+    plane = container.control_plane
+    erp = container.supply_chain_service.erp_port
+
+    def counts():
+        return len(plane.ledger), len(plane._approvals), len(erp._confirmed)
+
+    before = counts()
+    with patch.object(erp, "create_purchase_order", wraps=erp.create_purchase_order) as create:
+        response = client.post(PATH, headers=headers, json={"query": QUERY, **fields})
+    create.assert_not_called()
+    assert counts() == before
+    if response.status_code == 200:
+        assert response.json()["executed_orders"] == 0
+    else:
+        assert "executed_orders" not in response.json()
+        assert "plans" not in response.json()
+    return response
+
+
+def test_anonymous(client):
+    assert _post(client, {}).status_code == 401
+
+
+@pytest.mark.parametrize("role", list(Role))
+def test_legacy_roles(client, role):
+    expected = 200 if role in (Role.PLANNER, Role.ADMIN) else 403
+    assert _post(client, {"X-API-Key": role.value}).status_code == expected
+
+
+@pytest.mark.parametrize("name", ["admin", "maintainer"])
+def test_management_accounts(client, name):
+    assert _post(client, _login(client, name)).status_code == 403
+
+
+@pytest.mark.parametrize(
+    "feature",
+    [
+        "supply_chain:plan",
+        "supply_chain:buy",
+        "supply_chain:view",
+        "profit:reconcile",
+        "ads:operate",
+        "service:support",
+    ],
+)
+def test_single_feature_and_revocation(client, feature):
+    created = client.post(
+        "/api/v1/admin/accounts",
+        headers=_login(client, "admin"),
+        json={
+            "username": "v2_staff",
+            "display_name": "V2 Staff",
+            "password": "v2_staff-demo",
+            "granted_features": [feature],
+        },
+    )
+    assert created.status_code == 200
+    assert created.json()["granted_features"] == [feature]
+    headers = _login(client, "v2_staff")
+    expected = 200 if feature == "supply_chain:plan" else 403
+    assert _post(client, headers).status_code == expected
+    assert client.post("/api/v1/auth/logout", headers=headers).status_code == 200
+    assert _post(client, headers).status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("fields", "code", "status"),
+    [
+        ({}, 200, "planned"),
+        ({"query": "未来30天"}, 200, "needs_clarification"),
+        (
+            {
+                "query": "未来30天 预算1900元 单位贡献利润",
+                "scenario_id": "constraint_conflict_infeasible",
+            },
+            200,
+            "infeasible",
+        ),
+        ({"scenario_id": "unknown"}, 404, None),
+        ({"profit_metric": "invalid"}, 422, None),
+        ({"budget_currency": "USD"}, 200, "needs_clarification"),
+        (
+            {"query": "未来30天 预算10000 USD 单位贡献利润", "budget_currency": "USD"},
+            422,
+            None,
+        ),
+    ],
+)
+def test_planning_never_writes(client, fields, code, status):
+    response = _post(client, {"X-API-Key": "planner"}, **fields)
+    assert response.status_code == code
+    if status:
+        assert response.json()["status"] == status
+
+
+def test_redaction_across_goal_and_allocation():
+    spy = StubLLMAdapter(responses=[json.dumps(GOAL), '{"allocations":{"S0":100}}'])
+    service = build_procurement_v2_service_from_golden(spy)
+    email, phone = "buyer.test@example.com", "13812345678"
+    result = service.plan(f"{QUERY} 邮箱 {email} 电话 {phone}")
+    assert len(spy.calls) == 2
+    for call in spy.calls:
+        prompt = "".join(message.content for message in call.messages)
+        assert prompt and email not in prompt and phone not in prompt
+    assert result.status == "planned" and result.executed_orders == 0
+    response = json.dumps(jsonable_encoder(result), ensure_ascii=False)
+    assert email not in response and phone not in response
+
+
+@pytest.mark.parametrize(
+    ("qty", "issue"),
+    [
+        (1100, "budget_exceeded"),
+        (101, "carton_violation"),
+        (5, "moq_violation"),
+        (True, None),
+        ("100", None),
+        (-10, None),
+    ],
+)
+def test_invalid_proposal(client, qty, issue):
+    spy = StubLLMAdapter(responses=[json.dumps(GOAL), json.dumps({"allocations": {"S0": qty}})])
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        spy
+    )
+    response = _post(client, {"X-API-Key": "planner"})
+    assert len(spy.calls) == 2
+    assert response.status_code == 200
+    data = response.json()
+    assert data["status"] == "planned" and data["recommended_plan_id"]
+    proposed = [p for p in data["plans"] if p["name"] == "proposed"]
+    if issue:
+        assert len(proposed) == 1 and proposed[0]["replan_rounds"] > 0
+        assert issue in {i["code"] for i in proposed[0]["validation_issues"]}
+    else:
+        assert not proposed
+    for plan in data["plans"]:
+        assert plan["validation_passed"] and plan["lines"]
+        total = sum(line["order_qty"] * 10000 for line in plan["lines"])
+        assert total == plan["total_cost"]["cents"] <= 10000000
+        assert plan["remaining_budget"]["cents"] == 10000000 - total
+        for line in plan["lines"]:
+            assert line["order_qty"] >= 10 and line["order_qty"] % 10 == 0
+
+
+def test_fabricated_budget_requires_confirmation():
+    spy = StubLLMAdapter(responses=[json.dumps({**GOAL, "budget_limit": 999999})])
+    result = build_procurement_v2_service_from_golden(spy).plan(QUERY)
+    assert len(spy.calls) == 1
+    assert result.status == "needs_clarification" and result.goal.budget_limit is None
+    assert not result.plans and result.recommended_plan_id is None and result.executed_orders == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "status"), [(QUERY, "planned"), ("30天 预算10万", "needs_clarification")]
+)
+def test_redacted_goal_in_api_response(client, query, status):
+    email, phone = "buyer.test@example.com", "13812345678"
+    response = _post(client, {"X-API-Key": "planner"}, query=f"{query} 邮箱 {email} 电话 {phone}")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["status"] == status and result["executed_orders"] == 0
+    for value in (email, phone):
+        assert value not in result["goal"]["raw_request"]
+        assert value not in json.dumps(result, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected_calls"),
+    [
+        ("销售额10万元", 0),
+        ("预算10万新加坡元", 0),
+        ("预算10万欧元", 0),
+        ("销量10万件 人民币", 0),
+        ("广告预算10万元，采购预算待定", 0),
+        ("物流预算10万元", 0),
+        ("上月采购预算10万元，本月采购预算未定", 0),
+        ("预算10万元，采购预算待定", 0),
+        ("本次预算10万元 本期采购预算20万元", 1),
+    ],
+)
+def test_unbound_budget_stops_before_allocation(client, phrase, expected_calls):
+    spy = StubLLMAdapter(responses=[json.dumps(GOAL)])
+    client.app.state.container.procurement_v2_service = build_procurement_v2_service_from_golden(
+        spy
+    )
+    response = _post(client, {"X-API-Key": "planner"}, query=f"30天 {phrase} 单位贡献利润")
+    assert response.status_code == 200
+    result = response.json()
+    assert len(spy.calls) == expected_calls
+    if spy.calls:
+        assert "Extract JSON" in spy.calls[0].messages[0].content
+    assert result["status"] == "needs_clarification" and not result["plans"]
+    assert result["executed_orders"] == 0
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "30天 上月 采购预算10万元 单位贡献利润",
+        "30天 物流 预算10万元 单位贡献利润",
+        "30天 采购预算10万元，尚未确定 单位贡献利润",
+    ],
+)
+@pytest.mark.parametrize("reply", ["", "{}", json.dumps({**GOAL, "priority": "balanced"})])
+def test_unverified_context_stops_before_extraction(query, reply):
+    spy = StubLLMAdapter(responses=[reply])
+    result = build_procurement_v2_service_from_golden(spy).plan(query)
+    assert len(spy.calls) == 0
+    assert result.goal.raw_request == "[redacted_unverified_input]"
+    assert result.status == "needs_clarification" and not result.plans
+    assert result.executed_orders == 0
+
+
+@pytest.mark.parametrize(
+    ("suffix", "private_fragment"),
+    [
+        ('邮箱 "john doe"@example.com', "john doe"),
+        ("邮箱 user@测试.中国", "user@测试.中国"),
+        ("123 Sunset Boulevard", "Sunset Boulevard"),
+    ],
+)
+@pytest.mark.parametrize("path", ["offline", "empty", "exception", "matching"])
+def test_unverified_input_never_exported(client, suffix, private_fragment, path):
+    query = f"30天 采购预算10万元 单位贡献利润 {suffix}"
+    spy = StubLLMAdapter()
+    if path == "matching":
+        spy.default_response = json.dumps({**GOAL, "priority": "balanced"})
+    elif path == "exception":
+        spy.complete = Mock(side_effect=RuntimeError)
+    service = build_procurement_v2_service_from_golden(None if path == "offline" else spy)
+    client.app.state.container.procurement_v2_service = service
+    direct = service.plan(query)
+    response = _post(client, {"X-API-Key": "planner"}, query=query)
+    assert len(spy.calls) == 0
+    if path == "exception":
+        spy.complete.assert_not_called()
+    assert response.status_code == 200
+    for result in (jsonable_encoder(direct), response.json()):
+        assert result["status"] == "needs_clarification"
+        assert result["goal"]["raw_request"] == "[redacted_unverified_input]"
+        assert result["goal"]["clarification_needed"]
+        assert result["goal"]["budget_limit"] is None
+        assert result["plans"] == [] and result["executed_orders"] == 0
+        assert private_fragment not in json.dumps(result, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("query", "currency"),
+    [
+        ("30天 采购预算10万元左右 单位贡献利润", None),
+        ("30天 预算10万左右 单位贡献利润", "CNY"),
+    ],
+)
+@pytest.mark.parametrize("path", ["offline", "empty", "exception", "matching"])
+def test_procurement_v2_approximate_budget(query, currency, path):
+    goal = {**GOAL, "priority": "balanced"}
+    model = None if path == "offline" else Mock(spec=["generate_json"])
+    if model is not None:
+        model.generate_json.return_value = json.dumps(goal) if path == "matching" else ""
+        if path == "exception":
+            model.generate_json.side_effect = RuntimeError
+    service = build_procurement_v2_service_from_golden(model)
+    with patch.object(service, "_proposal", wraps=service._proposal) as proposal:
+        result = service.plan(query, budget_currency=currency)
+    proposal.assert_not_called()
+    assert result.status == "needs_clarification" and not result.plans
+    assert result.goal.budget_limit is None and result.executed_orders == 0
+    if model is not None:
+        model.generate_json.assert_not_called()
+
+
+def test_metric_in_allocation_prompt():
+    spy = StubLLMAdapter(
+        responses=[json.dumps({**GOAL, "profit_metric": "gross_margin_rate"}), "{}"]
+    )
+    result = build_procurement_v2_service_from_golden(spy).plan("30天 预算10万元 高利润 毛利率")
+    assert result.status == "planned" and len(spy.calls) == 2
+    payload = json.loads(spy.calls[1].messages[0].content.split("Input: ")[1])
+    assert payload["profit_metric"] == "gross_margin_rate"
+    assert {f["gross_margin_rate"] for f in payload["skus"].values()} == {"0.30", "0.45"}
+
+
+@pytest.mark.parametrize("known", [[], ["HIGH"]])
+@pytest.mark.parametrize("invalid", ["buyer.test@example.com", "free text", "HIGH\n", "X" * 65])
+def test_invalid_requested_sku_never_exported(client, known, invalid):
+    keys = [*known, invalid]
+    response = _post(client, {"X-API-Key": "planner"}, sku_keys=keys)
+    assert response.status_code == 422 and response.json() == {"detail": "Invalid request"}
+    result = build_procurement_v2_service_from_golden().plan(QUERY, sku_keys=keys)
+    assert result.executed_orders == 0
+    assert result.affected_missing_skus == ("[invalid_sku]",)
+    assert invalid not in "".join(result.missing_data_details)
+    assert "[invalid_sku]" in result.missing_data_details[0]
+
+
+def test_identifier_format_does_not_override_privacy():
+    service = build_procurement_v2_service_from_golden()
+    unknown = service.plan(QUERY, sku_keys=["HIGH", "UNKNOWN"])
+    assert unknown.affected_missing_skus == ("UNKNOWN",)
+    assert "UNKNOWN" in unknown.missing_data_details[0] and unknown.executed_orders == 0
+    phone = "415-555-2671"
+    valid = ["UNKNOWN", "SKU-404", "A_1.2"]
+    result = service.plan(QUERY, sku_keys=["HIGH", phone, *valid])
+    assert result.executed_orders == 0
+    assert result.affected_missing_skus == ("[invalid_sku]", *valid)
+    details = "".join(result.missing_data_details)
+    assert phone not in details and all(key in details for key in valid)
+
+
+def test_private_sku_rejected_before_dispatch(client):
+    headers = {"X-API-Key": "planner"}
+    phone = "138-1234-5678"
+    with patch.object(client.app.state.container, "procurement_v2_service") as service:
+        response = _post(client, headers, sku_keys=["HIGH", phone])
+        service.plan.assert_not_called()
+    assert response.status_code == 422 and phone not in response.text
+    for key in ("HIGH", "UNKNOWN"):
+        assert _post(client, headers, sku_keys=[key]).status_code == 200
