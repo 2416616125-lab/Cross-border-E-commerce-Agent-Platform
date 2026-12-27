@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jun_commerce_dev}
       POSTGRES_DB: ${POSTGRES_DB:-jun_commerce}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./migrations:/docker-entrypoint-initdb.d:ro
@@ -15,5 +15,37 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  api:
+    profiles: ["app"]
+    build:
+      context: ${DOCKER_BUILD_CONTEXT:-/tmp/jun-commerce-docker-context}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://${POSTGRES_USER:-jun_commerce}:${POSTGRES_PASSWORD:-jun_commerce_dev}@postgres:5432/${POSTGRES_DB:-jun_commerce}"
+      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+      ERP_MODE: ${ERP_MODE:-stub}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ${DOCKER_BUILD_CONTEXT:-/tmp/jun-commerce-docker-context}
+    command: streamlit run src/jun_commerce/interfaces/web/app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8501}:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   postgres_data:
