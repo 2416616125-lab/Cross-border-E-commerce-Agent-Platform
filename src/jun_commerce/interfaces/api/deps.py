@@ -261,6 +261,8 @@ def build_default_container(
                 "viewer-key": Role.VIEWER,
                 "procurement-manager-key": Role.APPROVER_MANAGER,
                 "finance-key": Role.APPROVER_FINANCE,
+                "finance-analyst-key": Role.FINANCE,
+                "ads-operator-key": Role.ADS_OPERATOR,
                 "director-key": Role.APPROVER_DIRECTOR,
             }
         ),

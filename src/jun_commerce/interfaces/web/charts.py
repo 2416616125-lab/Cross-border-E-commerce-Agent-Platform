@@ -137,3 +137,68 @@ def build_composite_score_radar(score_data: Mapping[str, object]) -> go.Figure:
         )
         fig.update_layout(title="五维综合评分", polar_radialaxis_range=[0, 100])
     return fig
+
+
+def _number(value: object) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except ArithmeticError:
+        return None
+    return number if number.is_finite() else None
+
+
+def build_profit_sensitivity_chart(scenarios: Sequence[Mapping[str, object]] | None) -> go.Figure:
+    fig = go.Figure()
+    if scenarios:
+        for key, label in (("baseline_profit", "基准利润"), ("adjusted_profit", "调整后利润")):
+            fig.add_bar(
+                name=label,
+                x=[str(row.get("factor", "")) for row in scenarios],
+                y=[_number(row.get(key)) for row in scenarios],
+            )
+        fig.update_layout(barmode="group", title="利润敏感性")
+    return fig
+
+
+def build_returns_four_metrics_chart(summary: Mapping[str, object] | None) -> go.Figure:
+    fig = go.Figure()
+    if summary:
+        rate = summary.get("return_rate")
+        if isinstance(rate, Mapping):
+            rate = rate.get("return_rate")
+        values = [
+            _number(value)
+            for value in (
+                rate,
+                summary.get("refund_rate"),
+                summary.get("restock_rate"),
+                summary.get("defect_rate", summary.get("quality_rate")),
+            )
+        ]
+        labels = ["退货率", "退款率", "回补率", "缺陷率"]
+        fig.add_bar(x=labels, y=values)
+        for label, value in zip(labels, values, strict=True):
+            fig.add_annotation(
+                x=label,
+                y=value if value is not None else 0,
+                text="N/A" if value is None else f"{value:.2%}",
+                showarrow=False,
+                yshift=12,
+            )
+        fig.update_yaxes(tickformat=".0%", rangemode="tozero")
+    return fig
+
+
+def build_supply_audit_chart(dashboard: Mapping[str, object] | None) -> go.Figure:
+    fig = go.Figure()
+    if not dashboard:
+        return fig
+    for key, title in (
+        ("by_outcome", "裁决"),
+        ("by_risk_level", "风险等级"),
+        ("by_policy_version", "策略版本"),
+    ):
+        counts = dashboard.get(key)
+        if isinstance(counts, Mapping) and counts:
+            fig.add_bar(name=title, x=list(counts), y=[_number(v) for v in counts.values()])
+    return fig

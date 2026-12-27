@@ -77,7 +77,6 @@ from jun_commerce.domain.supply_chain.ports import (
 
 # Shared by service instances so only this execution path can resolve an uncertain PO.
 _PO_RECOVERY_KEY = object()
-_SUPPLY_CHAIN_RUN_ROLES = frozenset({Role.PLANNER, Role.BUYER, Role.ADMIN})
 _SUPPLY_CHAIN_RESUME_ROLES = frozenset({Role.PLANNER, Role.ADMIN})
 
 _APPROVER_NAMES = {
@@ -231,7 +230,7 @@ class SupplyChainService:
         actor_role: Role,
         fx_rate: ExchangeRate | None = None,
     ) -> tuple[PolicyReplayResult, ...]:
-        RBACGuard.require(actor_role, "read")
+        RBACGuard.require(actor_role, "supply_chain_read")
         with self._locked_plane() as plane:
             return plane.replay_across_versions(intent, versions, fx=fx_rate)
 
@@ -247,7 +246,7 @@ class SupplyChainService:
         start_at: datetime | None = None,
         end_at: datetime | None = None,
     ) -> AuditDashboardReport:
-        RBACGuard.require(actor_role, "read")
+        RBACGuard.require(actor_role, "supply_chain_read")
         with self._locked_plane() as plane:
             return plane.ledger.build_dashboard(
                 action_type=action_type,
@@ -265,7 +264,7 @@ class SupplyChainService:
         *,
         actor_role: Role = Role.VIEWER,
     ) -> DecisionExplanation:
-        RBACGuard.require(actor_role, "read")
+        RBACGuard.require(actor_role, "supply_chain_read")
         det = render_deterministic_explanation(target)
         if self.llm is None:
             return det
@@ -649,13 +648,11 @@ class SupplyChainService:
             )
         return ControlPlaneDecision(risk, PolicyOutcome.DENY, policy.version, None, ())
 
-    def _require_run(
+    def require_run(
         self, role: Role, action: ActionType, ref: str, key: str, now: datetime | None
     ) -> None:
         try:
-            RBACGuard.require(role, "run")
-            if role not in _SUPPLY_CHAIN_RUN_ROLES:
-                raise PermissionDenied("Supply chain run role required")
+            RBACGuard.require_supply_chain_run(role)
         except PermissionDenied:
             policy = self.control_plane.policy_registry.active
             self._record_denial(
@@ -718,7 +715,7 @@ class SupplyChainService:
         fx: ExchangeRate | None = None,
         now: datetime | None = None,
     ) -> ReplenishmentRunOutcome:
-        self._require_run(actor_role, ActionType.DRAFT, sku_key, idempotency_key, now)
+        self.require_run(actor_role, ActionType.DRAFT, sku_key, idempotency_key, now)
         # Both entry points take the checkpoint key before the draft and PO keys.
         assert self.checkpoint_repo is not None
         with _key_lock(self.checkpoint_repo, idempotency_key):
@@ -916,7 +913,7 @@ class SupplyChainService:
         now: datetime | None = None,
     ) -> PurchaseOrderResult:
         po_id = uuid4().hex
-        self._require_run(actor_role, ActionType.PURCHASE_ORDER, po_id, idempotency_key, now)
+        self.require_run(actor_role, ActionType.PURCHASE_ORDER, po_id, idempotency_key, now)
         with _request_locks(self.draft_repo, self.po_repo, idempotency_key):
             draft = self.draft_repo.get_by_idempotency_key(idempotency_key) or _pending_drafts.get(
                 self.draft_repo, self.control_plane, idempotency_key

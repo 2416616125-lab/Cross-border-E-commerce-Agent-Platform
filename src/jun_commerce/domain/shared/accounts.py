@@ -132,6 +132,7 @@ def derive_supply_chain_role(
     for_resume: bool = False,
     for_approval: bool = False,
     approval: ApprovalSnapshot | None = None,
+    decision: str = "approve",
 ) -> Role:
     if for_approval:
         require_feature(account, FeatureCode.APPROVAL_DECIDE)
@@ -141,7 +142,10 @@ def derive_supply_chain_role(
                 and role in account.approver_roles
                 and (
                     approval is None
-                    or (name in approval.required_approvers and name not in approval.approved_by)
+                    or (
+                        name in approval.required_approvers
+                        and (decision == "reject" or name not in approval.approved_by)
+                    )
                 )
             ):
                 return role

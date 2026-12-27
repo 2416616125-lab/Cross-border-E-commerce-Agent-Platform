@@ -1,12 +1,51 @@
+from unittest.mock import Mock, patch
+
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from jun_commerce.interfaces.api.app import create_app
+from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 
 ADMIN = "/api/v1/admin/accounts"
 OVERVIEW = "/api/v1/maintainer/overview"
 ME = "/api/v1/auth/me"
 LOGIN = "/api/v1/auth/login"
+
+
+ORIGINS = ["https://workbench.test", "http://localhost", "http://127.0.0.1", "http://[::1]"]
+
+
+@pytest.mark.parametrize("origin", ORIGINS)
+@pytest.mark.parametrize(
+    "port",
+    ["8_080", "+8443", "08080", "", " 8080", "８０８０", "0", "-1", "65536", "70000", "abc", "bad"],
+)
+def test_invalid_port_rejected_before_credentials(origin: str, port: str) -> None:
+    calls = Mock()
+    api = WorkbenchApiClient.__new__(WorkbenchApiClient)
+    with patch.object(httpx, "Client") as constructor, pytest.raises(ValueError) as error:
+        api.__init__(f"{origin}:{port}", "token-marker", transport=httpx.MockTransport(calls))
+    constructor.assert_not_called()
+    calls.assert_not_called()
+    assert getattr(api, "bearer_token", None) is None
+    assert str(error.value) == "无效服务地址"
+
+
+@pytest.mark.parametrize("origin", ORIGINS)
+@pytest.mark.parametrize("port", [None, 1, 65535, 8000, 8443, 443, 80])
+def test_credentials_sent_to_valid_port(origin: str, port: int | None) -> None:
+    base = origin if port is None else f"{origin}:{port}"
+    default_port = 443 if origin.startswith("https://") else 80
+    calls = Mock(return_value=httpx.Response(200, json={}))
+    with WorkbenchApiClient(base, "token-marker", transport=httpx.MockTransport(calls)) as api:
+        api.me()
+    calls.assert_called_once()
+    request = calls.call_args.args[0]
+    assert request.url.scheme == httpx.URL(base).scheme
+    assert request.url.host == httpx.URL(base).host
+    assert request.url.port == (None if port == default_port else port)
+    assert request.headers["Authorization"] == "Bearer token-marker"
 
 
 def _login(client: TestClient, name: str) -> dict[str, str]:
@@ -187,3 +226,223 @@ def test_configured_container_isolated_from_demo_sessions() -> None:
             client.post(LOGIN, json={"username": "admin", "password": "admin-demo"}).status_code
             == 401
         )
+
+
+def test_anonymous_business_requests_fail_before_processing() -> None:
+    with TestClient(create_app()) as client:
+        for path, payload in (
+            ("/api/v1/product-research/chat", {"query": "你好"}),
+            ("/api/v1/product-research/pipeline/stream", {"keyword": "mouse", "timeframe": "4m"}),
+            ("/api/v1/profit/bridge", {"order_no": "P1"}),
+            ("/api/v1/ads/funnel", {}),
+            ("/api/v1/audit/ledger", None),
+            ("/api/v1/supply-chain/replenish", {}),
+            ("/api/v1/service/inquiry", {"message": "退货"}),
+            ("/data-lab/knowledge/search", {"query": "退货"}),
+            ("/api/v1/approvals/unknown/decide", {"decision": "reject"}),
+        ):
+            response = client.get(path) if payload is None else client.post(path, json=payload)
+            assert response.status_code == 401, path
+            assert response.json() == {"detail": "Unauthorized"}
+        assert not client.app.state.container.control_plane.ledger
+
+
+def test_dropping_revoked_authorization_does_not_restore_access() -> None:
+    path = "/api/v1/profit/bridge"
+    with TestClient(create_app()) as client:
+        for disable in (False, True):
+            ops = _login(client, "ops_demo")
+            assert client.post(path, headers=ops, json={"order_no": "P1"}).status_code == 200
+            if disable:
+                result = client.post(
+                    ADMIN + "/ops_demo/status",
+                    headers=_login(client, "admin"),
+                    json={"is_active": False},
+                )
+            else:
+                result = client.post("/api/v1/auth/logout", headers=ops)
+            assert result.status_code == 200
+            for headers in ({}, ops, {**ops, "X-API-Key": "finance-key"}):
+                denied = client.post(path, headers=headers, json={"order_no": "P1"})
+                assert denied.status_code == 401 and denied.json() == {"detail": "Unauthorized"}
+
+
+def test_legacy_keys_are_scoped_to_server_roles() -> None:
+    with TestClient(create_app()) as client:
+        for path, key in (
+            ("product-research/chat", "viewer-key"),
+            ("profit/bridge", "planner-key"),
+            ("ads/funnel", "finance-key"),
+            ("audit/ledger", "ads-operator-key"),
+        ):
+            method = "GET" if path == "audit/ledger" else "POST"
+            for value, status in ((key, 403), ("unknown", 401)):
+                response = client.request(
+                    method,
+                    "/api/v1/" + path,
+                    headers={"X-API-Key": value, "X-Role": "admin"},
+                    json={},
+                )
+                assert response.status_code == status
+        for protected in (ADMIN, OVERVIEW, ME):
+            assert client.get(protected, headers={"X-API-Key": "planner-key"}).status_code == 401
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_manager_rejection_after_approval(execute: bool) -> None:
+    with TestClient(create_app()) as client:
+        manager = _login(client, "ops_demo")
+        assert client.get(ME, headers=manager).json()["approver_roles"] == ["approver_manager"]
+        runs = "/api/v1/supply-chain/runs"
+        pending = client.post(
+            runs, headers=manager, json={"idempotency_key": "manager-review"}
+        ).json()
+        assert pending["status"] == "pending_approval"
+        path = f"/api/v1/approvals/{pending['approval_id']}/decide"
+        approve = {"decision": "approve"}
+        reject = {"decision": "reject", "reason": "复核"}
+        approved = client.post(path, headers=manager, json=approve)
+        assert approved.status_code == 200 and approved.json()["state"] == "approved"
+        assert approved.json()["required_approvers"] == ["采购经理"]
+        assert client.post(path, headers=manager, json=approve).status_code == 403
+        other = _login(client, "buyer_demo")
+        assert client.post(path, headers=other, json=reject).status_code == 403
+        assigned = client.post(
+            ADMIN + "/buyer_demo/features",
+            headers=_login(client, "admin"),
+            json={"granted_features": ["approval:decide"], "approver_roles": ["approver_finance"]},
+        )
+        assert assigned.status_code == 200
+        assert client.post(path, headers=other, json=reject).status_code == 403
+        resume = f"{runs}/{pending['run_id']}/resume"
+        plane = client.app.state.container.control_plane
+        if execute:
+            assert client.post(resume, headers=manager).status_code == 200
+            assert plane.get_approval(pending["approval_id"]).state.value == "executed"
+            assert client.post(path, headers=manager, json=reject).status_code == 409
+            assert plane.get_approval(pending["approval_id"]).state.value == "executed"
+        else:
+            rejected = client.post(path, headers=manager, json=reject)
+            assert rejected.status_code == 200 and rejected.json()["state"] == "rejected"
+            assert client.post(resume, headers=manager).json()["status"] == "rejected"
+
+
+def test_route_policies_are_exhaustive_and_default_deny() -> None:
+    from jun_commerce.interfaces.api.app import _ROUTE_POLICIES
+
+    app = create_app()
+    routes = {
+        (method, route.path)
+        for route in app.routes
+        if route.path.startswith(("/api/v1/", "/data-lab/knowledge/", "/health"))
+        for method in route.methods
+    }
+    assert routes == set(_ROUTE_POLICIES)
+    assert {key for key, policy in _ROUTE_POLICIES.items() if policy == "public"} == {
+        ("GET", "/health"),
+        ("GET", "/api/v1/tools"),
+        ("POST", LOGIN),
+    }
+
+    @app.post("/api/v1/supply-chain/unassigned")
+    def unassigned() -> None:
+        pytest.fail("Unassigned handler reached")
+
+    with TestClient(app) as client:
+        for headers in ({"X-API-Key": "planner-key"}, _login(client, "ops_demo")):
+            assert (
+                client.post("/api/v1/supply-chain/unassigned", headers=headers).status_code == 403
+            )
+
+
+@pytest.mark.parametrize("branch", ["ledger", "audit-dashboard", "scenario", "run"])
+def test_supply_chain_read_matrix(branch: str) -> None:
+    from unittest.mock import Mock, patch
+
+    from jun_commerce.application import SupplyChainService
+    from jun_commerce.domain.shared import ActionLedger, Role
+    from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
+    from jun_commerce.interfaces.api.deps import build_default_container
+
+    container = build_default_container()
+    container.api_key_resolver = InMemoryApiKeyRoleResolver(
+        {role.value + "-key": role for role in Role}
+    )
+    with TestClient(create_app(container)) as client:
+        planner = {"X-API-Key": "planner-key"}
+        run = client.post(
+            "/api/v1/supply-chain/runs", headers=planner, json={"idempotency_key": "read-matrix"}
+        )
+        assert run.status_code == 200
+        path = "/api/v1/supply-chain/explain"
+        if branch == "ledger":
+            path = "/api/v1/audit/ledger"
+        elif branch == "audit-dashboard":
+            path = "/api/v1/supply-chain/audit-dashboard"
+        body = {"run_id": run.json()["run_id"]} if branch == "run" else {}
+
+        def check(headers: dict[str, str], status: int, *, forge: bool = False) -> None:
+            response = client.request(
+                "GET" if branch == "ledger" else "POST",
+                path,
+                headers={**headers, "X-Role": "admin"},
+                json={**body, "claimed_role": "planner"} if forge else body,
+            )
+            assert response.status_code == status
+            if status != 200:
+                assert response.json() == {
+                    "detail": "Forbidden" if status == 403 else "Unauthorized"
+                }
+
+        admin = _login(client, "admin")
+        revoked = _login(client, "buyer_demo")
+        assert client.post("/api/v1/auth/logout", headers=revoked).status_code == 200
+        disabled = _login(client, "buyer_demo")
+        assert (
+            client.post(
+                ADMIN + "/buyer_demo/status", headers=admin, json={"is_active": False}
+            ).status_code
+            == 200
+        )
+        without_view = _login(client, "finance_demo")
+        llm = Mock()
+        with (
+            patch.object(container.supply_chain_service, "llm", llm),
+            patch.object(ActionLedger, "query") as query,
+            patch.object(ActionLedger, "build_dashboard") as dashboard,
+            patch.object(SupplyChainService, "get_checkpoint") as lookup,
+            patch.object(SupplyChainService, "_preview_replenishment") as preview,
+        ):
+            for headers in (
+                {},
+                {"X-API-Key": "invalid"},
+                revoked,
+                disabled,
+                {**planner, **revoked},
+                {**planner, "Authorization": "Bearer invalid"},
+            ):
+                check(headers, 401)
+            for role in ("ads_operator", "cs_agent", "finance", "safety_officer"):
+                check({"X-API-Key": role + "-key"}, 403)
+                check({"X-API-Key": role + "-key"}, 403, forge=True)
+            for headers in (
+                admin,
+                _login(client, "maintainer"),
+                without_view,
+                {**planner, **without_view},
+            ):
+                check(headers, 403)
+            for call in (query, dashboard, lookup, preview, llm.complete):
+                call.assert_not_called()
+
+        for role in (
+            "viewer",
+            "planner",
+            "buyer",
+            "admin",
+            "approver_manager",
+            "approver_finance",
+            "approver_director",
+        ):
+            check({"X-API-Key": role + "-key"}, 200)
+        check(_login(client, "ops_demo"), 200)

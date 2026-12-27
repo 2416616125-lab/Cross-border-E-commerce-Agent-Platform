@@ -62,6 +62,7 @@ from jun_commerce.domain.shared.accounts import (
 )
 from jun_commerce.domain.shared.control_plane import (
     ActionIntent,
+    ActionType,
     AutonomyLevel,
     InvalidStateTransitionError,
     PermissionDenied,
@@ -136,48 +137,109 @@ def _actor(request: Request) -> Account:
     return account
 
 
+_ROUTE_POLICIES = {
+    ("POST", "/api/v1/auth/login"): "public",
+    ("POST", "/api/v1/auth/logout"): "auth",
+    ("GET", "/api/v1/auth/me"): "auth",
+    ("GET", "/api/v1/admin/accounts"): "admin",
+    ("POST", "/api/v1/admin/accounts"): "admin",
+    ("POST", "/api/v1/admin/accounts/{account_id}/features"): "admin",
+    ("POST", "/api/v1/admin/accounts/{account_id}/status"): "admin",
+    ("GET", "/api/v1/maintainer/overview"): "maintainer",
+    ("GET", "/health"): "public",
+    ("GET", "/api/v1/tools"): "public",
+    ("POST", "/api/v1/product-research/chat"): "product-research",
+    ("POST", "/api/v1/product-research/pipeline/stream"): "product-research",
+    ("POST", "/api/v1/supply-chain/autonomy"): "configure_policy",
+    ("POST", "/api/v1/supply-chain/policies/rollback"): "configure_policy",
+    ("POST", "/api/v1/supply-chain/policies/replay"): "replay",
+    ("POST", "/api/v1/supply-chain/audit-dashboard"): "supply_chain_read",
+    ("POST", "/api/v1/supply-chain/explain"): "supply_chain_read",
+    ("POST", "/api/v1/supply-chain/runs"): "run",
+    ("POST", "/api/v1/supply-chain/runs/{run_id}/resume"): "resume",
+    ("POST", "/api/v1/approvals/{approval_id}/decide"): "approve",
+    ("POST", "/api/v1/supply-chain/replenish"): "replenish",
+    ("GET", "/api/v1/audit/ledger"): "supply_chain_read",
+    ("POST", "/api/v1/profit/month-end-refresh"): "profit",
+    ("POST", "/api/v1/profit/explain"): "profit",
+    ("POST", "/api/v1/profit/hypotheses"): "profit",
+    ("POST", "/api/v1/profit/bridge"): "profit",
+    ("POST", "/api/v1/profit/multi-sku"): "profit",
+    ("POST", "/api/v1/profit/sensitivity"): "profit",
+    ("POST", "/api/v1/profit/dispute"): "profit",
+    ("POST", "/api/v1/ads/funnel"): "ads",
+    ("POST", "/api/v1/ads/drilldown"): "ads",
+    ("POST", "/api/v1/ads/diagnose"): "ads",
+    ("POST", "/api/v1/ads/mode-decision"): "ads",
+    ("POST", "/api/v1/ads/breakeven"): "ads",
+    ("POST", "/api/v1/ads/inventory-card"): "ads",
+    ("POST", "/api/v1/ads/brand-split"): "ads",
+    ("POST", "/api/v1/ads/search-term-review"): "ads",
+    ("POST", "/api/v1/ads/data-quality"): "ads",
+    ("POST", "/api/v1/ads/experiments"): "ads",
+    ("POST", "/api/v1/service/returns/root-cause"): "service",
+    ("POST", "/api/v1/service/draft"): "service",
+    ("POST", "/api/v1/service/apparel-sizing"): "service",
+    ("POST", "/api/v1/service/compliance-precheck"): "compliance",
+    ("POST", "/api/v1/service/privacy-check"): "service",
+    ("POST", "/api/v1/service/history-audit"): "compliance",
+    ("POST", "/api/v1/service/multilingual"): "service",
+    ("POST", "/api/v1/service/metrics"): "compliance",
+    ("POST", "/api/v1/service/inquiry"): "service",
+    ("POST", "/data-lab/knowledge/search"): "service",
+}
+
+_LEGACY_ROLES = {
+    "product-research": {Role.PLANNER, Role.BUYER, Role.ADS_OPERATOR, Role.FINANCE, Role.ADMIN},
+    "profit": {Role.FINANCE, Role.APPROVER_FINANCE, Role.ADMIN},
+    "ads": {Role.ADS_OPERATOR, Role.PLANNER, Role.ADMIN},
+}
+
+
+def _authorize_legacy(role: Role, policy: str) -> None:
+    if policy in {"supply_chain_read", "replay"}:
+        RBACGuard.require(role, "supply_chain_read")
+    elif policy == "run":
+        RBACGuard.require_supply_chain_run(role)
+    elif policy in {"configure_policy", "resume", "approve"}:
+        RBACGuard.require(role, policy)
+    elif role not in _LEGACY_ROLES.get(policy, set()):
+        raise PermissionDenied("Unassigned endpoint")
+
+
 def _authorize_business(
-    account: Account, path: str, request: Request, c: AppContainer
+    account: Account, policy: str, request: Request, c: AppContainer
 ) -> str | None:
-    route = path.removeprefix("/api/v1/")
-    if route.startswith("product-research/"):
+    if policy == "product-research":
         require_feature(account, FeatureCode.RESEARCH_USE)
-    elif route.startswith("profit/"):
+    elif policy == "profit":
         require_feature(account, FeatureCode.PROFIT_RECONCILE)
-    elif route.startswith("ads/"):
+    elif policy == "ads":
         require_feature(account, FeatureCode.ADS_OPERATE)
         return Role.ADS_OPERATOR
-    elif route in {
-        "supply-chain/autonomy",
-        "supply-chain/policies/rollback",
-        "supply-chain/policies/replay",
-    }:
+    elif policy in {"configure_policy", "replay"}:
         require_account_type(account, AccountType.MAINTAINER)
         return Role.ADMIN
-    elif route in {"supply-chain/audit-dashboard", "supply-chain/explain", "audit/ledger"}:
+    elif policy == "supply_chain_read":
         require_feature(account, FeatureCode.SUPPLY_CHAIN_VIEW)
         return Role.VIEWER
-    elif route in {
-        "supply-chain/runs",
-        "supply-chain/replenish",
-        "supply-chain/runs/{run_id}/resume",
-    }:
-        role = derive_supply_chain_role(account, for_resume=route.endswith("/resume"))
-        RBACGuard.require(role, "run")
+    elif policy in {"run", "resume", "replenish"}:
+        role = derive_supply_chain_role(account, for_resume=policy == "resume")
+        RBACGuard.require(role, "resume" if policy == "resume" else "run")
         return role
-    elif route == "approvals/{approval_id}/decide":
+    elif policy == "approve":
         derive_supply_chain_role(account, for_approval=True)
         try:
-            approval = c.control_plane.get_approval(request.path_params["approval_id"])
+            c.control_plane.get_approval(request.path_params["approval_id"])
         except KeyError as exc:
             raise HTTPException(404, "Unknown approval") from exc
-        return derive_supply_chain_role(account, for_approval=True, approval=approval)
-    elif route.startswith("service/") or route == "/data-lab/knowledge/search":
-        if route in {"service/compliance-precheck", "service/history-audit", "service/metrics"}:
+        return None
+    elif policy in {"service", "compliance"}:
+        if policy == "compliance":
             require_feature(account, FeatureCode.SERVICE_SAFETY_COMPLIANCE)
             return _ServiceIdentity(account, derive_service_role(account))
         return _ServiceIdentity(account, derive_service_role(account, for_support=True))
-    elif route not in {"/health", "tools"}:
+    else:
         raise PermissionDenied("Unassigned endpoint")
     return None
 
@@ -307,23 +369,60 @@ def create_app(
                 inquiry_cache = (svc, ServiceComplianceGraphRunner(active_customer_service()))
             return inquiry_cache[1]
 
-    def authorize(request: Request) -> None:
+    async def route_policy(request: Request) -> tuple[str, bytes]:
         path: str = request.scope["route"].path
-        protected = path.startswith(("/api/v1/admin/", "/api/v1/maintainer/", "/api/v1/auth/"))
-        if "authorization" not in request.headers and (
-            not protected or path == "/api/v1/auth/login"
-        ):
+        policy = _ROUTE_POLICIES.get((request.method, path))
+        if policy is None:
+            raise PermissionDenied("Unassigned endpoint")
+        return policy, await request.body() if policy == "configure_policy" else b""
+
+    def authorize(
+        request: Request, rule: Annotated[tuple[str, bytes], Depends(route_policy)]
+    ) -> None:
+        path: str = request.scope["route"].path
+        policy, body = rule
+        if policy == "public":
+            return
+        protected = policy in {"admin", "maintainer", "auth"}
+        if not protected and "authorization" not in request.headers:
+            keys = request.headers.getlist("x-api-key")
+            if len(keys) != 1:
+                raise AuthenticationError
+            if policy in {"service", "compliance"}:
+                active_customer_service().api_key_resolver.resolve_role(keys[0])
+                request.state.credential = keys[0]
+            else:
+                try:
+                    role = c.api_key_resolver.resolve_role(keys[0])
+                except PermissionDenied as exc:
+                    raise AuthenticationError from exc
+                if policy == "replenish":
+                    # Keep the versioned denial audit without resolving a business scenario.
+                    c.supply_chain_service.require_run(
+                        role, ActionType.DRAFT, path, uuid4().hex, None
+                    )
+                else:
+                    if policy == "configure_policy":
+                        # Preserve schema errors for authenticated legacy configuration requests.
+                        schema = (
+                            s.AutonomyRequest
+                            if path == "/api/v1/supply-chain/autonomy"
+                            else s.PolicyRollbackRequest
+                        )
+                        schema.model_validate_json(body)
+                    _authorize_legacy(role, policy)
+                request.state.credential = role
             return
         account = accounts.authenticate_token(_bearer(request))
         request.state.account = account
-        if path.startswith("/api/v1/admin/"):
+        if policy == "admin":
             require_account_type(account, AccountType.ADMIN)
-        elif path.startswith("/api/v1/maintainer/"):
+        elif policy == "maintainer":
             require_account_type(account, AccountType.MAINTAINER)
         elif not protected:
-            request.state.credential = _authorize_business(account, path, request, c)
+            request.state.credential = _authorize_business(account, policy, request, c)
 
-    api = FastAPI(dependencies=[Depends(authorize)])
+    api = FastAPI(dependencies=[Depends(authorize)], swagger_ui_oauth2_redirect_url=None)
     api.state.container = c
 
     @api.exception_handler(AuthenticationError)
@@ -407,12 +506,6 @@ def create_app(
     @api.exception_handler(ValueError)
     async def invalid(request: Request, exc: Exception) -> JSONResponse:
         return JSONResponse({"detail": "Invalid request"}, 422)
-
-    def authenticate(key: str | None) -> str:
-        if not key:
-            raise PermissionDenied("Missing credential")
-        active_customer_service().api_key_resolver.resolve_role(key)
-        return key
 
     @api.get("/health")
     def health() -> s.HealthResponse:
@@ -542,7 +635,7 @@ def create_app(
         body: s.ExplainRunRequest | s.ExplainScenarioRequest, key: KeyHeader = None
     ) -> DecisionExplanation:
         role = governance_role(key)
-        RBACGuard.require(role, "read")
+        RBACGuard.require(role, "supply_chain_read")
         service = c.supply_chain_service
         if isinstance(body, s.ExplainRunRequest):
             checkpoint = service.get_checkpoint(body.run_id)
@@ -585,15 +678,23 @@ def create_app(
 
     @api.post("/api/v1/approvals/{approval_id}/decide")
     def decide_approval(
-        approval_id: str, body: s.ApprovalDecisionRequest, key: KeyHeader = None
+        request: Request, approval_id: str, body: s.ApprovalDecisionRequest, key: KeyHeader = None
     ) -> s.ApprovalDecisionResponse:
-        role = authenticated_role(key)
-        RBACGuard.require(role, body.decision)
+        account = getattr(request.state, "account", None)
+        if account is None:
+            role = authenticated_role(key)
+            RBACGuard.require(role, body.decision)
         service = c.supply_chain_service
         try:
-            po_id = c.control_plane.get_approval(approval_id).intent_id
+            approval = c.control_plane.get_approval(approval_id)
         except KeyError as exc:
             raise HTTPException(404, "Unknown approval") from exc
+        if account is not None:
+            role = derive_supply_chain_role(
+                account, for_approval=True, approval=approval, decision=body.decision
+            )
+            RBACGuard.require(role, body.decision)
+        po_id = approval.intent_id
         po = service.po_repo.get(po_id)
         if po is not None and po.approval_id != approval_id:
             raise HTTPException(404, "Unknown purchase order approval")
@@ -879,7 +980,7 @@ def create_app(
     def service_credential(key: str | None) -> str:
         if not key:
             raise HTTPException(status_code=401, detail="Missing credential")
-        return authenticate(key)
+        return key
 
     @api.post("/api/v1/service/returns/root-cause")
     def root_cause(body: s.RootCauseRequest, key: KeyHeader = None) -> p1.ReturnRootCauseReport:
@@ -1018,7 +1119,7 @@ def create_app(
 
     @api.post("/api/v1/service/inquiry")
     def inquiry(body: s.ServiceInquiryRequest, key: KeyHeader = None) -> s.ServiceInquiryResponse:
-        credential = authenticate(key)
+        credential = service_credential(key)
         with c.knowledge_limiter.acquire_slot():
             state = active_inquiry_graph().invoke(
                 body.message,
@@ -1056,7 +1157,7 @@ def create_app(
 
     @api.post("/data-lab/knowledge/search")
     def search(body: s.KnowledgeSearchRequest, key: KeyHeader = None) -> s.KnowledgeSearchResponse:
-        credential = authenticate(key)
+        credential = service_credential(key)
         with c.knowledge_limiter.acquire_slot():
             trace = active_customer_service().search_knowledge(
                 body.query,

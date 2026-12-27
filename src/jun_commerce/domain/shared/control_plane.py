@@ -404,23 +404,29 @@ class ActionLedger:
 
 class RBACGuard:
     _allowed = {
-        Role.PLANNER: {"read", "run", "resume", "configure_policy"},
-        Role.BUYER: {"read", "run"},
-        Role.VIEWER: {"read"},
-        Role.APPROVER_MANAGER: {"read", "approve", "reject"},
-        Role.APPROVER_FINANCE: {"read", "approve", "reject"},
-        Role.APPROVER_DIRECTOR: {"read", "approve", "reject"},
+        Role.PLANNER: {"read", "supply_chain_read", "run", "resume", "configure_policy"},
+        Role.BUYER: {"read", "supply_chain_read", "run"},
+        Role.VIEWER: {"read", "supply_chain_read"},
+        Role.APPROVER_MANAGER: {"read", "supply_chain_read", "approve", "reject"},
+        Role.APPROVER_FINANCE: {"read", "supply_chain_read", "approve", "reject"},
+        Role.APPROVER_DIRECTOR: {"read", "supply_chain_read", "approve", "reject"},
         Role.FINANCE: {"read"},
         Role.ADS_OPERATOR: {"read", "run"},
         Role.CS_AGENT: {"read", "run"},
         Role.SAFETY_OFFICER: {"read"},
-        Role.ADMIN: {"read", "run", "resume", "configure_policy"},
+        Role.ADMIN: {"read", "supply_chain_read", "run", "resume", "configure_policy"},
     }
 
     @classmethod
     def require(cls, role: Role, operation: str) -> None:
         if not isinstance(role, Role) or operation not in cls._allowed.get(role, set()):
             raise PermissionDenied(operation)
+
+    @classmethod
+    def require_supply_chain_run(cls, role: Role) -> None:
+        cls.require(role, "run")
+        if role not in (Role.PLANNER, Role.BUYER, Role.ADMIN):
+            raise PermissionDenied("Supply chain run role required")
 
 
 @dataclass(frozen=True)

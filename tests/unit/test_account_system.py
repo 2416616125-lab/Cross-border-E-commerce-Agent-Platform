@@ -93,3 +93,21 @@ def test_grants_and_role_boundaries() -> None:
     with pytest.raises(AccountAlreadyExistsError):
         service.create_business_account(admin, "admin", "duplicate", "synthetic", grants)
     assert len(service.list_audit_entries(admin)) == 3
+
+
+def test_approval_role_filters_previous_votes_only_for_approval() -> None:
+    from jun_commerce.domain.shared.control_plane import ApprovalSnapshot, ApprovalState
+
+    manager = load_golden_accounts().get("ops_demo")
+    approved = ApprovalSnapshot(
+        "approval", "intent", ("采购经理",), ApprovalState.APPROVED, ("采购经理",), None, None
+    )
+    assert (
+        derive_supply_chain_role(manager, for_approval=True, approval=approved, decision="reject")
+        is Role.APPROVER_MANAGER
+    )
+    with pytest.raises(PermissionDenied):
+        derive_supply_chain_role(manager, for_approval=True, approval=approved)
+    finance = replace(manager, approver_roles=frozenset({Role.APPROVER_FINANCE}))
+    with pytest.raises(PermissionDenied):
+        derive_supply_chain_role(finance, for_approval=True, approval=approved, decision="reject")

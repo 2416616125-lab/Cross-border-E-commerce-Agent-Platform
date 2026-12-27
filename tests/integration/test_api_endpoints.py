@@ -94,14 +94,16 @@ def test_health_and_tools(client: TestClient) -> None:
 
 
 def test_chat_and_stream(client: TestClient) -> None:
-    response = client.post("/api/v1/product-research/chat", json={"query": "你好"})
+    response = client.post(CHAT, headers=PLANNER, json={"query": "你好"})
     assert response.status_code == 200
     assert response.json()["intent"] == "qna"
     for keyword, timeframe, count in (
         ("ergonomic wireless mouse", "16m", 9),
         ("fidget spinner", "4m", 2),
     ):
-        result = client.post(STREAM, json={"keyword": keyword, "timeframe": timeframe})
+        result = client.post(
+            STREAM, headers=PLANNER, json={"keyword": keyword, "timeframe": timeframe}
+        )
         assert result.status_code == 200
         assert result.headers["content-type"].startswith("text/event-stream")
         events = result.text.strip().split("\n\n")
@@ -144,7 +146,9 @@ def test_stopped_run_replay_cannot_create_orphan_draft() -> None:
 def test_supply_run_approval_and_resume(client: TestClient) -> None:
     body = {"idempotency_key": "api-run", "claimed_role": "planner"}
     for auth in ({}, {"X-API-Key": "invalid"}, {"X-API-Key": "viewer-key"}):
-        assert client.post(RUNS, headers=auth, json=body).status_code == 403
+        assert client.post(RUNS, headers=auth, json=body).status_code == (
+            401 if auth.get("X-API-Key") in (None, "invalid") else 403
+        )
     response = client.post(RUNS, headers=PLANNER, json=body)
     assert response.status_code == 200
     run = response.json()
@@ -177,7 +181,9 @@ def test_supply_run_approval_and_resume(client: TestClient) -> None:
     assert client.post(resume, headers=PLANNER).status_code == 403
     approve = {"decision": "approve", "claimed_role": "approver_manager"}
     for auth in ({}, {"X-API-Key": "invalid"}, PLANNER, {"X-API-Key": "finance-key"}):
-        assert client.post(decide, headers=auth, json=approve).status_code == 403
+        assert client.post(decide, headers=auth, json=approve).status_code == (
+            401 if auth.get("X-API-Key") in (None, "invalid") else 403
+        )
     decision = client.post(decide, headers=MANAGER, json=approve)
     assert decision.status_code == 200
     assert decision.json() == {
@@ -187,7 +193,9 @@ def test_supply_run_approval_and_resume(client: TestClient) -> None:
         "required_approvers": ["采购经理"],
     }
     for key in (None, "invalid", "buyer-key", "viewer-key"):
-        assert client.post(resume, headers={"X-API-Key": key} if key else {}).status_code == 403
+        assert client.post(resume, headers={"X-API-Key": key} if key else {}).status_code == (
+            401 if key in (None, "invalid") else 403
+        )
     pending = client.post(resume, headers=PLANNER).json()
     assert pending["status"] == "pending_approval" and pending["po_id"]
     assert pending["approval_id"] != run["approval_id"] and pending["erp_po_no"] is None
@@ -253,7 +261,7 @@ def test_supply_and_ledger(client: TestClient) -> None:
     ).json()
     assert Decimal(result["net_gap"]) == 230 and result["suggested_qty"] == 240
     assert result["stop_reason"] is None
-    records = client.get("/api/v1/audit/ledger").json()
+    records = client.get("/api/v1/audit/ledger", headers=PLANNER).json()
     assert records and all(
         r["policy_version"] and r["action_type"] and r["decision"] for r in records
     )
@@ -269,9 +277,11 @@ def test_replenishment_identity_and_conflict(caplog: pytest.LogCaptureFixture) -
     body = {"case_id": "srs_main_230_to_240", "idempotency_key": key, "claimed_role": "planner"}
     with TestClient(app) as client:
         for auth in ({}, {"X-API-Key": "invalid"}, {"X-API-Key": "viewer-key"}):
-            assert client.post(SUPPLY, json=body, headers=auth).status_code == 403
+            assert client.post(SUPPLY, json=body, headers=auth).status_code == (
+                401 if auth.get("X-API-Key") in (None, "invalid") else 403
+            )
             assert drafts.get_by_idempotency_key(key) is None
-        records = client.get("/api/v1/audit/ledger").json()
+        records = client.get("/api/v1/audit/ledger", headers=PLANNER).json()
         assert [r["decision"] for r in records] == ["deny"]
 
         body["claimed_role"] = "admin"
@@ -299,7 +309,7 @@ def test_replenishment_identity_and_conflict(caplog: pytest.LogCaptureFixture) -
 
 
 def test_single_tool_projection(client: TestClient) -> None:
-    chat = client.post(CHAT, json={"query": TREND}).json()
+    chat = client.post(CHAT, headers=PLANNER, json={"query": TREND}).json()
     assert chat["mode"] == "single_tool"
     tool = chat["tool_result"]
     assert tool["source"] and tool["confidence"] in {"low", "medium", "high"}
@@ -323,7 +333,7 @@ def test_private_inquiry_and_stateless_stub(headers: dict[str, str]) -> None:
     contacts += ("case_111", "case_222", "54321", "１２３４")
     with TestClient(app) as client:
         for _ in range(3):
-            assert client.post(CHAT, json={"query": TREND}).status_code == 200
+            assert client.post(CHAT, headers=PLANNER, json={"query": TREND}).status_code == 200
             response = client.post(INQUIRY, json={"message": message}, headers=headers)
             assert response.status_code == 200
             assert all(contact not in response.text for contact in contacts)
@@ -335,12 +345,14 @@ def test_private_inquiry_and_stateless_stub(headers: dict[str, str]) -> None:
 
 
 def test_profit_and_ads(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     bridge = client.post("/api/v1/profit/bridge", json={"order_no": "P1"}).json()
     assert len(bridge["calibers"]) == 4 and bridge["deduction_scope"]["items"]
     assert bridge["net_sales"] == "850.00" and bridge["contribution_profit"] == "300.00"
     assert isinstance(bridge["contribution_rate"], str)
     assert bridge["contribution_rate_display"] == "35.29%"
     path = "/api/v1/ads/funnel"
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     weighted = client.post(path, json={}).json()["groups"][0]
     assert weighted["fact_count"] == 2 and weighted["acos_display"] == "14.71%"
     grouped = client.post(path, json={"case_id": "acc_035_grouping_and_blocking"}).json()
@@ -355,7 +367,7 @@ def test_access_and_safety(client: TestClient, headers: dict[str, str]) -> None:
     safety = {"message": cases["safety"].message, "claimed_role": "admin"}
     query = {"query": cases["supported"].message, "claimed_role": "admin", "limit": 10}
     for path, payload in ((INQUIRY, safety), (SEARCH, query)):
-        assert client.post(path, json=payload).status_code == 403
+        assert client.post(path, json=payload).status_code == 401
         bad = client.post(path, json=payload, headers={"X-API-Key": "invalid-marker"})
         assert bad.status_code == 403 and "invalid-marker" not in bad.text
     result = client.post(INQUIRY, headers=headers, json=safety).json()
@@ -431,6 +443,7 @@ def test_concurrent_search(client: TestClient, headers: dict[str, str]) -> None:
 
 
 def test_profit_multi_sku(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     path = "/api/v1/profit/multi-sku"
     assert client.post(path, json={"order_nos": []}).status_code == 422
     response = client.post(path, json={"order_nos": ["P1", "P2"]})
@@ -452,6 +465,7 @@ def test_profit_multi_sku(client: TestClient) -> None:
 
 
 def test_profit_sensitivity(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     path = "/api/v1/profit/sensitivity"
     response = client.post(path, json={})
     assert response.status_code == 200
@@ -478,6 +492,7 @@ def test_profit_sensitivity(client: TestClient) -> None:
 
 
 def test_profit_dispute(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     path = "/api/v1/profit/dispute"
     body = {
         "transaction_id": "T1",
@@ -539,6 +554,7 @@ ADS = "/api/v1/ads/"
 
 
 def test_ads_drilldown(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     path = ADS + "drilldown"
     assert client.post(path, json={"dimension": "keywords"}).status_code == 422
     for dimension, values in (
@@ -566,6 +582,7 @@ def test_ads_drilldown(client: TestClient):
 
 
 def test_ads_diagnose(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     path = ADS + "diagnose"
     result = client.post(path, json={"case_id": "no_conversion"}).json()
     (group,) = result["groups"]
@@ -578,6 +595,7 @@ def test_ads_diagnose(client: TestClient):
 
 
 def test_ads_mode_decision(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     decisions = []
     for model, goal in (
         ("dropshipping", "小额试投"),
@@ -615,7 +633,9 @@ def test_ads_experiment_auth_and_validation(client: TestClient):
     body = _experiment_body()
     for key in (None, "invalid", "viewer-key", "buyer-key"):
         headers = {"X-API-Key": key} if key else {}
-        assert client.post(path, json=body, headers=headers).status_code == 403
+        assert client.post(path, json=body, headers=headers).status_code == (
+            401 if key in (None, "invalid") else 403
+        )
     for invalid in (
         {"requested_by_role": "admin"},
         {"executed_externally": True},
@@ -661,6 +681,7 @@ def test_ads_experiment_server_roles(client: TestClient, role: Role):
 
 
 def test_ads_mode_rejects_mixed_or_partial_funnels(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     for case_id in ("drilldown_anomaly_case", "acc_035_grouping_and_blocking"):
         response = client.post(
             ADS + "mode-decision", json={"business_model": "brand", "case_id": case_id}
@@ -945,7 +966,7 @@ def test_governance_auth_and_extra_fields(
     client: TestClient, path: str, body: dict[str, object]
 ) -> None:
     assert client.post(path, json=body).status_code == 401
-    assert client.post(path, headers={"X-API-Key": "invalid"}, json=body).status_code == 403
+    assert client.post(path, headers={"X-API-Key": "invalid"}, json=body).status_code == 401
     for key in ("viewer-key", "buyer-key"):
         headers = {"X-API-Key": key}
         if path in (AUTONOMY, ROLLBACK):
@@ -1102,6 +1123,7 @@ def test_explain_checkpoint_and_scenario(client: TestClient) -> None:
 
 
 def test_profit_month_end_refresh(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     path = "/api/v1/profit/month-end-refresh"
     case = load_profit_p2_cases().month_end_refresh_case
     body = jsonable_encoder(
@@ -1136,6 +1158,7 @@ def test_profit_month_end_refresh(client: TestClient) -> None:
 
 
 def test_profit_explain(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     path = "/api/v1/profit/explain"
     case = load_profit_p2_cases().financial_explanation_case
     body = jsonable_encoder(
@@ -1163,6 +1186,7 @@ def test_profit_explain(client: TestClient) -> None:
 
 
 def test_profit_hypotheses(client: TestClient) -> None:
+    client.headers.update({"X-API-Key": "finance-analyst-key"})
     path = "/api/v1/profit/hypotheses"
     case = load_profit_p2_cases().evidence_hypotheses_case
     body = {
@@ -1185,6 +1209,7 @@ def test_profit_hypotheses(client: TestClient) -> None:
 
 
 def test_ads_breakeven(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     body = {
         "pre_ad_contribution_margin": "0.30",
         "attributed_sales": {"cents": 100000, "currency": "USD"},
@@ -1207,6 +1232,7 @@ def test_ads_breakeven(client: TestClient):
 
 
 def test_ads_inventory_card(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     path = ADS + "inventory-card"
     body = {
         "case_id": "acc_033_classroom_funnel",
@@ -1225,6 +1251,7 @@ def test_ads_inventory_card(client: TestClient):
 
 @pytest.mark.parametrize("include_synced", [False, True])
 def test_ads_inventory_card_blocks_unsynced_sales(client: TestClient, include_synced: bool):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     from dataclasses import replace
 
     (lag,) = (
@@ -1252,6 +1279,7 @@ def test_ads_inventory_card_blocks_unsynced_sales(client: TestClient, include_sy
 
 
 def test_ads_brand_split(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     path = ADS + "brand-split"
     body = {"case_id": "drilldown_anomaly_case", "brand_terms": ["desk"]}
     response = client.post(path, json=body)
@@ -1265,6 +1293,7 @@ def test_ads_brand_split(client: TestClient):
 
 
 def test_ads_brand_split_blocks_unclassified_facts(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     response = client.post(
         ADS + "brand-split",
         json={"case_id": "acc_035_grouping_and_blocking", "brand_terms": ["desk"]},
@@ -1278,6 +1307,7 @@ def test_ads_brand_split_blocks_unclassified_facts(client: TestClient):
 
 
 def test_ads_search_review(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     path = ADS + "search-term-review"
     body = {"search_terms": ["reading light"]}
     response = client.post(path, json=body)
@@ -1289,6 +1319,7 @@ def test_ads_search_review(client: TestClient):
 
 
 def test_ads_data_quality(client: TestClient):
+    client.headers.update({"X-API-Key": "ads-operator-key"})
     path = ADS + "data-quality"
     body = {
         "case_id": "acc_035_grouping_and_blocking",

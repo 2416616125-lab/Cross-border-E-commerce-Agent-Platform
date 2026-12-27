@@ -286,7 +286,7 @@ def test_service_acc_019_snapshot_and_recovery(service: SupplyChainService) -> N
     later = NOW + timedelta(days=1)
     service.register_policy_version(V2, actor_role=Role.ADMIN, activate=True)
     service._evaluate(replace(DRAFT, object_ref="other"), now=later)
-    before = service.query_audit_dashboard(actor_role=Role.FINANCE)
+    before = service.query_audit_dashboard(actor_role=Role.APPROVER_FINANCE)
     assert before.by_policy_version == (("v1", 1), ("v2", 1))
     assert before.by_risk_level == (("low", 1), ("medium", 1))
     assert before.by_outcome == (("approval", 1), ("deny", 1))
@@ -505,3 +505,24 @@ def test_manual_explanation_covers_entire_text() -> None:
         assert verify_explanation_grounding(text, det) == (True, None)
     for text in ("净缺口非230，建议补货数量：240", "净缺口为230，建议补货数量：240箱"):
         assert not verify_explanation_grounding(text, det)[0]
+
+
+@pytest.mark.parametrize(
+    "role", [Role.ADS_OPERATOR, Role.CS_AGENT, Role.FINANCE, Role.SAFETY_OFFICER]
+)
+def test_acc_017_read_denied_before_data_access(service: SupplyChainService, role: Role) -> None:
+    llm = Mock()
+    service.llm = llm
+    with (
+        patch.object(SupplyChainService, "_locked_plane") as locked,
+        patch.object(supply_chain_service, "render_deterministic_explanation") as render,
+    ):
+        with pytest.raises(PermissionDenied):
+            service.query_audit_dashboard(actor_role=role)
+        with pytest.raises(PermissionDenied):
+            service.explain_decision(Mock(), actor_role=role)
+        with pytest.raises(PermissionDenied):
+            service.replay_policy_versions(DRAFT, ["v1"], actor_role=role)
+        locked.assert_not_called()
+        render.assert_not_called()
+        llm.complete.assert_not_called()
