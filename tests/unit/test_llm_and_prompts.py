@@ -99,9 +99,10 @@ def test_provider_error(status: int, body: str, attempts: int) -> None:
 
 def test_factory() -> None:
     assert isinstance(build_llm_adapter(Settings.model_construct()), StubLLMAdapter)
-    for provider in ("local_sft", "anthropic"):
-        with pytest.raises(NotImplementedError, match=provider):
-            build_llm_adapter(Settings.model_construct(llm_provider=provider))
+    with pytest.raises(NotImplementedError, match="anthropic"):
+        build_llm_adapter(Settings.model_construct(llm_provider="anthropic"))
+    with pytest.raises(ValueError, match="^CS_SFT_BASE_MODEL_PATH is required$"):
+        build_llm_adapter(Settings.model_construct(llm_provider="local_sft"))
     for provider, model in (("deepseek", "deepseek-chat"), ("openai", "gpt-4o-mini")):
         with pytest.raises(ValueError):
             build_llm_adapter(Settings.model_construct(llm_provider=provider))

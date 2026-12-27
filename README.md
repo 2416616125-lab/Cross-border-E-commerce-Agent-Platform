@@ -93,3 +93,14 @@ uv run ruff format --check .
 uv run mypy src
 uv run pytest
 ```
+
+### 客服 SFT 评测
+
+运行 `uv run python scripts/sft/run_eval_18.py --provider stub` 可离线复算六类共 18 条用例。默认的 `stub` 回放参考答案，18/18 表示评测流程通过，不代表模型实测成绩。
+
+只有通过全部硬性检查且规范化后与已核验参考答案一致的回复才自动判为 `pass`。未通过硬性检查的回复判为 `fail`。通过硬性检查但与参考答案不一致的开放式回复转入 `needs_human_review`，单独统计，不计入通过数（`passed`）或失败数（`failed`）。
+
+- 在线模式用 `--provider deepseek` 或 `--provider openai`，通过环境变量配置对应的 `DEEPSEEK_API_KEY` 或 `OPENAI_API_KEY`。在线调用可能产生费用。
+- 本地模式用 `--provider local_sft`，需安装 PyTorch 和 Transformers，设置 `CS_SFT_BASE_MODEL_PATH`。可选安装 PEFT 并设置 `CS_SFT_LORA_ADAPTER_PATH`。请勿提交 `model/` 或权重文件。
+
+追加 `--compare-provider local_sft --format markdown` 可查看对照组相对首组的差值。默认输出 JSON 摘要，可用 `--output` 指定新文件。评测检查承诺、隐私、禁用表述及行为信号，事实完整性仍需逐条核对考察目标。

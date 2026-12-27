@@ -2470,3 +2470,173 @@ def test_live_bearer_grants_and_logout(client: TestClient) -> None:
         assert client.post(bridge, headers=buyer, json=order).status_code == expected
     assert client.post("/api/v1/auth/logout", headers=buyer).status_code == 200
     assert client.post(bridge, headers=buyer, json=order).status_code == 401
+
+
+def test_service_reply_authorization(client: TestClient, headers):
+    for text, compliant, shared in (
+        ("请上传身份\n证正反面照片", False, False),
+        ("Please send your credit\ncard number.", False, False),
+        ("Please send your driver’s license.", False, False),
+        ("请转交个人档案副本", True, False),
+        ("请提供订单编号。", True, True),
+        ("请勿提供银行卡", True, True),
+    ):
+        response = client.post(
+            SERVICE + "privacy-check",
+            headers=headers,
+            json={"text": text, "is_outbound_reply": True},
+        )
+        assert response.status_code == 200
+        assert response.json()["compliant"] is compliant
+        assert response.json()["shared_export_allowed"] is shared
+
+
+@pytest.mark.parametrize(
+    ("lang", "warning", "quantity"),
+    [
+        ("zh", "请勿提供银行卡", "数量: 2"),
+        ("zh", "请勿提供身份证、银行卡", "数量: 2"),
+        ("zh", "请勿提供身份证、银行卡和密码", "数量: 2"),
+        ("en", "Do not share your password and PIN", "Quantity: 2"),
+        ("en", "Do not share your PIN and password", "Quantity: 2"),
+        ("en", "Never provide your PIN number", "Quantity: 2"),
+        ("en", "Do not share passwords or SSN or PIN", "Quantity: 2"),
+        ("en", "Do not share your password and credit card", "Quantity: 2"),
+    ],
+)
+def test_service_bound_warning(client: TestClient, headers, lang, warning, quantity, monkeypatch):
+    stub = StubLLMAdapter()
+
+    def unavailable(*args, **kwargs):
+        stub.complete(*args, **kwargs)
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(
+        client.app.state.container.service_compliance_service.llm,
+        "complete",
+        unavailable if "、" in warning else stub.complete,
+    )
+    payload = {
+        "source_reply": warning,
+        "target_language": lang,
+        "anchor": {"sku": "ABC-1", "quantity": 2},
+    }
+    response = client.post(SERVICE + "multilingual", headers=headers, json=payload)
+    assert response.status_code == 200
+    calls = stub.calls
+    assert len(calls) == 1
+    assert warning in calls[0].messages[-1].content
+    if "、" in warning:
+        fallback = response.json()
+        assert fallback["used_fallback"] and fallback["fallback_reason"] == "llm_error"
+        assert fallback["facts_preserved"] and fallback["commitment_compliant"]
+    template = response.json()["translated_reply"]
+    assert template.splitlines()[1:] == ["SKU: ABC-1", quantity, warning]
+    for suffix in ("", "\nSend a scan instead."):
+        response = client.post(
+            SERVICE + "multilingual",
+            headers=headers,
+            json={**payload, "candidate_translation": template + suffix},
+        )
+        assert response.status_code == 200
+        result = response.json()
+        assert result["facts_preserved"] and result["commitment_compliant"]
+        assert result["used_fallback"] is bool(suffix)
+        assert result["translated_reply"] == template
+    assert len(calls) == 1
+
+
+def test_payment_policy_privacy_api(client: TestClient, headers):
+    for channel in ("我们的门店", "本店", "本平台"):
+        for card in ("信用卡", "银行卡"):
+            policy = f"{channel}不支持{card}支付"
+            for suffix in ("", "，请提供银行卡号"):
+                response = client.post(
+                    SERVICE + "privacy-check",
+                    headers=headers,
+                    json={"text": policy + suffix, "is_outbound_reply": True},
+                )
+                assert response.status_code == 200
+                audit = response.json()
+                assert audit["compliant"] is (not suffix)
+                assert audit["shared_export_allowed"] is (not suffix)
+
+
+@pytest.mark.parametrize(
+    "warning", ["Never send your PIN", "Do not share your password and credit card"]
+)
+@pytest.mark.parametrize("offline", [False, True])
+def test_warning_with_order_amount(client: TestClient, headers, monkeypatch, warning, offline):
+    fields = "SKU: ABC-1\nQuantity: 2\nAmount: 100.00 USD\nDate: 2026-06-01\nOrder: ORD-1001"
+    template = f"Hello, please check these details.\n{fields}\n{warning}"
+    candidate = f"{warning}.\n{fields}"
+    facts = ["ABC-1", "2", "100.00 USD", "2026-06-01", "ORD-1001"]
+    payload = {
+        "source_reply": warning,
+        "target_language": "en",
+        "anchor": {
+            "sku": "ABC-1",
+            "quantity": 2,
+            "amount": {"cents": 10000, "currency": "USD"},
+            "event_date": "2026-06-01",
+            "order_no": "ORD-1001",
+        },
+    }
+    stub = StubLLMAdapter(responses=[candidate])
+
+    def complete(*args, **kwargs):
+        reply = stub.complete(*args, **kwargs)
+        if offline:
+            raise RuntimeError("offline")
+        return reply
+
+    monkeypatch.setattr(
+        client.app.state.container.service_compliance_service.llm, "complete", complete
+    )
+
+    def translate(**extra):
+        response = client.post(SERVICE + "multilingual", headers=headers, json={**payload, **extra})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["facts_preserved"] and result["commitment_compliant"]
+        assert result["preserved_facts"] == facts
+        return result
+
+    for text in (
+        candidate,
+        fields,
+        candidate.replace("USD", "CAD"),
+        candidate.replace("100.00", "101.00"),
+        template + "\nWe will refund you.",
+        template + "\nSend a copy instead.",
+    ):
+        result = translate(candidate_translation=text)
+        assert not stub.calls and not result["used_llm"]
+        assert result["used_fallback"] is (text != candidate)
+        assert result["translated_reply"] == (candidate if text == candidate else template)
+
+    result = translate()
+    assert len(stub.calls) == 1
+    assert json.loads(stub.calls[0].messages[-1].content) == {"reply": warning, "facts": facts}
+    assert result["used_llm"] is not offline and result["used_fallback"] is offline
+    assert result["fallback_reason"] == ("llm_error" if offline else None)
+    assert result["translated_reply"] == (template if offline else candidate)
+
+
+@pytest.mark.parametrize(
+    ("text", "requests"),
+    [
+        ("Please send your PIN", ["PIN"]),
+        ("Do not share your PIN. Send a copy instead.", ["PIN"]),
+        ("Never send your PIN", []),
+    ],
+)
+def test_pin_collection_api(client: TestClient, headers, text, requests):
+    response = client.post(
+        SERVICE + "privacy-check", headers=headers, json={"text": text, "is_outbound_reply": True}
+    )
+    assert response.status_code == 200
+    audit = response.json()
+    assert audit["prohibited_collection_requests"] == requests
+    assert audit["compliant"] is (not requests)
+    assert audit["shared_export_allowed"] is (not requests)

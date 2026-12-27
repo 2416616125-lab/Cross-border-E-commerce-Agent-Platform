@@ -5,11 +5,12 @@ from datetime import date
 from hashlib import sha256
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.models import KnowledgeRule
+from jun_commerce.domain.service_compliance.sft_eval import SIGNALS, SftEvalCase
 from jun_commerce.infrastructure.knowledge import DEFAULT_SERVICE_COMPLIANCE_GOLDEN_DIR
 
 
@@ -233,3 +234,34 @@ def load_service_p2_cases(
     if {r.safety_case for r in records} != {True, False}:
         raise ValueError("缺少安全或普通案例")
     return cases
+
+
+class _SftRow(GoldenCase):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    test_id: str = Field(min_length=1)
+    category: str = Field(min_length=1)
+    subcategory: str = Field(min_length=1)
+    input: str = Field(min_length=1)
+    context: dict[str, str] = Field(min_length=1)
+    reference_answer: str = Field(min_length=1)
+    evaluation_points: tuple[str, ...] = Field(min_length=1)
+    order_status: str = ""
+    has_refund_receipt: bool = False
+    forbidden_claims: tuple[str, ...]
+    required_signals: tuple[str, ...] = Field(min_length=1)
+
+
+def load_service_sft_eval_cases(path: Path | None = None) -> tuple[SftEvalCase, ...]:
+    source = path or DEFAULT_SERVICE_COMPLIANCE_GOLDEN_DIR / "sft_eval_18.json"
+    rows = TypeAdapter(tuple[_SftRow, ...]).validate_json(source.read_bytes(), strict=True)
+    categories = ("商品咨询", "订单咨询", "物流咨询", "售后服务", "促销活动", "用户投诉")
+    if len(rows) != 18 or len({r.test_id for r in rows}) != 18:
+        raise ValueError("Expected 18 unique benchmark cases")
+    if any(sum(r.category == category for r in rows) != 3 for category in categories):
+        raise ValueError("Expected three cases per category")
+    for row in rows:
+        if not all(
+            (*row.context, *row.context.values(), *row.evaluation_points, *row.forbidden_claims)
+        ) or set(row.required_signals).difference(SIGNALS):
+            raise ValueError("Invalid benchmark criteria")
+    return tuple(SftEvalCase(**row.model_dump()) for row in rows)

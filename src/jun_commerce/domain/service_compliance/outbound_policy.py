@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from .commitment_policy import REFUND_PHRASES, classify_refund_order_status, refund_terms
 from .knowledge_and_guards import check_commitment_boundary
 from .models import CitationClaim, CommitmentCheckResult, KnowledgeRule
-from .privacy import audit_service_privacy, is_privacy_warning, redact_outbound_text
+from .privacy import (
+    UNSUPPORTED_PAYMENT_POLICIES,
+    audit_service_privacy,
+    is_privacy_warning,
+    redact_outbound_text,
+)
 from .refund_amounts import POLICY_VALUE, StatementPurpose, amount_purpose
 
 _STATUS = frozenset(term for action in REFUND_PHRASES for term in refund_terms(action))
@@ -30,15 +35,10 @@ _APPLICATION = {
     for action in ("退货", "退款", "退货退款")
     for condition in ("需审核", "需审核后处理", "需人工审核", "仅限未拆封商品")
 }
-_PAYMENT = {
+_PAYMENT = UNSUPPORTED_PAYMENT_POLICIES | {
     "paid_cents 表示实付金额",
     "paid_cents 表示订单实付金额（分），不代表已执行退款",
 }
-_PAYMENT.update(
-    f"{channel}不支持{method}支付"
-    for channel in ("我们的门店", "本店", "本平台")
-    for method in ("信用卡", "银行卡")
-)
 _CODE = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,63}")
 _PRODUCT = re.compile(
     r"(?:无线|蓝牙|有线|快充|USB-C )?(?:耳机|充电器|手机|数据线|电源|适配器|衣服|衬衫|连衣裙|T恤)"
