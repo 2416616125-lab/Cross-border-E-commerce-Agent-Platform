@@ -1,8 +1,9 @@
 """Typed JSON contracts shared by the local and HTTP workbenches."""
 
 from collections.abc import Callable, Sequence
+from datetime import date
 from types import TracebackType
-from typing import NotRequired, Self, TypeVar
+from typing import Any, NotRequired, Self, TypeVar
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
+from jun_commerce.domain.procurement_v2.models import ProfitMetric
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
@@ -242,6 +244,27 @@ class WorkbenchApiClient:
         return self._request(
             "/api/v1/product-research/chat", Chat, s.ProductResearchChatRequest(query=query)
         )
+
+    def procurement_v2_plan(
+        self,
+        query: str,
+        *,
+        scenario_id: str | None = None,
+        as_of: date | None = None,
+        sku_keys: list[str] | None = None,
+        budget_currency: str | None = None,
+        profit_metric: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        body = s.ProcurementV2PlanRequest(
+            query=query,
+            scenario_id=scenario_id,
+            as_of=as_of,
+            sku_keys=sku_keys,
+            budget_currency=budget_currency,
+            profit_metric=ProfitMetric(profit_metric) if profit_metric is not None else None,
+        )
+        return self._request("/api/v1/procurement/v2/plan", dict[str, Any], body, key=api_key)
 
     def supply_chain_replenish(self, sku: str | None = None, api_key: str | None = None) -> Plan:
         return self._request(

@@ -1,0 +1,963 @@
+from __future__ import annotations
+
+import dataclasses
+import re
+from collections.abc import Mapping, Sequence
+from datetime import date, timedelta
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from typing import TypeVar
+
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
+from jun_commerce.domain.shared.fx import ExchangeRate, USDToCNYConverter
+from jun_commerce.domain.shared.money import Money
+from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
+from jun_commerce.domain.supply_chain.replenishment import deduct_in_transit
+
+from .models import (
+    DemandAssumption,
+    PriorityMode,
+    ProcurementGoal,
+    ProcurementPlanOption,
+    ProcurementV2Result,
+    ProfitMetric,
+    RuleValidationIssue,
+    SkuAllocationLine,
+    SkuCrossModuleFact,
+    ToolInvestigationRecord,
+)
+from .ports import ProcurementV2DataPort
+
+_T = TypeVar("_T")
+
+
+def _unique(values: set[_T]) -> _T | None:
+    return next(iter(values)) if len(values) == 1 else None
+
+
+_JSON_STRING = r'"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+_JSON_NUMBER = r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+_JSON_SPACE = r"[ \t\r\n]*"
+_JSON_MEMBER = re.compile(
+    rf"{_JSON_SPACE}({_JSON_STRING}){_JSON_SPACE}:{_JSON_SPACE}"
+    rf"({_JSON_STRING}|{_JSON_NUMBER}|true|false|null){_JSON_SPACE}([,}}])"
+)
+_JSON_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+_JSON_LITERALS = {"true": True, "false": False, "null": None}
+
+
+def _json_string(token: str) -> str:
+    def unescape(match: re.Match[str]) -> str:
+        code = match[1]
+        if code.startswith("u"):
+            return chr(int(code[1:], 16))
+        return _JSON_ESCAPES.get(code, code)
+
+    text = re.sub(r"\\(u[0-9a-fA-F]{4}|.)", unescape, token[1:-1])
+    # Combine escaped UTF-16 surrogate pairs.
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+
+
+def _parse_flat_json(payload: str) -> dict[str, object] | None:
+    payload = payload.strip(" \t\r\n")
+    if not payload.startswith("{"):
+        return None
+    if re.fullmatch(r"\{[ \t\r\n]*\}", payload):
+        return {}
+
+    fields: dict[str, object] = {}
+    pos = 1
+    while member := _JSON_MEMBER.match(payload, pos):
+        key, token, separator = member.groups()
+        value: object
+        if token.startswith('"'):
+            value = _json_string(token)
+        elif token in _JSON_LITERALS:
+            value = _JSON_LITERALS[token]
+        else:
+            try:
+                value = Decimal(token) if re.search(r"[.eE]", token) else int(token)
+            except (ValueError, ArithmeticError):
+                return None
+        fields[_json_string(key)] = value
+        pos = member.end()
+        if separator == "}":
+            return fields if pos == len(payload) else None
+    return None
+
+
+def _extract(llm: LLMPort, text: str) -> dict[str, object] | None:
+    prompt = (
+        "Extract JSON horizon_days, budget_limit (major units), budget_currency, "
+        "priority (high_profit/low_stockout_risk/balanced), profit_metric "
+        "(unit_contribution_margin/gross_margin_rate). Use null for unknown fields. Input: " + text
+    )
+    try:
+        generate = getattr(llm, "generate_json", None)
+        payload = (
+            generate(prompt)
+            if callable(generate)
+            else llm.complete((LLMMessage("user", prompt),)).content
+        )
+        if isinstance(payload, str):
+            return _parse_flat_json(payload)
+        return dict(payload) if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _matches(value: object, actual: Decimal | int | None) -> bool:
+    if type(value) not in (int, str, Decimal) or actual is None:
+        return False
+    return bool(re.fullmatch(r"\d+(?:\.\d+)?", str(value))) and Decimal(str(value)) == actual
+
+
+SKU_IDENTIFIER = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+_SEPARATORS = r"\s，,。.;；!！?？"
+_BUDGET_CORE = (
+    rf"(?<![^{_SEPARATORS}])(?:本次|本期)?(?:采购)?预算"
+    r"(?:[^\S\r\n]*(?:控制在|上限(?:为)?|不超过|为|[:：=]))?[^\S\r\n]*"
+    r"(?:(?P<prefix>人民币|CNY|USD|美元)[^\S\r\n]*)?"
+    r"(?P<number>\d{1,18}(?:\.\d{1,6})?)(?!\d|[.,]\d)"
+    r"(?:[^\S\r\n]*(?P<scale>万))?"
+    r"(?:[^\S\r\n]*(?P<unit>元|人民币|CNY|美元|USD))?"
+    r"(?:[^\S\r\n]*(?P<limit>以内|以下))?"
+    rf"(?P<boundary>(?=[{_SEPARATORS}]|$))?"
+)
+_PRIORITY_TOKENS = {
+    "高利润商品": PriorityMode.HIGH_PROFIT,
+    "高利润": PriorityMode.HIGH_PROFIT,
+    "低缺货风险商品": PriorityMode.LOW_STOCKOUT_RISK,
+    "低缺货风险": PriorityMode.LOW_STOCKOUT_RISK,
+    "均衡补货": PriorityMode.BALANCED,
+    "均衡": PriorityMode.BALANCED,
+}
+_METRIC_TOKENS = {
+    "单位贡献利润": ProfitMetric.UNIT_CONTRIBUTION_MARGIN,
+    "单件贡献利润": ProfitMetric.UNIT_CONTRIBUTION_MARGIN,
+    "单位贡献": ProfitMetric.UNIT_CONTRIBUTION_MARGIN,
+    "单件贡献": ProfitMetric.UNIT_CONTRIBUTION_MARGIN,
+    "毛利率": ProfitMetric.GROSS_MARGIN_RATE,
+    **{metric.value: metric for metric in ProfitMetric},
+}
+
+
+def _token_choices(tokens: Mapping[str, object]) -> str:
+    return "|".join(re.escape(token) for token in sorted(tokens, key=len, reverse=True))
+
+
+_GOAL_TOKEN = re.compile(
+    rf"[{_SEPARATORS}]+"
+    r"|(?:帮我检查)?(?:未来[^\S\r\n]*)?(?P<days>\d{1,7})[^\S\r\n]*天(?:的库存风险)?"
+    rf"|{_BUDGET_CORE}"
+    rf"|(?:优先保障)?(?P<priority>{_token_choices(_PRIORITY_TOKENS)})"
+    rf"|(?:按|以|利润指标[:：=]?)?(?P<metric>{_token_choices(_METRIC_TOKENS)})"
+    r"|(?:请)?(?:给我一个|给出|制定|生成)采购方案"
+    r"|(?:(?:邮箱|电话|联系方式|contact)[^\S\r\n]*[:：=]?[^\S\r\n]*)?\[(?:email|phone)\]",
+    re.I,
+)
+
+
+_CNY_UNITS = {"元", "人民币", "CNY"}
+
+
+@dataclasses.dataclass
+class _GoalEvidence:
+    days: set[int] = dataclasses.field(default_factory=set)
+    amounts: set[Decimal] = dataclasses.field(default_factory=set)
+    currencies: set[str] = dataclasses.field(default_factory=set)
+    metrics: set[ProfitMetric] = dataclasses.field(default_factory=set)
+    priorities: set[PriorityMode] = dataclasses.field(default_factory=set)
+    missing_currency: bool = False
+    unsupported: bool = False
+    unverified: bool = False
+
+    def add_budget(self, match: re.Match[str], explicit: str | None) -> None:
+        prefix = (match["prefix"] or "").upper()
+        unit = (match["unit"] or "").upper()
+        limit = match["limit"]
+        self.amounts.add(Decimal(match["number"]) * (10000 if match["scale"] else 1))
+        for token in (prefix, unit):
+            if token:
+                self.currencies.add("CNY" if token in _CNY_UNITS else "USD")
+        if not unit and not prefix and not explicit:
+            self.missing_currency = True
+        if (
+            match["boundary"] is None
+            or (limit == "以下" and unit in {"USD", "CNY"})
+            or (limit and not unit and (prefix or explicit or "").upper() in {"USD", "美元"})
+        ):
+            self.unsupported = True
+
+    def budget(self) -> tuple[Decimal | None, set[str], bool]:
+        if self.unsupported or self.unverified or len(self.amounts) != 1:
+            return None, set(), self.unsupported
+        return _unique(self.amounts), set() if self.missing_currency else self.currencies, False
+
+
+def _goal_evidence(text: str, explicit_budget_currency: str | None) -> _GoalEvidence:
+    """Only tokens consumed by the verifier can authorize goal fields."""
+    evidence = _GoalEvidence()
+    pos = 0
+    while match := _GOAL_TOKEN.match(text, pos):
+        if digits := match["days"]:
+            evidence.days.add(int(digits))
+        elif match["number"]:
+            evidence.add_budget(match, explicit_budget_currency)
+        elif token := match["metric"]:
+            metric = _METRIC_TOKENS.get(token.casefold())
+            if metric is None:
+                break
+            evidence.metrics.add(metric)
+        elif token := match["priority"]:
+            evidence.priorities.add(_PRIORITY_TOKENS[token.casefold()])
+        pos = match.end()
+    evidence.unverified = pos != len(text)
+    return evidence
+
+
+def _budget_evidence(
+    text: str, explicit: str | None = None
+) -> tuple[Decimal | None, set[str], bool]:
+    """Inspect standalone budget mentions without authorizing the surrounding goal."""
+    evidence = _GoalEvidence()
+    mentions = text.count("预算")
+    for match in _GOAL_TOKEN.finditer(text):
+        if match["number"]:
+            evidence.add_budget(match, explicit)
+            mentions -= 1
+    evidence.unverified = mentions != 0
+    return evidence.budget()
+
+
+def _resolve_goal_field(
+    evidence: set[_T], explicit: _T | None, fields: Mapping[str, object] | None, key: str
+) -> _T | None:
+    """Explicit input can fill a gap. Extraction can confirm evidence but never supply it."""
+    candidates = evidence if explicit is None else evidence | {explicit}
+    value = _unique(candidates)
+    if fields is not None:
+        extracted = fields.get(key)
+        if (evidence or extracted is not None) and extracted != value:
+            return None
+    return value
+
+
+def parse_procurement_goal(
+    query: str,
+    *,
+    llm: LLMPort | None = None,
+    explicit_budget_currency: str | None = None,
+    explicit_profit_metric: ProfitMetric | None = None,
+) -> ProcurementGoal:
+    privacy = analyze_privacy(query)
+    text = privacy.redacted_text
+    evidence = _goal_evidence(text, explicit_budget_currency)
+    export_allowed = not evidence.unverified and privacy.sanitized_export_allowed
+    fields = _extract(llm, text) if export_allowed and llm is not None else None
+    days = _unique(evidence.days)
+    amount, currencies, unsupported = evidence.budget()
+    authorized_amount = amount is not None
+    currency = _resolve_goal_field(
+        currencies,
+        explicit_budget_currency.upper() if explicit_budget_currency is not None else None,
+        fields,
+        "budget_currency",
+    )
+    metric = _resolve_goal_field(evidence.metrics, explicit_profit_metric, fields, "profit_metric")
+    priority_unclear = len(evidence.priorities) > 1
+    explicit_text_priority = _unique(evidence.priorities)
+    priority = explicit_text_priority or PriorityMode.BALANCED
+    if fields is not None:
+        if not _matches(fields.get("horizon_days"), days):
+            days = None
+        if not _matches(fields.get("budget_limit"), amount):
+            amount = None
+        raw_priority = fields.get("priority")
+        if explicit_text_priority is not None or raw_priority is not None:
+            priority_unclear = priority_unclear or raw_priority != priority.value
+    if not authorized_amount or unsupported or currency not in ("CNY", "USD"):
+        currency = None
+    if not days:
+        days = None
+    valid_amount = amount is not None and amount > 0 and amount * 100 == int(amount * 100)
+    questions = tuple(
+        q
+        for absent, q in (
+            (
+                not export_allowed,
+                "输入包含未确认的限定或附加上下文，请仅提供明确的本次采购周期、预算金额及币种和利润指标。",
+            ),
+            (days is None, "请确认预测周期（天）。"),
+            (not valid_amount, "请确认采购预算金额。"),
+            (unsupported, "暂不支持该预算表述，请用 CNY 或 USD 明确采购预算上限。"),
+            (currency is None and not unsupported, "请确认预算币种（CNY 或 USD）。"),
+            (priority_unclear, "请确认保障优先级（高利润、低缺货风险或均衡）。"),
+            (metric is None, "请确认利润指标（单位贡献利润或毛利率）。"),
+        )
+        if absent
+    )
+    budget = (
+        Money.from_decimal(amount, currency)
+        if not questions and currency is not None and amount is not None
+        else None
+    )
+    raw_request = text if export_allowed else "[redacted_unverified_input]"
+    return ProcurementGoal(
+        days, budget, currency, priority, metric, bool(questions), questions, raw_request
+    )
+
+
+def detect_sales_spikes(
+    facts: Sequence[SkuCrossModuleFact], *, spike_ratio: Decimal = Decimal("1.5")
+) -> tuple[SkuCrossModuleFact, ...]:
+    return tuple(
+        f
+        for f in facts
+        if f.daily_sales is not None
+        and f.baseline_daily_sales is not None
+        and f.baseline_daily_sales > 0
+        and f.daily_sales >= f.baseline_daily_sales * spike_ratio
+    )
+
+
+def _scale(currency: str, fx: ExchangeRate | None) -> int:
+    """Use a common sub-cent unit for both currencies, including inverse FX."""
+    if fx is None:
+        return 1
+    numerator, denominator = fx.rate.as_integer_ratio()
+    return denominator if currency == "CNY" else numerator
+
+
+def _scaled_cost(value: Money, currency: str, fx: ExchangeRate | None) -> int:
+    scale = _scale(currency, fx)
+    if value.currency == currency:
+        return value.cents * scale
+    if {value.currency, currency} != {"USD", "CNY"} or fx is None:
+        raise ValueError("currency_mismatch")
+    # Convert a whole block so the inverse rate never needs recurring decimals.
+    block = Money(value.cents * scale, value.currency)
+    exact = USDToCNYConverter().convert(block, fx)[1]
+    numerator, denominator = exact.as_integer_ratio()
+    return numerator * 100 // denominator
+
+
+def _cents(value: Money, currency: str, fx: ExchangeRate | None) -> Decimal:
+    if value.currency == currency:
+        return Decimal(value.cents)
+    if {value.currency, currency} != {"USD", "CNY"} or fx is None:
+        raise ValueError("currency_mismatch")
+    return USDToCNYConverter().convert(value, fx)[1] * 100
+
+
+def _missing(f: SkuCrossModuleFact, metric: ProfitMetric | None = None) -> tuple[str, ...]:
+    gaps = list(f.data_gaps)
+    if metric == ProfitMetric.GROSS_MARGIN_RATE and f.gross_margin_rate is None:
+        gaps.append("gross_margin_rate")
+    for field in (
+        "daily_sales",
+        "available_qty",
+        "unit_cost",
+        "unit_profit",
+        "lead_time_days",
+        "moq",
+        "carton_qty",
+    ):
+        value = getattr(f, field)
+        if value is None or (field in ("moq", "carton_qty") and value <= 0):
+            gaps.append(field)
+    return tuple(gaps)
+
+
+def validate_plan_constraints(
+    facts: Sequence[SkuCrossModuleFact],
+    allocations: Mapping[str, int],
+    budget_limit: Money,
+    *,
+    fx: ExchangeRate | None = None,
+) -> tuple[RuleValidationIssue, ...]:
+    issues = []
+    total = rounded = 0
+    by_key = {f.sku_key: f for f in facts}
+    for key, qty in allocations.items():
+        f = by_key.get(key)
+        if f is None or type(qty) is not int or qty < 0:
+            issues.append(
+                RuleValidationIssue(key, "invalid_allocation", "Unknown SKU or invalid quantity")
+            )
+            continue
+        if not qty:
+            continue
+        if _missing(f):
+            issues.append(RuleValidationIssue(key, "missing_data", ", ".join(_missing(f))))
+            continue
+        assert (
+            f.unit_cost
+            and f.unit_profit
+            and f.carton_qty
+            and f.moq
+            and f.lead_time_days is not None
+        )
+        if f.unit_cost.cents <= 0:
+            issues.append(RuleValidationIssue(key, "invalid_cost", "Positive cost required"))
+        if f.supplier_compliant is not True:
+            issues.append(
+                RuleValidationIssue(key, "supplier_noncompliant", "Supplier not compliant")
+            )
+        if f.lead_time_days < 0:
+            issues.append(RuleValidationIssue(key, "invalid_lead_time", "Negative lead time"))
+        if qty < f.moq:
+            issues.append(RuleValidationIssue(key, "moq_violation", f"MOQ {f.moq}"))
+        if qty % f.carton_qty:
+            issues.append(RuleValidationIssue(key, "carton_violation", f"Carton {f.carton_qty}"))
+        try:
+            cost = _scaled_cost(f.unit_cost, budget_limit.currency, fx)
+            _cents(f.unit_profit, budget_limit.currency, fx)
+        except ValueError:
+            issues.append(
+                RuleValidationIssue(key, "currency_mismatch", "Dated USD/CNY FX required")
+            )
+            continue
+        total += cost * qty
+        rounded += cost * (qty + (-qty % f.carton_qty))
+    if max(total, rounded) > budget_limit.cents * _scale(budget_limit.currency, fx):
+        issues.append(
+            RuleValidationIssue(
+                None, "budget_exceeded", "Aggregate or full-carton cost exceeds budget"
+            )
+        )
+    return tuple(issues)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Demand:
+    fact: SkuCrossModuleFact
+    sales: Decimal
+    cost: int
+    scale: int
+    profit: Decimal
+    need: int
+    target: int
+    stockout: date | None
+    baseline_fulfilled: Decimal
+    arrivals: tuple[tuple[date, int], ...]
+
+
+def _fulfillment(
+    f: SkuCrossModuleFact,
+    sales: Decimal,
+    arrivals: tuple[tuple[date, int], ...],
+    days: int,
+    order: int = 0,
+) -> tuple[date | None, Decimal]:
+    """Group consecutive days without arrivals. Unfilled sales never carry forward."""
+    assert f.available_qty is not None and f.lead_time_days is not None
+    balance = Decimal(f.available_qty)
+    schedule = {(day - f.as_of).days: qty for day, qty in arrivals}
+    if order and f.lead_time_days < days:
+        schedule[f.lead_time_days] = schedule.get(f.lead_time_days, 0) + order
+    schedule[days] = 0
+    start = 0
+    fulfilled = Decimal(0)
+    stockout = None
+    for end, arrival in sorted(schedule.items()):
+        demand = sales * (end - start)
+        if end > start and sales and balance <= demand and stockout is None:
+            cover = int((balance / sales).to_integral_value(rounding=ROUND_CEILING))
+            stockout = f.as_of + timedelta(days=start + max(0, cover - 1))
+        sold = min(balance, demand)
+        fulfilled += sold
+        balance += arrival - sold
+        start = end
+    return stockout, fulfilled
+
+
+def _demand(
+    f: SkuCrossModuleFact, sales: Decimal, days: int, currency: str, fx: ExchangeRate | None
+) -> _Demand:
+    assert f.available_qty is not None and f.moq and f.carton_qty and f.unit_cost and f.unit_profit
+    transit, ids = deduct_in_transit(f.in_transit, f.as_of + timedelta(days=days - 1))
+    schedule: dict[date, int] = {}
+    by_id = {s.shipment_id: s for s in f.in_transit}
+    for shipment_id in ids:
+        s = by_id[shipment_id]
+        eta = max(f.as_of, s.eta_available)
+        schedule[eta] = schedule.get(eta, 0) + s.qty
+    arrivals = tuple(sorted(schedule.items()))
+    short = sales * (days + f.safety_days) - f.available_qty - transit
+    need = max(0, int(short.to_integral_value(rounding=ROUND_CEILING)))
+    target = max(need, f.moq) if need else 0
+    return _Demand(
+        f,
+        sales,
+        _scaled_cost(f.unit_cost, currency, fx),
+        _scale(currency, fx),
+        _cents(f.unit_profit, currency, fx),
+        need,
+        target + (-target % f.carton_qty),
+        *_fulfillment(f, sales, arrivals, days),
+        arrivals,
+    )
+
+
+def _fit(ranked: Sequence[_Demand], budget: Money) -> dict[str, int]:
+    left = budget.cents * ranked[0].scale
+    result = {}
+    for item in ranked:
+        f = item.fact
+        assert f.carton_qty and f.moq
+        qty = min(item.target, int(left // item.cost))
+        qty -= qty % f.carton_qty
+        if qty >= f.moq:
+            result[f.sku_key] = qty
+            left -= qty * item.cost
+    return result
+
+
+def _round(cents: Decimal) -> int:
+    return int(cents.to_integral_value(rounding=ROUND_HALF_UP))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Simulation:
+    option: ProcurementPlanOption
+    unmet_demand: Decimal
+
+
+def _option(
+    name: str,
+    assumption: DemandAssumption,
+    items: Sequence[_Demand],
+    allocation: Mapping[str, int],
+    budget: Money,
+    days: int,
+    rounds: int,
+    issues: tuple[RuleValidationIssue, ...],
+    metric: ProfitMetric,
+) -> _Simulation:
+    unmet_demand = Decimal(0)
+    lines = []
+    risks = []
+    cost = 0
+    profit = 0
+    scale = items[0].scale
+
+    def rounded_cost(value: int) -> int:
+        return (2 * value + scale) // (2 * scale)
+
+    for item in items:
+        f = item.fact
+        assert f.available_qty is not None and f.lead_time_days is not None
+        qty = allocation.get(f.sku_key, 0)
+        deferred = max(0, item.need - qty)
+        out, fulfilled = _fulfillment(f, item.sales, item.arrivals, days, qty)
+        unmet_demand += max(Decimal(0), item.sales * days - fulfilled)
+        risk = f"{f.sku_key}: deferred {deferred}, stockout {out}" if deferred or out else None
+        if qty and f.lead_time_days >= days:
+            risk = (risk or f.sku_key) + ": late arrival outside planning horizon"
+        if risk:
+            risks.append(risk)
+        # Round cumulative totals so fractional FX cents reconcile across lines.
+        new_cost = cost + qty * item.cost
+        protected_qty = max(Decimal(0), fulfilled - item.baseline_fulfilled)
+        line_profit = _round(protected_qty * item.profit)
+        lines.append(
+            SkuAllocationLine(
+                f.sku_key,
+                f.supplier_id or "",
+                qty,
+                f.as_of,
+                f.as_of + timedelta(days=f.lead_time_days),
+                Money(rounded_cost(new_cost) - rounded_cost(cost), budget.currency),
+                Money(line_profit, budget.currency),
+                Decimal(f.available_qty) / item.sales if item.sales else None,
+                Decimal(f.available_qty + qty) / item.sales if item.sales else None,
+                out,
+                deferred,
+                risk,
+                (
+                    f.evidence_updated_at or f.as_of.isoformat(),
+                    f"sales={item.sales}, available={f.available_qty}, arrivals={item.arrivals}",
+                    f"cost={f.unit_cost}, profit={f.unit_profit}",
+                    assumption.rationale,
+                ),
+            )
+        )
+        cost = new_cost
+        profit += line_profit
+    note = {
+        "high_profit_priority": "Prioritize profit over urgency",
+        "balanced_risk": "Protect earliest stockouts first",
+        "proposed": "Compare proposed quantities after constraint checks",
+    }[name]
+    note += f"; profit_metric={metric.value}"
+    if metric == ProfitMetric.GROSS_MARGIN_RATE:
+        note += "; " + ", ".join(
+            f"{i.fact.sku_key} gross_margin_rate={i.fact.gross_margin_rate}" for i in items
+        )
+    option = ProcurementPlanOption(
+        f"{name}:{assumption.name}",
+        name,
+        assumption.name,
+        tuple(lines),
+        tuple(line.sku_key for line in lines if line.deferred_qty),
+        Money(rounded_cost(cost), budget.currency),
+        Money(budget.cents - rounded_cost(cost), budget.currency),
+        Money(profit, budget.currency),
+        tuple(risks),
+        True,
+        issues,
+        rounds,
+        note,
+    )
+    return _Simulation(option, unmet_demand)
+
+
+def _simulate(
+    items: Sequence[_Demand],
+    assumption: DemandAssumption,
+    name: str,
+    budget: Money,
+    days: int,
+    fx: ExchangeRate | None,
+    proposal: Mapping[str, int] | None,
+    limit: int,
+    metric: ProfitMetric,
+) -> _Simulation:
+    def rank(item: _Demand) -> tuple[Decimal, Decimal, str]:
+        if metric == ProfitMetric.GROSS_MARGIN_RATE:
+            assert item.fact.gross_margin_rate is not None
+            return -item.fact.gross_margin_rate, -item.profit, item.fact.sku_key
+        return -item.profit, Decimal(0), item.fact.sku_key
+
+    ranked = sorted(items, key=rank)
+    if name == "balanced_risk":
+        ranked.sort(key=lambda i: i.stockout or date.max)
+    facts = tuple(i.fact for i in ranked)
+    initial = {i.fact.sku_key: i.need for i in ranked}
+    allocation = dict(proposal) if proposal is not None else initial
+    seen: set[tuple[tuple[str, int], ...]] = set()
+    history: list[RuleValidationIssue] = []
+    rounds = 0
+    while True:
+        errors = validate_plan_constraints(facts, allocation, budget, fx=fx)
+        if not errors and (any(allocation.values()) or not any(initial.values())):
+            return _option(
+                name, assumption, ranked, allocation, budget, days, rounds, tuple(history), metric
+            )
+        history.extend(errors)
+        signature = tuple(
+            sorted((k, v) for k, v in allocation.items() if isinstance(k, str) and type(v) is int)
+        )
+        if signature in seen or rounds >= limit:
+            break
+        seen.add(signature)
+        allocation = _fit(ranked, budget)
+        rounds += 1
+        if not allocation and any(initial.values()):
+            for i in ranked:
+                if i.need:
+                    history.append(
+                        RuleValidationIssue(
+                            i.fact.sku_key,
+                            "minimum_batch_unaffordable",
+                            f"MOQ {i.fact.moq}, carton {i.fact.carton_qty} exceed budget",
+                        )
+                    )
+            break
+    return _Simulation(_failed(budget, tuple(history), rounds), Decimal(0))
+
+
+def _failed(
+    budget: Money, issues: tuple[RuleValidationIssue, ...], rounds: int = 0
+) -> ProcurementPlanOption:
+    zero = Money(0, budget.currency)
+    return ProcurementPlanOption(
+        "failed",
+        "failed",
+        "recent_continuation",
+        (),
+        (),
+        zero,
+        budget,
+        zero,
+        (),
+        False,
+        issues,
+        rounds,
+        "No validated allocation",
+    )
+
+
+def _stockout_risk(simulation: _Simulation) -> tuple[int, Decimal]:
+    return (
+        sum(line.estimated_stockout_date is not None for line in simulation.option.lines),
+        simulation.unmet_demand,
+    )
+
+
+def _weighted_margin_rate(
+    option: ProcurementPlanOption, facts_by_sku: Mapping[str, SkuCrossModuleFact]
+) -> Decimal:
+    weighted = Decimal(0)
+    ordered = 0
+    for line in option.lines:
+        rate = facts_by_sku[line.sku_key].gross_margin_rate
+        assert rate is not None
+        weighted += Decimal(line.order_qty) * rate
+        ordered += line.order_qty
+    return weighted / ordered if ordered else Decimal(0)
+
+
+def _recommendation_key(
+    simulation: _Simulation,
+    *,
+    target_assumption: str,
+    priority: PriorityMode,
+    profit_metric: ProfitMetric,
+    preferred_name: str,
+    facts_by_sku: Mapping[str, SkuCrossModuleFact],
+) -> tuple[int | Decimal | str, ...]:
+    option = simulation.option
+    risk = _stockout_risk(simulation)
+    profit = option.total_protected_profit.cents
+    outcomes: tuple[int | Decimal, ...]
+    if priority == PriorityMode.HIGH_PROFIT:
+        outcomes = (-profit, *risk)
+        if profit_metric == ProfitMetric.GROSS_MARGIN_RATE:
+            outcomes = (-_weighted_margin_rate(option, facts_by_sku), *outcomes)
+    elif priority == PriorityMode.BALANCED:
+        stockouts, unmet = risk
+        outcomes = (stockouts, -profit, unmet)
+    else:
+        outcomes = (*risk, -profit)
+    return (
+        option.assumption_name != target_assumption,
+        *outcomes,
+        option.total_cost.cents,
+        option.name != preferred_name,
+        option.plan_id,
+    )
+
+
+def plan_procurement_v2(
+    goal: ProcurementGoal,
+    facts: Sequence[SkuCrossModuleFact],
+    *,
+    requested_sku_keys: Sequence[str] | None = None,
+    data_port: ProcurementV2DataPort | None = None,
+    fx: ExchangeRate | None = None,
+    proposed_allocations: Mapping[str, int] | None = None,
+    max_replan_rounds: int = 3,
+) -> ProcurementV2Result:
+    missing: list[str] = []
+    details: list[str] = []
+    records: list[ToolInvestigationRecord] = []
+
+    def result(
+        status: str,
+        reason: str,
+        plans: tuple[ProcurementPlanOption, ...] = (),
+        chosen: str | None = None,
+    ) -> ProcurementV2Result:
+        return ProcurementV2Result(
+            status,
+            goal,
+            tuple(records),
+            plans,
+            chosen,
+            reason,
+            tuple(missing),
+            tuple(details),
+            0,
+            "Planning creates no PO. Execution requires existing RBAC and approval workflow.",
+        )
+
+    budget = goal.budget_limit
+    days = goal.horizon_days
+    if (
+        goal.clarification_needed
+        or not days
+        or days < 0
+        or not budget
+        or budget.cents <= 0
+        or budget.currency != goal.budget_currency
+        or not goal.profit_metric
+    ):
+        return result("needs_clarification", "Confirm horizon, budget, currency and profit metric")
+    returned = {f.sku_key for f in facts}
+    for key in dict.fromkeys(requested_sku_keys or ()):
+        if key not in returned:
+            privacy = analyze_privacy(key)
+            if not privacy.original_export_allowed or not re.fullmatch(SKU_IDENTIFIER, key):
+                missing.append("[invalid_sku]")
+                details.append("[invalid_sku]: supply a valid SKU identifier for snapshot lookup")
+                continue
+            missing.append(key)
+            details.append(
+                f"{key}: cannot assess demand, profit or arrival; supply dated SKU snapshot "
+                "with sales, stock, transit, cost, profit, supplier constraints and lead time"
+            )
+    complete: list[SkuCrossModuleFact] = []
+    blocked: list[RuleValidationIssue] = []
+    seen: set[str] = set()
+    for f in facts:
+        if f.sku_key in seen:
+            blocked.append(RuleValidationIssue(f.sku_key, "duplicate_sku", "Duplicate snapshot"))
+            continue
+        seen.add(f.sku_key)
+        gaps = _missing(f, goal.profit_metric)
+        if gaps:
+            missing.append(f.sku_key)
+            details.append(
+                f"{f.sku_key}: cannot assess profit, arrival or quantity; supply {', '.join(gaps)}"
+            )
+            continue
+        assert f.moq and f.carton_qty and f.available_qty is not None and f.daily_sales is not None
+        if days > (date.max - f.as_of).days + 1 or (
+            f.lead_time_days is not None and f.lead_time_days > (date.max - f.as_of).days
+        ):
+            blocked.append(RuleValidationIssue(f.sku_key, "invalid_date", "Date outside calendar"))
+        if f.available_qty < 0 or f.daily_sales < 0 or f.safety_days < 0:
+            blocked.append(
+                RuleValidationIssue(
+                    f.sku_key, "invalid_input", "Negative inventory, sales or safety"
+                )
+            )
+        minimum = f.moq + (-f.moq % f.carton_qty)
+        blocked.extend(
+            issue
+            for issue in validate_plan_constraints((f,), {f.sku_key: minimum}, budget, fx=fx)
+            if issue.code != "budget_exceeded"
+        )
+        complete.append(f)
+    if blocked:
+        return result("infeasible", blocked[0].code, (_failed(budget, tuple(blocked)),))
+    if not complete:
+        return result("incomplete_data", "No complete SKU snapshots")
+    recent = {f.sku_key: f.daily_sales for f in complete if f.daily_sales is not None}
+    reverted = recent.copy()
+    for spike in detect_sales_spikes(complete):
+        if data_port is None:
+            continue
+        for record in data_port.investigate_sales_spike(spike.sku_key, spike.as_of):
+            if record.sku_key != spike.sku_key:
+                continue
+            records.append(record)
+            if (
+                record.verified is True
+                and record.finding == "promo_ending_soon"
+                and record.evidence_source.strip()
+            ):
+                assert spike.baseline_daily_sales is not None
+                reverted[spike.sku_key] = spike.baseline_daily_sales
+    assumptions = [
+        DemandAssumption("recent_continuation", tuple(recent.items()), "Recent sales continue")
+    ]
+    if reverted != recent:
+        assumptions.append(
+            DemandAssumption(
+                "post_promo_reversion",
+                tuple(reverted.items()),
+                "Verified promotion ending soon; return to baseline",
+            )
+        )
+    options = []
+    for scenario in assumptions:
+        sales = dict(scenario.daily_sales_by_sku)
+        items = [_demand(f, sales[f.sku_key], days, budget.currency, fx) for f in complete]
+        if proposed_allocations is not None and scenario == assumptions[0]:
+            options.append(
+                _simulate(
+                    items,
+                    scenario,
+                    "proposed",
+                    budget,
+                    days,
+                    fx,
+                    proposed_allocations,
+                    max_replan_rounds,
+                    goal.profit_metric,
+                )
+            )
+        for name in ("high_profit_priority", "balanced_risk"):
+            options.append(
+                _simulate(
+                    items,
+                    scenario,
+                    name,
+                    budget,
+                    days,
+                    fx,
+                    None,
+                    max_replan_rounds,
+                    goal.profit_metric,
+                )
+            )
+    valid = tuple(o for o in options if o.option.validation_passed)
+    if not valid:
+        return result("infeasible", "No feasible batch under budget", (options[-1].option,))
+    preferred = (
+        "high_profit_priority" if goal.priority == PriorityMode.HIGH_PROFIT else "balanced_risk"
+    )
+    facts_by_sku = {f.sku_key: f for f in complete}
+    metric = goal.profit_metric
+    winner = min(
+        valid,
+        key=lambda o: _recommendation_key(
+            o,
+            target_assumption=assumptions[-1].name,
+            priority=goal.priority,
+            profit_metric=metric,
+            preferred_name=preferred,
+            facts_by_sku=facts_by_sku,
+        ),
+    )
+    chosen = winner.option
+    reason = next(a.rationale for a in assumptions if a.name == chosen.assumption_name)
+    stockout_order = "fewest stockout SKUs"
+    demand_order = "least unmet demand"
+    risk_order = f"{stockout_order}, {demand_order}"
+    profit_order = "highest protected profit"
+    by_margin = (
+        goal.priority == PriorityMode.HIGH_PROFIT and metric == ProfitMetric.GROSS_MARGIN_RATE
+    )
+    if by_margin:
+        profit_order = f"highest weighted margin rate, {profit_order}"
+    if goal.priority == PriorityMode.HIGH_PROFIT:
+        order = f"{profit_order}, {risk_order}"
+    elif goal.priority == PriorityMode.BALANCED:
+        order = f"{stockout_order}, {profit_order}, {demand_order}"
+    else:
+        order = f"{risk_order}, {profit_order}"
+    reason += (
+        f". Selected {chosen.plan_id} by {order}, then lowest cost. "
+        f"Ties favor {preferred}, then plan ID"
+    )
+    if fx is not None and any(
+        price is not None and price.currency != budget.currency
+        for fact in complete
+        for price in (fact.unit_cost, fact.unit_profit)
+    ):
+        reason += f". USD/CNY {fx.rate} ({fx.fx_source}, {fx.fx_date})"
+
+    def describe(simulation: _Simulation) -> str:
+        option = simulation.option
+        stockouts, unmet = _stockout_risk(simulation)
+        margin = (
+            f", weighted margin rate {_weighted_margin_rate(option, facts_by_sku)}"
+            if by_margin
+            else ""
+        )
+        return (
+            f"{option.plan_id}: cost {option.total_cost.cents}, "
+            f"protected profit {option.total_protected_profit.cents}, "
+            f"stockout SKUs {stockouts}, unmet demand {unmet:f}{margin}"
+        )
+
+    comparison = "; ".join(map(describe, valid))
+    return result(
+        "planned",
+        f"{reason}. {chosen.tradeoff_note}. {budget.currency} cents: {comparison}",
+        tuple(sim.option for sim in valid),
+        chosen.plan_id,
+    )

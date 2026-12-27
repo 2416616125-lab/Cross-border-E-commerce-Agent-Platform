@@ -25,6 +25,8 @@ from jun_commerce.domain.ads_operations import (
     ExperimentDesignInput,
     FunnelDiagnosis,
 )
+from jun_commerce.domain.procurement_v2.models import ProfitMetric
+from jun_commerce.domain.procurement_v2.planner import SKU_IDENTIFIER
 from jun_commerce.domain.product_research.models import Marketplace
 from jun_commerce.domain.profit_reconciliation.models import DeductionScopeItem, DeductionStatus
 from jun_commerce.domain.profit_reconciliation.p2_governance import (
@@ -34,6 +36,7 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 )
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
 from jun_commerce.domain.shared.accounts import AccountAuditEntry, AccountType, FeatureCode
 from jun_commerce.domain.shared.control_plane import (
@@ -86,6 +89,30 @@ class ProductResearchPipelineRequest(RequestModel):
     marketplace: Marketplace = Marketplace.US
     timeframe: Text | None = None
     additional_params: dict[str, str] = Field(default_factory=dict)
+
+
+def _validate_requested_sku(item: str) -> str:
+    if not analyze_privacy(item).original_export_allowed:
+        raise ValueError("Invalid SKU identifier")
+    return item
+
+
+class ProcurementV2PlanRequest(RequestModel):
+    query: Text
+    scenario_id: str | None = None
+    as_of: date | None = None
+    sku_keys: (
+        list[
+            Annotated[
+                str,
+                StringConstraints(pattern=SKU_IDENTIFIER),
+                AfterValidator(_validate_requested_sku),
+            ]
+        ]
+        | None
+    ) = None
+    budget_currency: Text | None = None
+    profit_metric: ProfitMetric | None = None
 
 
 class SupplyChainReplenishRequest(RequestModel):
