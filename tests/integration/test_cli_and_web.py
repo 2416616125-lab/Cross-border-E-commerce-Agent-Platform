@@ -78,6 +78,7 @@ def test_acc_010_cache_commands() -> None:
 
 def test_acc_010_research_charts() -> None:
     with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
 
         def data(query: str) -> dict[str, object]:
             tool = client.research_chat(query)["tool_result"]
@@ -108,6 +109,7 @@ def test_acc_010_research_charts() -> None:
 
 def test_acc_002_pipeline_stage_results() -> None:
     with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
         mouse = workbench._research_chat(
             client, "full research ergonomic wireless mouse timeframe=16m"
         )
@@ -128,6 +130,7 @@ def test_acc_002_pipeline_stage_results() -> None:
 @pytest.mark.parametrize("remote", [False, True])
 def test_acc_010_pipeline_charts(remote: bool) -> None:
     with WorkbenchApiClient() as client, patch.object(workbench, "st") as ui:
+        client.login("ops_demo", "ops_demo-demo")
         ui.chat_input.return_value = (
             "full research ergonomic wireless mouse timeframe=16m selling_price=30 "
             "cost_price=8 shipping_fee=2 duty_rate=0.05 category=electronics "
@@ -159,6 +162,7 @@ def test_acc_010_pipeline_charts(remote: bool) -> None:
 def test_single_tool_and_replenishment_credentials() -> None:
     query = "ergonomic wireless mouse trend timeframe=16m"
     with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
         tool = client.research_chat(query)["tool_result"]
         assert tool and tool["source"] and tool["confidence"]
         assert isinstance(tool["data"], dict) and tool["data"]["trend_data"]
@@ -170,6 +174,7 @@ def test_single_tool_and_replenishment_credentials() -> None:
             assert rendered["data"] == tool["data"]
             assert str(tool["source"]) in ui.text.call_args.args[0]
             assert str(tool["confidence"]) in ui.text.call_args.args[0]
+        client.logout()
         with pytest.raises(httpx.HTTPStatusError) as denied:
             client.supply_chain_replenish(api_key="viewer-key")
         assert denied.value.response.status_code == 403
@@ -196,6 +201,7 @@ def test_golden_commands() -> None:
 
 def test_workbench_session() -> None:
     with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
         health = client.health()
         assert health["tools_count"] == len(client.list_tools()["tools"]) == 25
         tools = client.list_tools("service_compliance")["tools"]
@@ -204,6 +210,7 @@ def test_workbench_session() -> None:
         assert Decimal(str(plan["net_gap"])) == 230 and plan["suggested_qty"] == 240
         records = client.audit_ledger()
         assert records and all(r["policy_version"] for r in records)
+        client.logout()
         cases = load_golden_service_cases().inquiry_cases
         key = golden_service_key()
         safety = client.service_inquiry(cases["safety"].message, key)
@@ -238,6 +245,7 @@ def test_remote_transport_without_network(monkeypatch: pytest.MonkeyPatch) -> No
 
 def test_figures_from_workbench_responses() -> None:
     with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
         bridge = client.profit_bridge()
         assert bridge["contribution_rate_display"] == "35.29%"
         waterfall = build_profit_bridge_waterfall(bridge)

@@ -28,7 +28,7 @@ from jun_commerce.domain.shared import (
     RiskLevel,
     Role,
 )
-from jun_commerce.domain.shared.control_plane import ExecutionOutcome
+from jun_commerce.domain.shared.control_plane import ExecutionOutcome, RBACGuard
 from jun_commerce.infrastructure.llm import StubLLMAdapter
 
 
@@ -368,3 +368,23 @@ class ControlTests(TestCase):
         self.assertEqual(stub.calls[0].messages[0].content, "sku")
         self.assertEqual(stub.calls[0].max_tokens, 7)
         self.assertEqual(stub.calls[0].temperature, 0.3)
+
+
+class SupplyChainReadTests(TestCase):
+    def test_acc_017_read_roles(self) -> None:
+        for role in Role:
+            with self.subTest(role=role):
+                RBACGuard.require(role, "read")
+                if role in {
+                    Role.VIEWER,
+                    Role.PLANNER,
+                    Role.BUYER,
+                    Role.ADMIN,
+                    Role.APPROVER_MANAGER,
+                    Role.APPROVER_FINANCE,
+                    Role.APPROVER_DIRECTOR,
+                }:
+                    RBACGuard.require(role, "supply_chain_read")
+                else:
+                    with self.assertRaises(PermissionDenied):
+                        RBACGuard.require(role, "supply_chain_read")

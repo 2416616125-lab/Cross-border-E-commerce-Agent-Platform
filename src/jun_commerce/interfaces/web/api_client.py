@@ -1,7 +1,9 @@
 """Typed JSON contracts shared by the local and HTTP workbenches."""
 
+from collections.abc import Callable, Sequence
 from types import TracebackType
 from typing import NotRequired, Self, TypeVar
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi.testclient import TestClient
@@ -104,18 +106,90 @@ def golden_service_key() -> str:
     return next(key for key, role in roles.items() if role is Role.CS_AGENT)
 
 
+def _golden_cli_key() -> str | None:
+    # Only the in-process golden commands run without an interactive login.
+    from typer._click.globals import get_current_context
+
+    context = get_current_context(silent=True)
+    if context is None:
+        return None
+    callback = context.command.callback
+    if callback is None or callback.__module__ != "jun_commerce.interfaces.cli.main":
+        return None
+    return {"profit": "finance-analyst-key", "ads": "ads-operator-key"}.get(callback.__name__)
+
+
+def _segment(value: str) -> str:
+    if not value.strip() or value in (".", "..") or "/" in value or "\\" in value:
+        raise ValueError("无效编号")
+    return quote(value, safe="")
+
+
+def validate_remote_base_url(base_url: str) -> tuple[httpx.URL, bool]:
+    if not base_url or any(ch.isspace() or ord(ch) < 32 for ch in base_url):
+        raise ValueError("无效服务地址")
+    try:
+        # Validate the original port spelling before HTTPX normalizes it.
+        netloc = urlsplit(base_url).netloc
+        if "@" in netloc:
+            raise ValueError("无效服务地址")
+        raw_port = None
+        if netloc.startswith("["):
+            _, closing, remainder = netloc.partition("]")
+            if not closing or (remainder and not remainder.startswith(":")):
+                raise ValueError("无效服务地址")
+            if remainder:
+                raw_port = remainder[1:]
+        elif ":" in netloc:
+            if netloc.count(":") != 1:
+                raise ValueError("无效服务地址")
+            raw_port = netloc.rsplit(":", 1)[1]
+        if raw_port is not None and (
+            not raw_port
+            or raw_port.startswith("0")
+            or not (raw_port.isascii() and raw_port.isdigit())
+            or not 1 <= int(raw_port) <= 65535
+        ):
+            raise ValueError("无效服务地址")
+        url = httpx.URL(base_url)
+        host = url.host.lower().rstrip(".")
+    except (httpx.InvalidURL, ValueError):
+        raise ValueError("无效服务地址") from None
+    if url.port is not None and not 1 <= url.port <= 65535:
+        raise ValueError("无效服务地址")
+    if url.scheme not in ("http", "https") or not host or url.userinfo or url.query or url.fragment:
+        raise ValueError("无效服务地址")
+    if url.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("远程服务地址必须使用 HTTPS，仅本机回环地址允许 HTTP")
+    return url, url.scheme == "http"
+
+
 class WorkbenchApiClient:
-    def __init__(self, base_url: str | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str | None = None,
+        bearer_token: str | None = None,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.offline = base_url is None
+        self._cli_key = _golden_cli_key() if self.offline and bearer_token is None else None
         self._client: httpx.Client | TestClient
         if base_url is None:
             from jun_commerce.interfaces.api.app import create_app
 
             self._client = TestClient(create_app(), follow_redirects=False)
         else:
-            url = httpx.URL(base_url)
-            if url.scheme not in ("http", "https") or not url.host or url.userinfo:
-                raise ValueError("无效服务地址")
-            self._client = httpx.Client(base_url=url, timeout=30, follow_redirects=False)
+            url, is_loopback_http = validate_remote_base_url(base_url)
+            self._client = httpx.Client(
+                base_url=url,
+                timeout=30,
+                follow_redirects=False,
+                verify=True,
+                trust_env=not is_loopback_http,
+                transport=transport,
+            )
+        self.bearer_token = bearer_token
 
     def __enter__(self) -> Self:
         return self
@@ -129,35 +203,32 @@ class WorkbenchApiClient:
         self.close()
 
     def close(self) -> None:
+        self.clear_token()
         self._client.close()
 
     def _request(
         self,
         path: str,
         schema: type[T],
-        body: s.RequestModel | None = None,
+        body: s.RequestModel | Row | None = None,
         *,
         module: str | None = None,
         key: str | None = None,
     ) -> T:
+        headers = self._headers(key)
         if body is None:
             response = self._client.get(
-                path, params={"module": module} if module is not None else {}
+                path, headers=headers, params={"module": module} if module is not None else {}
             )
         else:
             response = self._client.post(
                 path,
-                json=body.model_dump(mode="json", exclude_none=True),
-                headers={"X-API-Key": key} if key is not None else {},
+                json=body
+                if isinstance(body, dict)
+                else body.model_dump(mode="json", exclude_unset=True),
+                headers=headers,
             )
-        # Starlette's TestClient may return an httpx2 response.
-        if response.status_code >= 400 and not isinstance(response, httpx.Response):
-            raise httpx.HTTPStatusError(
-                f"Client error '{response.status_code}'",
-                request=httpx.Request("POST" if body is not None else "GET", str(response.url)),
-                response=httpx.Response(response.status_code, content=response.content),
-            )
-        response.raise_for_status()
+        self._check(response.status_code, path, "GET" if body is None else "POST")
         adapter: TypeAdapter[T] = TypeAdapter(schema)
         return adapter.validate_json(response.content)
 
@@ -172,7 +243,7 @@ class WorkbenchApiClient:
             "/api/v1/product-research/chat", Chat, s.ProductResearchChatRequest(query=query)
         )
 
-    def supply_chain_replenish(self, sku: str | None = None, api_key: str = "planner-key") -> Plan:
+    def supply_chain_replenish(self, sku: str | None = None, api_key: str | None = None) -> Plan:
         return self._request(
             "/api/v1/supply-chain/replenish",
             Plan,
@@ -189,15 +260,17 @@ class WorkbenchApiClient:
             if order_no is None
             else s.ProfitBridgeRequest(order_no=order_no)
         )
-        return self._request("/api/v1/profit/bridge", Bridge, body)
+        return self._request("/api/v1/profit/bridge", Bridge, body, key=self._cli_key)
 
     def ads_funnel(self, case_id: str | None = None) -> Funnel:
-        return self._request("/api/v1/ads/funnel", Funnel, s.AdsFunnelRequest(case_id=case_id))
+        return self._request(
+            "/api/v1/ads/funnel", Funnel, s.AdsFunnelRequest(case_id=case_id), key=self._cli_key
+        )
 
     def service_inquiry(
         self,
         message: str,
-        api_key: str,
+        api_key: str | None = None,
         *,
         session_id: str = "demo",
         region: str | None = None,
@@ -220,7 +293,7 @@ class WorkbenchApiClient:
     def knowledge_search(
         self,
         query: str,
-        api_key: str,
+        api_key: str | None = None,
         *,
         limit: int = 5,
         region: str | None = None,
@@ -228,3 +301,298 @@ class WorkbenchApiClient:
     ) -> Search:
         body = s.KnowledgeSearchRequest(query=query, limit=limit, region=region, category=category)
         return self._request("/data-lab/knowledge/search", Search, body, key=api_key)
+
+    def set_token(self, token: str) -> None:
+        self._cli_key = None
+        self.bearer_token = token
+
+    def clear_token(self) -> None:
+        self._cli_key = None
+        self.bearer_token = None
+
+    def _headers(self, key: str | None = None) -> dict[str, str]:
+        if self.bearer_token is not None:
+            return {"Authorization": f"Bearer {self.bearer_token}"}
+        return {"X-API-Key": key} if key is not None else {}
+
+    @staticmethod
+    def _check(status: int, path: str, method: str) -> None:
+        if not 200 <= status < 300:
+            request = httpx.Request(method, path)
+            raise httpx.HTTPStatusError(
+                f"HTTP {status}", request=request, response=httpx.Response(status, request=request)
+            )
+
+    def login(self, username: str, password: str) -> Row:
+        self.clear_token()
+        result = self._request(
+            "/api/v1/auth/login", Row, {"username": username, "password": password}
+        )
+        token = result.pop("access_token", None)
+        if not isinstance(token, str) or not token or not isinstance(result.get("account"), dict):
+            raise ValueError("无效登录响应")
+        self.set_token(token)
+        return {"account": result["account"]}
+
+    def logout(self) -> None:
+        try:
+            self._request("/api/v1/auth/logout", Row, {})
+        finally:
+            self.clear_token()
+
+    def me(self) -> Row:
+        return self._request("/api/v1/auth/me", Row)
+
+    def admin_list_accounts(self) -> Row:
+        return self._request("/api/v1/admin/accounts", Row)
+
+    def admin_create_account(
+        self,
+        username: str,
+        display_name: str,
+        password: str,
+        granted_features: Sequence[str],
+        approver_roles: Sequence[str] = (),
+    ) -> Row:
+        return self._request(
+            "/api/v1/admin/accounts",
+            Row,
+            {
+                "username": username,
+                "display_name": display_name,
+                "password": password,
+                "granted_features": list(granted_features),
+                "approver_roles": list(approver_roles),
+            },
+        )
+
+    def admin_assign_features(
+        self, account_id: str, granted_features: Sequence[str], approver_roles: Sequence[str] = ()
+    ) -> Row:
+        return self._request(
+            f"/api/v1/admin/accounts/{_segment(account_id)}/features",
+            Row,
+            {"granted_features": list(granted_features), "approver_roles": list(approver_roles)},
+        )
+
+    def admin_set_account_status(self, account_id: str, is_active: bool) -> Row:
+        return self._request(
+            f"/api/v1/admin/accounts/{_segment(account_id)}/status", Row, {"is_active": is_active}
+        )
+
+    def maintainer_overview(self) -> Row:
+        return self._request("/api/v1/maintainer/overview", Row)
+
+    def research_pipeline_stream(
+        self,
+        keyword: str,
+        marketplace: str = "US",
+        timeframe: str | None = None,
+        *,
+        on_event: Callable[[Row], None] | None = None,
+    ) -> list[Row]:
+        path = "/api/v1/product-research/pipeline/stream"
+        body = s.ProductResearchPipelineRequest.model_validate(
+            dict(keyword=keyword, marketplace=marketplace, timeframe=timeframe)
+        )
+        events: list[Row] = []
+        with self._client.stream(
+            "POST",
+            path,
+            json=body.model_dump(mode="json", exclude_none=True),
+            headers=self._headers(),
+        ) as response:
+            self._check(response.status_code, path, "POST")
+            name = "message"
+            lines: list[str] = []
+            for line in response.iter_lines():
+                if line.startswith("event:"):
+                    name = line[6:].strip()
+                elif line.startswith("data:"):
+                    lines.append(line[5:].lstrip())
+                elif not line and lines:
+                    event: Row = {
+                        "event": name,
+                        "data": TypeAdapter(Row).validate_json("\n".join(lines)),
+                    }
+                    events.append(event)
+                    if on_event:
+                        on_event(event)
+                    name = "message"
+                    lines.clear()
+        return events
+
+    def supply_chain_run(self, sku: str | None = None, **fields: object) -> Row:
+        if sku is not None:
+            fields["sku"] = sku
+        body = s.SupplyChainReplenishRequest.model_validate(fields)
+        return self._request("/api/v1/supply-chain/runs", Row, body)
+
+    def supply_chain_resume(self, run_id: str, as_of: str | None = None, **fields: object) -> Row:
+        if as_of is not None:
+            fields["as_of"] = as_of
+        body = s.SupplyChainResumeRequest.model_validate(fields)
+        return self._request(f"/api/v1/supply-chain/runs/{_segment(run_id)}/resume", Row, body)
+
+    def approve_or_reject(
+        self, approval_id: str, decision: str, reason: str | None = None, **fields: object
+    ) -> Row:
+        fields["decision"] = decision
+        if reason is not None:
+            fields["reason"] = reason
+        body = s.ApprovalDecisionRequest.model_validate(fields)
+        return self._request(f"/api/v1/approvals/{_segment(approval_id)}/decide", Row, body)
+
+    def supply_chain_audit_dashboard(self, **fields: object) -> Row:
+        body = s.AuditDashboardRequest.model_validate(fields)
+        return self._request("/api/v1/supply-chain/audit-dashboard", Row, body)
+
+    def supply_chain_policy_replay(self, **fields: object) -> list[Row]:
+        body = s.PolicyReplayRequest.model_validate(fields)
+        return self._request("/api/v1/supply-chain/policies/replay", list[Row], body)
+
+    def supply_chain_policy_rollback(self, version: str, **fields: object) -> Row:
+        fields["version"] = version
+        body = s.PolicyRollbackRequest.model_validate(fields)
+        return self._request("/api/v1/supply-chain/policies/rollback", Row, body)
+
+    def supply_chain_autonomy(self, autonomy_level: str, **fields: object) -> Row:
+        fields["autonomy_level"] = autonomy_level
+        body = s.AutonomyRequest.model_validate(fields)
+        return self._request("/api/v1/supply-chain/autonomy", Row, body)
+
+    def supply_chain_explain(self, run_id: str | None = None, **fields: object) -> Row:
+        if run_id is not None:
+            fields["run_id"] = run_id
+        body = (
+            s.ExplainRunRequest if run_id is not None else s.ExplainScenarioRequest
+        ).model_validate(fields)
+        return self._request("/api/v1/supply-chain/explain", Row, body)
+
+    def profit_multi_sku(self, order_nos: Sequence[str], **fields: object) -> Row:
+        fields["order_nos"] = order_nos
+        body = s.MultiSkuProfitRequest.model_validate(fields)
+        return self._request("/api/v1/profit/multi-sku", Row, body)
+
+    def profit_sensitivity(
+        self,
+        order_no: str | None = None,
+        delta: str | None = None,
+        currency: str | None = None,
+        **fields: object,
+    ) -> list[Row]:
+        if order_no is not None:
+            fields["order_no"] = order_no
+        if delta is not None:
+            fields["delta"] = delta
+        if currency is not None:
+            fields["currency"] = currency
+        body = s.SensitivityRequest.model_validate(fields)
+        return self._request("/api/v1/profit/sensitivity", list[Row], body)
+
+    def profit_dispute(self, **fields: object) -> Row:
+        body = s.FeeDisputeRequest.model_validate(fields)
+        return self._request("/api/v1/profit/dispute", Row, body)
+
+    def profit_month_end_refresh(self, **fields: object) -> Row:
+        body = s.MonthEndRefreshRequest.model_validate(fields)
+        return self._request("/api/v1/profit/month-end-refresh", Row, body)
+
+    def profit_explain(self, order_nos: Sequence[str], **fields: object) -> Row:
+        fields["order_nos"] = order_nos
+        body = s.FinancialExplanationRequest.model_validate(fields)
+        return self._request("/api/v1/profit/explain", Row, body)
+
+    def profit_hypotheses(self, **fields: object) -> Row:
+        body = s.DiscrepancyHypothesesRequest.model_validate(fields)
+        return self._request("/api/v1/profit/hypotheses", Row, body)
+
+    def ads_drilldown(self, campaign_id: str, dimension: str, **fields: object) -> Row:
+        fields["campaign_id"] = campaign_id
+        fields["dimension"] = dimension
+        body = s.AdsDrilldownRequest.model_validate(fields)
+        return self._request("/api/v1/ads/drilldown", Row, body)
+
+    def ads_diagnose(self, case_id: str | None = None, **fields: object) -> Row:
+        if case_id is not None:
+            fields["case_id"] = case_id
+        body = s.AdsFunnelRequest.model_validate(fields)
+        return self._request("/api/v1/ads/diagnose", Row, body)
+
+    def ads_mode_decision(self, business_model: str, **fields: object) -> Row:
+        fields["business_model"] = business_model
+        body = s.AdsModeRequest.model_validate(fields)
+        return self._request("/api/v1/ads/mode-decision", Row, body)
+
+    def ads_breakeven(self, **fields: object) -> Row:
+        body = s.AdsBreakevenRequest.model_validate(fields)
+        return self._request("/api/v1/ads/breakeven", Row, body)
+
+    def ads_inventory_card(self, **fields: object) -> Row:
+        body = s.AdsInventoryCardRequest.model_validate(fields)
+        return self._request("/api/v1/ads/inventory-card", Row, body)
+
+    def ads_brand_split(self, brand_terms: Sequence[str], **fields: object) -> Row:
+        fields["brand_terms"] = brand_terms
+        body = s.AdsBrandSplitRequest.model_validate(fields)
+        return self._request("/api/v1/ads/brand-split", Row, body)
+
+    def ads_search_term_review(self, search_terms: Sequence[str], **fields: object) -> list[Row]:
+        fields["search_terms"] = search_terms
+        body = s.AdsSearchReviewRequest.model_validate(fields)
+        return self._request("/api/v1/ads/search-term-review", list[Row], body)
+
+    def ads_data_quality(self, case_id: str, **fields: object) -> Row:
+        fields["case_id"] = case_id
+        body = s.AdsQualityRequest.model_validate(fields)
+        return self._request("/api/v1/ads/data-quality", Row, body)
+
+    def ads_experiments(self, **fields: object) -> Row:
+        body = s.AdsExperimentRequest.model_validate(fields)
+        return self._request("/api/v1/ads/experiments", Row, body)
+
+    def service_draft(self, message: str, **fields: object) -> Row:
+        fields["message"] = message
+        body = s.CustomerDraftRequest.model_validate(fields)
+        return self._request("/api/v1/service/draft", Row, body)
+
+    def service_returns_root_cause(
+        self,
+        records: Sequence[Row],
+        dimension: str,
+        fulfilled_by_slice: Row,
+        window_label: str,
+        **fields: object,
+    ) -> Row:
+        fields["records"] = records
+        fields["dimension"] = dimension
+        fields["fulfilled_by_slice"] = fulfilled_by_slice
+        fields["window_label"] = window_label
+        body = s.RootCauseRequest.model_validate(fields)
+        return self._request("/api/v1/service/returns/root-cause", Row, body)
+
+    def service_apparel_sizing(self, **fields: object) -> Row:
+        body = s.ApparelSizingRequest.model_validate(fields)
+        return self._request("/api/v1/service/apparel-sizing", Row, body)
+
+    def service_compliance_precheck(self, **fields: object) -> Row:
+        body = s.CompliancePrecheckRequest.model_validate(fields)
+        return self._request("/api/v1/service/compliance-precheck", Row, body)
+
+    def service_privacy_check(self, text: str, **fields: object) -> Row:
+        fields["text"] = text
+        body = s.PrivacyCheckRequest.model_validate(fields)
+        return self._request("/api/v1/service/privacy-check", Row, body)
+
+    def service_history_audit(self, **fields: object) -> Row:
+        body = s.HistoryAuditRequest.model_validate(fields)
+        return self._request("/api/v1/service/history-audit", Row, body)
+
+    def service_multilingual(self, **fields: object) -> Row:
+        body = s.MultilingualRequest.model_validate(fields)
+        return self._request("/api/v1/service/multilingual", Row, body)
+
+    def service_metrics(self, records: Sequence[Row], **fields: object) -> Row:
+        fields["records"] = records
+        body = s.ServiceMetricsRequest.model_validate(fields)
+        return self._request("/api/v1/service/metrics", Row, body)

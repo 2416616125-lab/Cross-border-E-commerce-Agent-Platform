@@ -10,6 +10,7 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SecretStr,
     StrictBool,
     StrictInt,
     StringConstraints,
@@ -34,6 +35,7 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
 from jun_commerce.domain.shared import ApprovalState, Money, StopReason
+from jun_commerce.domain.shared.accounts import AccountAuditEntry, AccountType, FeatureCode
 from jun_commerce.domain.shared.control_plane import (
     ActionLedgerRecord,
     ActionType,
@@ -860,3 +862,49 @@ class InteractionRecord(RequestModel):
 
 class ServiceMetricsRequest(RequestModel):
     records: list[InteractionRecord]
+
+
+class LoginRequest(RequestModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: SecretStr = Field(min_length=1, max_length=1024)
+
+
+class AccountSummary(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    account_id: str
+    username: str
+    display_name: str
+    account_type: AccountType
+    is_active: bool
+    granted_features: frozenset[FeatureCode]
+    approver_roles: frozenset[Role]
+    created_at: datetime
+    updated_at: datetime
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    account: AccountSummary
+
+
+class FeatureAssignment(RequestModel):
+    granted_features: frozenset[FeatureCode]
+    approver_roles: frozenset[Role] = frozenset()
+
+
+class CreateBusinessAccount(LoginRequest, FeatureAssignment):
+    display_name: str = Field(min_length=1, max_length=128)
+
+
+class AccountStatus(RequestModel):
+    is_active: StrictBool
+
+
+class AccountList(BaseModel):
+    accounts: list[AccountSummary]
+    audit_entries: tuple[AccountAuditEntry, ...]
+
+
+class MaintainerOverview(HealthResponse):
+    policy_versions: tuple[str, ...]

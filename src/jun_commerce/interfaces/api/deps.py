@@ -1,11 +1,12 @@
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from math import ceil, isfinite
 from threading import BoundedSemaphore
 
+from jun_commerce.application.account_service import AccountService
 from jun_commerce.application.ads_operations_service import AdsOperationsService
 from jun_commerce.application.checkpoint import InMemoryCheckpointStore
 from jun_commerce.application.product_research_service import ProductResearchService
@@ -31,6 +32,12 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
 )
 from jun_commerce.infrastructure.llm.openai_compatible import build_llm_adapter
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
+from jun_commerce.infrastructure.repositories.accounts_golden import load_golden_accounts
+from jun_commerce.infrastructure.repositories.accounts_memory import (
+    InMemoryAccountRepository,
+    InMemorySessionRepository,
+    ScryptPasswordHasher,
+)
 from jun_commerce.infrastructure.repositories.ads_operations_golden import (
     build_ads_p1_service_from_golden,
     build_ads_service_from_golden,
@@ -119,6 +126,7 @@ class AdsScenario:
 @dataclass
 class AppContainer:
     settings: Settings
+    account_service: AccountService = field(init=False)
     api_key_resolver: ApiKeyRoleResolverPort
     llm: LLMPort
     tool_registry: ToolRegistry
@@ -135,6 +143,22 @@ class AppContainer:
     region: str
     category: str
     erp_client: JunCommerceERPAdapter | None = None
+
+    def __post_init__(self) -> None:
+        # A configured service may be built by replacing the offline container's settings.
+        # Always give the new runtime its own sessions and credentials.
+        offline = (
+            self.settings.llm_provider == "stub"
+            and self.settings.erp_mode == "stub"
+            and self.settings.research_data_mode == "golden"
+            and self.settings.service_knowledge_mode == "golden"
+            and not self.settings.service_api_key
+        )
+        self.account_service = AccountService(
+            load_golden_accounts() if offline else InMemoryAccountRepository(),
+            InMemorySessionRepository(),
+            ScryptPasswordHasher(),
+        )
 
 
 DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
@@ -237,6 +261,8 @@ def build_default_container(
                 "viewer-key": Role.VIEWER,
                 "procurement-manager-key": Role.APPROVER_MANAGER,
                 "finance-key": Role.APPROVER_FINANCE,
+                "finance-analyst-key": Role.FINANCE,
+                "ads-operator-key": Role.ADS_OPERATOR,
                 "director-key": Role.APPROVER_DIRECTOR,
             }
         ),
