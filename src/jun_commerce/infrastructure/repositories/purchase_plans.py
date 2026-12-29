@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -23,8 +23,13 @@ from jun_commerce.application.purchase_plans import (
     SavedPlan,
     SupplierRecord,
 )
+from jun_commerce.application.research_handoff import (
+    ResearchHandoffConflictError,
+    ResearchHandoffRequest,
+    ResearchHandoffResponse,
+)
 from jun_commerce.domain.procurement_v2.models import ProcurementV2Result
-from jun_commerce.infrastructure.erp.procurement_snapshot import Product, Snapshot
+from jun_commerce.infrastructure.erp.procurement_snapshot import Offer, Product, Snapshot
 
 from .postgres_store import Row, open_postgres_connection
 
@@ -77,6 +82,48 @@ def _snapshot(rows: list[tuple[str, str]]) -> Snapshot:
             raise ValueError("Invalid stock source")
 
 
+_HANDOFF_TABLE = """
+CREATE TABLE IF NOT EXISTS research_handoff_events (
+ owner TEXT NOT NULL, idempotency_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+ product_payload TEXT NOT NULL, response_payload TEXT NOT NULL, created_at TEXT NOT NULL,
+ PRIMARY KEY(owner,idempotency_key)
+)
+"""
+
+
+def _handoff_product(body: ResearchHandoffRequest) -> Product:
+    return Product(
+        **body.model_dump(
+            exclude={
+                "idempotency_key",
+                "product_name",
+                "marketplace",
+                "source_kind",
+                "source_record_id",
+                "notes",
+                "suppliers",
+            }
+        ),
+        name=body.product_name,
+        as_of=date.today(),
+        local_available=0,
+        fba_available=0,
+        offers=[
+            Offer(
+                supplier_code=q.supplier_code,
+                supplier_name=q.supplier_name,
+                currency=q.currency,
+                price_cents=q.unit_price_cents,
+                minimum_quantity=q.moq,
+                lead_days=q.lead_days,
+                compliance="pending",
+                quality_note=q.review_note,
+            )
+            for q in body.suppliers
+        ],
+    )
+
+
 _SUPPLIER_TABLE = """
 CREATE TABLE IF NOT EXISTS supplier_compliance_overrides (
  supplier_id TEXT PRIMARY KEY, version BIGINT NOT NULL, payload TEXT NOT NULL
@@ -93,6 +140,103 @@ class _SupplierStore:
         def _db(self) -> sqlite3.Connection | psycopg.Connection[Row]: ...
 
         def transaction(self) -> AbstractContextManager[None]: ...
+
+        def stock(self, *, require_existing: bool = False) -> Snapshot: ...
+        def _write_stock(self, snapshot: Snapshot) -> None: ...
+
+    def _ensure_handoff_table(self) -> None:
+        """SQLite prepares its tables when opening the connection."""
+
+    def handoff_signature(self) -> str:
+        # The event log is append-only. Replays never advance the watermark.
+        with self.transaction():
+            self._ensure_handoff_table()
+            row = self._db.execute("SELECT COUNT(*) FROM research_handoff_events").fetchone()
+            assert row is not None
+            return str(row[0])
+
+    def handoff_products(self) -> list[Product]:
+        with self.transaction():
+            self._ensure_handoff_table()
+            rows = self._db.execute(
+                "SELECT product_payload FROM research_handoff_events WHERE product_payload <> '' "
+                "ORDER BY created_at, owner, idempotency_key"
+            )
+            return [Product.model_validate_json(row[0]) for row in rows]
+
+    def apply_research_handoff(
+        self,
+        owner: str,
+        body: ResearchHandoffRequest,
+        *,
+        protected_skus: set[tuple[str, str]],
+        protected_supplier_codes: set[str],
+    ) -> ResearchHandoffResponse:
+        key = body.idempotency_key
+        fingerprint = body.fingerprint(owner)
+        with self.transaction():
+            self._ensure_handoff_table()
+            sqlite = isinstance(self, SQLitePlanStore)
+            saved = self._db.execute(
+                "SELECT request_hash,response_payload FROM research_handoff_events "
+                "WHERE owner=? AND idempotency_key=?"
+                if sqlite
+                else "SELECT request_hash,response_payload FROM research_handoff_events "
+                "WHERE owner=%s AND idempotency_key=%s",
+                (owner, key),
+            ).fetchone()
+            if saved:
+                if saved[0] != fingerprint:
+                    raise ResearchHandoffConflictError("idempotency_conflict")
+                return ResearchHandoffResponse.model_validate_json(saved[1]).model_copy(
+                    update={"idempotent_replay": True}
+                )
+
+            stock = self.stock()
+            identity = (body.store_name, body.sku)
+            if identity in protected_skus or any(
+                (p.store_name, p.sku) == identity for p in stock.products
+            ):
+                raise ResearchHandoffConflictError("sku_already_exists")
+            reserved = protected_supplier_codes.union(self.supplier_overrides())
+            for p in stock.products:
+                reserved.update(q.supplier_code for q in p.offers + p.raw_offers)
+                reserved.update(e.supplier_id for e in p.excluded_suppliers)
+            codes = tuple(q.supplier_code for q in body.suppliers)
+            if not reserved.isdisjoint(codes):
+                raise ResearchHandoffConflictError("supplier_code_conflict")
+            candidate = Snapshot(
+                source=stock.source, products=[*stock.products, _handoff_product(body)]
+            )
+            receipt = ResearchHandoffResponse(
+                idempotency_key=key,
+                store_name=body.store_name,
+                sku=body.sku,
+                product_name=body.product_name,
+                stock_source=stock.source,
+                imported_supplier_codes=codes,
+                pending_compliance_count=len(codes),
+            )
+            self._db.execute("DELETE FROM procurement_stock")
+            self._write_stock(candidate)
+            self._db.execute(
+                "INSERT INTO research_handoff_events "
+                "(owner,idempotency_key,request_hash,product_payload,response_payload,created_at) "
+                "VALUES (?,?,?,?,?,?)"
+                if sqlite
+                else "INSERT INTO research_handoff_events "
+                "(owner,idempotency_key,request_hash,product_payload,response_payload,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (
+                    owner,
+                    key,
+                    fingerprint,
+                    candidate.products[-1].model_dump_json(),
+                    receipt.model_dump_json(),
+                    receipt.created_at.isoformat(),
+                ),
+            )
+            return receipt
 
     def apply_rma_restock(
         self,
@@ -237,6 +381,7 @@ class SQLitePlanStore(_SupplierStore):
         return self._connection
 
     def _initialize(self) -> None:
+        self._db.execute(_HANDOFF_TABLE)
         self._db.execute(_SUPPLIER_TABLE)
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS procurement_stock (
@@ -269,6 +414,14 @@ class SQLitePlanStore(_SupplierStore):
         """)
 
         with self.transaction():
+            # Early receipts have no immutable product. Leave them replayable without
+            # copying mutable ERP rows into the event stream.
+            fields = self._db.execute("PRAGMA table_info(research_handoff_events)")
+            if not any(row[1] == "product_payload" for row in fields):
+                self._db.execute(
+                    "ALTER TABLE research_handoff_events "
+                    "ADD COLUMN product_payload TEXT NOT NULL DEFAULT ''"
+                )
             columns = self._db.execute("PRAGMA table_info(standalone_purchase_executions)")
             if any(row[1] == "po_id" and row[3] for row in columns):
                 # SQLite cannot relax NOT NULL in place. Keep the original rows for rollback.
@@ -470,18 +623,26 @@ class PostgresPlanStore(_SupplierStore):
         self._active: ContextVar[psycopg.Connection[Row] | None] = ContextVar(
             "plan_connection", default=None
         )
+        self._prepared: ContextVar[set[str]] = ContextVar("prepared_tables")
         self._supplier_table_ready = False
+        self._handoff_table_ready = False
+
+    def _ensure_handoff_table(self) -> None:
+        if self._handoff_table_ready or "handoff" in self._prepared.get():
+            return
+        self._db.execute(_HANDOFF_TABLE)
+        self._db.execute(
+            "ALTER TABLE research_handoff_events ADD COLUMN IF NOT EXISTS "
+            "product_payload TEXT NOT NULL DEFAULT ''"
+        )
+        self._prepared.get().add("handoff")
 
     def supplier_overrides(self) -> dict[str, SupplierRecord]:
-        outermost = self._active.get() is None
         with self.transaction():
-            if not self._supplier_table_ready:
+            if not self._supplier_table_ready and "supplier" not in self._prepared.get():
                 self._db.execute(_SUPPLIER_TABLE)
-            records = super().supplier_overrides()
-        # A nested transaction can still roll back the DDL.
-        if outermost:
-            self._supplier_table_ready = True
-        return records
+                self._prepared.get().add("supplier")
+            return super().supplier_overrides()
 
     @property
     def _db(self) -> psycopg.Connection[Row]:
@@ -497,14 +658,22 @@ class PostgresPlanStore(_SupplierStore):
             return
         db = open_postgres_connection(self._url)
         token = self._active.set(db)
+        prepared: set[str] = set()
+        schema_token = self._prepared.set(prepared)
         try:
             db.execute("SELECT pg_advisory_xact_lock(63782301, 10)")
             yield
             db.commit()
+            # DDL remains provisional until the outer transaction has committed.
+            if "handoff" in prepared:
+                self._handoff_table_ready = True
+            if "supplier" in prepared:
+                self._supplier_table_ready = True
         except BaseException:
             db.rollback()
             raise
         finally:
+            self._prepared.reset(schema_token)
             self._active.reset(token)
             db.close()
 

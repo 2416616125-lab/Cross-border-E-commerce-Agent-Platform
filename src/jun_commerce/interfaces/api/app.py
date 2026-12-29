@@ -159,6 +159,8 @@ from .operations import _scope as operations_scope
 from .operations import bind_operations, journal, record_rma_refund_linkage, resolve_rma_order_store
 from .purchase_plans import POLICIES as PLAN_POLICIES
 from .purchase_plans import bind_purchase_plans, plan_service
+from .research_handoff import POLICIES as RESEARCH_HANDOFF_POLICIES
+from .research_handoff import bind_research_handoff
 from .service_runtime import knowledge_rules, with_order_reader
 
 
@@ -209,6 +211,7 @@ def _actor(request: Request) -> Account:
 
 _ROUTE_POLICIES = {
     **PLAN_POLICIES,
+    **RESEARCH_HANDOFF_POLICIES,
     **OPERATIONS_POLICIES,
     ("POST", "/api/v1/auth/login"): "public",
     ("POST", "/api/v1/auth/logout"): "auth",
@@ -313,7 +316,14 @@ def _authorize_business(
     c: AppContainer,
     sync_purchases: Callable[[], None],
 ) -> str | None:
-    if policy in {"product-research", "research_history"}:
+    if policy == "research_handoff":
+        require_account_type(account, AccountType.BUSINESS)
+        require_feature(account, FeatureCode.RESEARCH_USE)
+        if account.granted_features.isdisjoint(
+            {FeatureCode.SUPPLY_CHAIN_PLAN, FeatureCode.SUPPLY_CHAIN_BUY}
+        ):
+            raise PermissionDenied("research_handoff")
+    elif policy in {"product-research", "research_history"}:
         require_feature(account, FeatureCode.RESEARCH_USE)
     elif policy == "operations":
         require_account_type(account, AccountType.BUSINESS)
@@ -749,7 +759,7 @@ def create_app(
                 raise AuthenticationError
             if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
                 raise PermissionDenied("Local workbench only")
-        if policy == "research_history":
+        if policy in {"research_history", "research_handoff"}:
             if "x-api-key" in request.headers or "authorization" not in request.headers:
                 raise AuthenticationError
             if request.query_params:
@@ -806,6 +816,7 @@ def create_app(
     )
     api.state.container = c
     bind_purchase_plans(api, lambda: purchases)
+    bind_research_handoff(api, lambda: purchases, lambda: c)
     bind_operations(api, lambda: c, lambda: operations_db)
 
     @api.exception_handler(AccountStorageError)

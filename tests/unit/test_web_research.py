@@ -616,3 +616,73 @@ def test_global_motion_uses_only_compositor_properties():
     properties = rule.split("transition-property:", 1)[1].split(";", 1)[0]
     assert [prop.strip() for prop in properties.split(",")] == ["transform", "opacity"]
     assert "@media (prefers-reduced-motion: reduce)" in css
+
+
+@pytest.mark.parametrize("currency", ["CNY", "USD"])
+def test_handoff_draft_and_repeated_submission(currency):
+    from jun_commerce.application.research_handoff import ResearchHandoffRequest
+    from jun_commerce.interfaces.web.view_research import (
+        _build_handoff_draft,
+        _render_handoff_panel,
+    )
+
+    offer = dict(
+        supplier_name="灯具工厂",
+        platform="1688",
+        moq=100,
+        unit_price={"currency": "CNY", "cents": 1200},
+        contact_info="omitted",
+    )
+    args = (
+        "灯",
+        "US",
+        {"cost_price": "12.345"},
+        {"selling_price": {"currency": currency}, "profit_margin_pct": "25.5"},
+        {"product_name": "台灯", "offers": [offer]},
+    )
+    draft = _build_handoff_draft(*args)
+    assert draft == _build_handoff_draft(*args)
+    assert draft["cost_cents"] == 1235 and draft["cost_currency"] == currency
+    assert draft["product_name"] == "台灯" and draft["sku"]
+    assert draft["gross_margin_rate"] == "0.255"
+    assert "contact_info" not in draft["suppliers"][0]
+    ui = MagicMock()
+    ui.text_input.side_effect = lambda label, value, **kwargs: value
+    ui.selectbox.return_value = currency
+    ui.multiselect.return_value = [draft["suppliers"][0]["supplier_code"]]
+    client = MagicMock()
+    client.research_handoff.return_value = dict(
+        sku=draft["sku"], pending_compliance_count=1, idempotent_replay=True
+    )
+    for _ in range(2):
+        _render_handoff_panel(client, draft, ui)
+    first, second = client.research_handoff.call_args_list
+    assert first == second
+    request = ResearchHandoffRequest.model_validate(first.args[0])
+    assert request.cost_cents == 1235 and request.suppliers[0].supplier_name == "灯具工厂"
+    assert "合规维护" in ui.caption.call_args.args[0]
+    assert "待合规审核供应商 1 家" in ui.success.call_args.args[0]
+    assert "幂等重放" in ui.info.call_args.args[0]
+
+
+@pytest.mark.parametrize("status,hint", [(403, "权限"), (409, "冲突"), (422, "敏感")])
+def test_handoff_rejection_uses_safe_hint(status, hint):
+    import httpx
+
+    from jun_commerce.interfaces.web.view_research import (
+        _build_handoff_draft,
+        _render_handoff_panel,
+    )
+
+    draft = _build_handoff_draft("台灯", "US", {"cost_price": "12.50"}, {}, {}, "profit_estimate")
+    client = MagicMock()
+    client.research_handoff.side_effect = httpx.HTTPStatusError(
+        "private", request=httpx.Request("POST", "/"), response=httpx.Response(status)
+    )
+    ui = MagicMock()
+    ui.text_input.side_effect = lambda label, value, **kwargs: value
+    ui.selectbox.return_value = "USD"
+    _render_handoff_panel(client, draft, ui)
+    message = ui.error.call_args.args[0]
+    assert hint in message and "private" not in message
+    ui.success.assert_not_called()

@@ -276,6 +276,7 @@ def _bind_inventory(
     original_factory = container.procurement_v2_service.imported_port_factory
     baseline.supply_cases = dict(container.supply_cases)
     stock = initial
+    applied_handoff = store.handoff_signature()
     erp = adapter
     applied: dict[str, SupplierRecord] = {}
     day: date | None = None
@@ -427,15 +428,33 @@ def _bind_inventory(
         stock, erp, applied, day = raw, client, changes, date.today()
 
     def refresh() -> None:
-        changes = store.supplier_overrides()
-        if applied != changes or day != date.today():
+        nonlocal applied_handoff
+        with store.transaction():
+            changes = store.supplier_overrides()
+            signature = store.handoff_signature()
+            products = store.handoff_products() if signature != applied_handoff else None
+        if products is not None:
+            seen = {(p.store_name, p.sku) for p in stock.products}
+            missing = []
+            for product in products:
+                identity = (product.store_name, product.sku)
+                if identity not in seen:
+                    missing.append(product)
+                    seen.add(identity)
+            merged = Snapshot(source=stock.source, products=[*stock.products, *missing])
+            publish(merged, erp, changes)
+            applied_handoff = signature
+        elif applied != changes or day != date.today():
             publish(stock, erp, changes)
 
     def reload_stock(rotate: bool) -> dict[str, object]:
-        nonlocal version, reloaded_at
-        candidate = store.stock(require_existing=True)
+        nonlocal version, reloaded_at, applied_handoff
+        with store.transaction():
+            candidate = store.stock(require_existing=True)
+            signature = store.handoff_signature()
         client = refreshed_purchase_erp(container) if rotate else erp
         publish(candidate, client, store.supplier_overrides(), strict=True)
+        applied_handoff = signature
         version += 1
         reloaded_at = datetime.now(UTC)
         return {
@@ -482,7 +501,8 @@ def plan_service(
             isinstance(erp, (ERPStubAdapter, JunCommerceERPAdapter))
             and not container.settings.service_api_key
         ):
-            _bind_inventory(plans, container, store, store.stock(), erp)
+            with store.transaction():
+                _bind_inventory(plans, container, store, store.stock(), erp)
         plans.sync()
         return plans
     except BaseException:
