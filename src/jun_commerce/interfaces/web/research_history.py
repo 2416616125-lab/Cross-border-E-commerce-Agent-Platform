@@ -5,11 +5,12 @@ import math
 import os
 import re
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -46,7 +47,7 @@ class Snapshot(BaseModel):
     error: str = ""
 
 
-_TERMINAL_STAGE_STATUSES = {"completed", "stopped", "skipped", "failed"}
+TERMINAL_STAGE_STATUSES = frozenset({"completed", "stopped", "skipped", "failed"})
 _STAGES = {stage.value for stage in PipelineStage}
 _PARAMS = RESEARCH_PARAM_KEYS | {"target", "tool"}
 _CATEGORY_TREE = (
@@ -101,7 +102,7 @@ _ENUMS = {
     "currency": {"USD", "GBP", "JPY", "CAD", "EUR", "CNY"},
     "stage": _STAGES,
     "tool_name": _STAGES,
-    "status": _TERMINAL_STAGE_STATUSES | {"running"},
+    "status": {*TERMINAL_STAGE_STATUSES, "running"},
     "confidence": {"low", "medium", "high", "Low", "Medium", "High"},
     "direction": {"up", "down", "stable"},
     "grade": set("ABCD"),
@@ -409,18 +410,31 @@ def _number(key: str, value: object, bounds: tuple[int, int]) -> Decimal | None:
     if key not in _DECIMALS and key != "elapsed" and d != d.to_integral_value():
         return None
     # Bound fixed-point expansion before formatting scientific notation.
-    if d.adjusted() < -4096:
+    if d and d.adjusted() < -4096:
         return None
-    plain = format(d, "f")
-    privacy = analyze_privacy(plain)
-    if privacy.original_export_allowed or (
-        key in _DECIMALS
-        and privacy.detected_types == ("private_number",)
-        and "." in plain
-        and analyze_privacy(plain.split(".", 1)[0].lstrip("-")).original_export_allowed
-    ):
-        return d
-    return None
+    # normalize() rounds to the active precision before removing trailing zeros.
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(d.as_tuple().digits))
+        norm = d.normalize()
+    plain = format(norm, "f")
+    frac = plain.partition(".")[2]
+    if len(frac) <= 4:
+        if not analyze_privacy(plain).original_export_allowed:
+            return None
+        if key in _DECIMALS and isinstance(value, str):
+            # Check the fixed-point scale before expanding inputs such as 0E-999999.
+            exponent = d.as_tuple().exponent
+            if isinstance(exponent, int) and exponent >= -4:
+                orig_plain = format(d, "f")
+                if analyze_privacy(orig_plain).original_export_allowed:
+                    return d
+        return norm
+    if key not in {"profit_margin", "profit_margin_pct"}:
+        return None
+    if analyze_privacy(plain).detected_types not in ((), ("private_number",)):
+        return None
+    ratio = Fraction(norm).limit_denominator(10_000)
+    return norm if Decimal(ratio.numerator) / Decimal(ratio.denominator) == norm else None
 
 
 def _fields(
@@ -454,8 +468,10 @@ def _fields(
         elif (limits := bounds or _BOUNDS.get(key)) and (
             number := _number(key, value, limits)
         ) is not None:
-            if key in _DECIMALS:
-                out[key] = format(number, "f") if isinstance(value, str) else value
+            if key in _DECIMALS and isinstance(value, str):
+                out[key] = format(number, "f")
+            elif key in _DECIMALS and isinstance(value, float):
+                out[key] = float(format(number, "f"))
             else:
                 out[key] = int(number)
     return out
@@ -600,6 +616,8 @@ def _stage(row: dict[str, Any]) -> dict[str, Any]:
         result["data"] = _metrics(data, result["stage"], result.get("source"))
     if row.get("error"):
         result.setdefault("error", "阶段异常")
+    if stage_has_failure(row) and not stage_has_failure(result):
+        result["partial_failure"] = True
     return result
 
 
@@ -659,6 +677,73 @@ def _build_archived_markdown(
     return "\n".join(lines)
 
 
+def stage_has_failure(row: Mapping[str, Any]) -> bool:
+    data = row.get("data")
+    return (
+        row.get("status") == "failed"
+        or bool(row.get("partial_failure"))
+        or bool(row.get("error"))
+        or (isinstance(data, Mapping) and bool(data.get("failed")))
+    )
+
+
+def stage_is_terminal(row: Mapping[str, Any]) -> bool:
+    status = row.get("status")
+    return isinstance(status, str) and status in TERMINAL_STAGE_STATUSES
+
+
+def _report_object(complete: Mapping[str, Any]) -> dict[str, Any]:
+    report = complete.get("report_markdown") or complete.get("report")
+    if isinstance(report, str) and report.lstrip().startswith("{"):
+        try:
+            report = json.loads(report)
+        except (ValueError, RecursionError):
+            return {}
+    return report if isinstance(report, dict) else {}
+
+
+def resolve_pipeline_stages(
+    stage_rows: Sequence[Mapping[str, Any]], complete: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Combine evidence without mutating live events or replacing streamed progress."""
+    rows = [dict(row) for row in stage_rows]
+    details = _report_object(complete).get("stage_results")
+    if not isinstance(details, dict):
+        return rows
+    seen = {row["stage"]: row for row in rows if isinstance(row.get("stage"), str)}
+    for name, detail in details.items():
+        if not isinstance(detail, dict):
+            continue
+        existing = seen.get(name)
+        if existing is None:
+            row = {**detail, "stage": name}
+            # An empty placeholder supplies no evidence that the stage ran.
+            if detail:
+                row.setdefault("status", "failed" if row.get("error") else "completed")
+            rows.append(row)
+            continue
+        if "status" in detail and detail["status"] != existing.get("status"):
+            # Keep both observations so non-terminal and failed states take precedence.
+            rows.append({**detail, "stage": name})
+            if all(stage_is_terminal(r) and not stage_has_failure(r) for r in (existing, detail)):
+                existing["status"] = None
+            continue
+        for flag in ("error", "partial_failure"):
+            if detail.get(flag):
+                existing[flag] = detail[flag]
+        if isinstance(data := detail.get("data"), dict):
+            live_data = existing.get("data")
+            if not live_data:
+                existing["data"] = data
+            elif data.get("failed"):
+                existing["data"] = (
+                    {**live_data, "failed": data["failed"]}
+                    if isinstance(live_data, Mapping)
+                    else data
+                )
+    return rows
+
+
 def _completion(
     data: dict[str, Any], title: str, market: str, rows: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -670,36 +755,15 @@ def _completion(
         or (isinstance(report, str) and not report.strip())
     ):
         raise SessionOnlyError("缺少可保存的调研结果。")
-    if isinstance(report, str) and report.lstrip().startswith("{"):
-        try:
-            report = json.loads(report)
-        except (ValueError, RecursionError):
-            report = None
-    if isinstance(report, dict):
-        if isinstance(stop := report.get("early_stop"), dict):
-            result.update(
-                _fields({"early_stop_reason": stop.get("reason_code")}, {"early_stop_reason"})
-            )
-        if isinstance(details := report.get("stage_results"), dict):
-            seen = {row["stage"]: row for row in rows}
-            for stage in PipelineStage:
-                name = stage.value
-                if not isinstance(detail := details.get(name), dict):
-                    continue
-                existing = seen.get(name)
-                if existing is None:
-                    rows.append(_stage({**detail, "stage": name}))
-                else:
-                    # Report metrics may supplement a streamed row, never replace its state.
-                    if "status" in detail and detail["status"] != existing.get("status"):
-                        raise SessionOnlyError("调研阶段状态不一致。")
-                    if detail.get("partial_failure") is True:
-                        existing["partial_failure"] = True
-                    if not existing.get("data") and isinstance(detail.get("data"), dict):
-                        existing["data"] = _stage({**detail, "stage": name})["data"]
-    if any(row.get("status") not in _TERMINAL_STAGE_STATUSES for row in rows):
+    if isinstance(stop := _report_object(data).get("early_stop"), dict):
+        result.update(
+            _fields({"early_stop_reason": stop.get("reason_code")}, {"early_stop_reason"})
+        )
+    if not all(stage_is_terminal(row) for row in rows):
         raise SessionOnlyError("存在未完成的调研阶段。")
     if not any(row.get("status") in {"completed", "stopped"} for row in rows):
+        if any(stage_has_failure(row) for row in rows):
+            raise SessionOnlyError("调研存在失败阶段。")
         raise SessionOnlyError("缺少已完成的调研阶段。")
     result["report_markdown"] = _build_archived_markdown(
         title, market, rows, result.get("early_stop_reason")
@@ -808,8 +872,9 @@ def _project_record(item: Snapshot, record_id: str) -> Snapshot:
             if name in ("complete", "error"):
                 raise SessionOnlyError("调研事件状态不一致。")
             if name == "stage" and isinstance(data, dict):
-                row = _stage(data)
-                stages.append(row)
+                stages.append(data)
+
+        stages = [_stage(row) for row in resolve_pipeline_stages(stages, terminal)]
 
         completion = _completion(terminal, title, Marketplace(item.market).value, stages)
         events.extend({"event": "stage", "data": row} for row in stages)
@@ -890,10 +955,8 @@ class ResearchHistory:
                 terminal = item.events[-1]["data"]
                 stopped = isinstance(terminal, dict) and bool(terminal.get("early_stop_reason"))
                 # _completion guarantees terminal rows and at least one completed or stopped step.
-                if any(
-                    row["status"] == "failed" or row.get("partial_failure") is True for row in rows
-                ):
-                    raise SessionOnlyError("存在失败或部分失败的调研阶段。")
+                if any(stage_has_failure(row) for row in rows):
+                    raise SessionOnlyError("调研存在失败阶段。")
                 if status == "调研完成":
                     completed = not stopped and all(
                         row["status"] in {"completed", "skipped"} for row in rows

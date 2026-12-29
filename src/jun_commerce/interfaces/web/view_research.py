@@ -51,7 +51,6 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
-    _TERMINAL_STAGE_STATUSES,
     CustomTargetError,
     Record,
     RecordPage,
@@ -59,6 +58,9 @@ from jun_commerce.interfaces.web.research_history import (
     SessionOnlyError,
     Snapshot,
     is_safe_asin,
+    resolve_pipeline_stages,
+    stage_has_failure,
+    stage_is_terminal,
 )
 
 
@@ -651,11 +653,12 @@ class _Task:
             return "未完成"
         if self.estimate is not None:
             return "需补充信息" if self.estimate.get("error") else "已测算"
-        if self.pipeline and any(
-            not isinstance(state := row.get("status"), str) or state not in _TERMINAL_STAGE_STATUSES
-            for row in self.stages
-        ):
-            return "未完成"
+        if self.pipeline:
+            effective_stages = resolve_pipeline_stages(self.stages, self.complete)
+            if not all(stage_is_terminal(row) for row in effective_stages):
+                return "未完成"
+            if any(stage_has_failure(row) for row in effective_stages):
+                return "部分数据缺失"
         if self.stop:
             return "提前停止"
         if self.chat and not self.pipeline:
@@ -666,8 +669,6 @@ class _Task:
             if self.chat.mode == "qna":
                 return "需补充信息"
             return "查询已完成"
-        if any(row.get("status") == "failed" or row.get("partial_failure") for row in self.stages):
-            return "部分数据缺失"
         return "调研完成"
 
     def record(self, event: dict[str, object]) -> None:

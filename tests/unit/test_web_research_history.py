@@ -951,7 +951,21 @@ def _replay(archive, item):
 
 @pytest.mark.parametrize("path", ["direct", "stream", "fallback"])
 @pytest.mark.parametrize(
-    "rating", ["4155550123", 4155550123, "4.4155550123", "4.155550123e+9", "5.5", "-1", 4.5]
+    "rating",
+    [
+        "4155550123",
+        4155550123,
+        "4.4155550123",
+        "4.41555501230",
+        "4.4155550123000",
+        4.4155550123,
+        "4.4155550123e0",
+        "4.155550123e+9",
+        "5.5",
+        "-1",
+        4.5,
+        "4.500000",
+    ],
 )
 def test_numeric_privacy_across_archive_paths(tmp_path, path, rating):
     archive = ResearchHistory(tmp_path, "owner")
@@ -960,7 +974,11 @@ def test_numeric_privacy_across_archive_paths(tmp_path, path, rating):
         "competitor": {
             "stage": "competitor",
             "status": "completed",
-            "data": {"avg_rating": rating, "competitors": [{"asin": "B000000001"}]},
+            "data": {
+                "avg_rating": rating,
+                "profit_margin": "0.41555501230",
+                "competitors": [{"asin": "B000000001"}],
+            },
         },
         "profit": {"stage": "profit", "status": "completed", "data": {"profit_margin": ratio}},
         "category": {
@@ -994,7 +1012,12 @@ def test_numeric_privacy_across_archive_paths(tmp_path, path, rating):
     for text in (json.dumps(saved.events, ensure_ascii=False), restored.report):
         for control in (ratio, "B000000001", "165793011"):
             assert control in text
-        if rating == 4.5:
+        assert "profit_margin" not in metrics["competitor"]
+        assert "4155550123" not in text
+        if rating == "4.500000":
+            assert metrics["competitor"]["avg_rating"] == "4.5"
+            assert rating not in text
+        elif rating == 4.5:
             assert metrics["competitor"]["avg_rating"] == rating and "4.5" in text
         else:
             assert "avg_rating" not in metrics["competitor"]
@@ -1148,3 +1171,63 @@ def test_fallback_cannot_replace_streamed_state(tmp_path, live, reported):
     with pytest.raises(SessionOnlyError):
         archive.save(item, "完整调研", "调研完成")
     assert not (tmp_path / "history.sqlite3").exists()
+
+
+@pytest.mark.parametrize("path", ["direct", "stream", "fallback", "merged"])
+@pytest.mark.parametrize("failure", [{"error": "synthetic-error"}, {"data": {"failed": True}}])
+@pytest.mark.parametrize("early", [False, True])
+def test_archive_rejects_failure_despite_completed_status(tmp_path, path, failure, early):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    first, last = item.events
+    terminal = last["data"]
+    if early:
+        terminal["early_stop_reason"] = "trend_down"
+    if path in {"fallback", "merged"}:
+        details = {"market_overview": {"status": "completed", **failure}}
+        terminal["report_markdown"] = json.dumps({"stage_results": details})
+        if path == "fallback":
+            item.events = (last,)
+    else:
+        first["data"].update(failure)
+    if path == "direct":
+        with pytest.raises(SessionOnlyError, match="调研存在失败阶段"):
+            archive.save(item, "完整调研", "提前停止" if early else "调研完成")
+    else:
+        assert _replay(archive, item).status == "部分数据缺失"
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ({"status": "running"}, "未完成"),
+        ({"status": "failed"}, "部分数据缺失"),
+        ({"error": "synthetic-error"}, "部分数据缺失"),
+        ({"data": {"avg_rating": "4.5"}}, "调研完成"),
+    ],
+)
+def test_fallback_only_stage_status(tmp_path, as_json, stage, expected):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    report = {"stage_results": {"competitor": stage}}
+    terminal = {"report_markdown": json.dumps(report)} if as_json else {"report": report}
+    item.events = ({"event": "complete", "data": terminal},)
+    assert _replay(archive, item).status == expected
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (
+            int(expected == "调研完成"),
+        )
+
+
+def test_archive_preserves_only_exact_high_precision_margins():
+    from decimal import Decimal
+
+    for key in ("profit_margin", "profit_margin_pct"):
+        for number in (Decimal(750) / 2999, Decimal(100) / 3):
+            stage = _stage({"stage": "profit", "data": {key: str(number)}})
+            assert stage["data"][key] == format(number.normalize(), "f")
+        for value in ("0.41555501239", "0.138001380001", "0.50000000000000000000000000001"):
+            assert key not in _stage({"stage": "profit", "data": {key: value}})["data"]
