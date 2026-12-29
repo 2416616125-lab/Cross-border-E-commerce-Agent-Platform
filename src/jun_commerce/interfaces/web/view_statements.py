@@ -6,7 +6,7 @@ from decimal import Decimal
 import streamlit as st
 
 from .api_client import WorkbenchApiClient
-from .presentation import PROFIT, download, facts, grid, numbers, panel, remember
+from .presentation import PROFIT, download, facts, grid, numbers, paginate, panel, remember
 from .view_operations import (
     Row,
     amount,
@@ -71,7 +71,7 @@ def _fee_review(client: WorkbenchApiClient, scope: Row, item: Row, owner: str) -
         or not item["actual_ids"]
     ):
         return
-    with st.expander("费用差异预审", icon=":material/fact_check:"):
+    with st.expander("费用差异预审", expanded=True, icon=":material/fact_check:"):
         st.text(
             "平台流水 "
             + item["actual_ids"][0]
@@ -82,7 +82,8 @@ def _fee_review(client: WorkbenchApiClient, scope: Row, item: Row, owner: str) -
             + " "
             + item["currency"]
         )
-        with st.form("fee_" + token(scope, item["key"]), border=False):
+        identity = token(scope, item["key"], item["version"], item["source"])
+        with st.form("fee_" + identity, border=False):
             c1, c2, c3, c4 = st.columns(4)
             version = c1.text_input("费率版本", item["fee_version"] or "")
             region = c2.text_input("地区")
@@ -184,6 +185,7 @@ def _month(client: WorkbenchApiClient, scope: Row, bill: Row, shop: Row) -> None
     with st.expander(
         "月末复核 · " + scope["month"],
         icon=":material/calendar_month:",
+        expanded=True,
         key="review_month_" + token(scope),
     ):
         st.caption(
@@ -299,7 +301,7 @@ def _month(client: WorkbenchApiClient, scope: Row, bill: Row, shop: Row) -> None
 
 
 def _batches(bill: Row, scope: Row) -> None:
-    with st.expander("核对批次与银行回款", icon=":material/receipt_long:"):
+    with st.expander("核对批次与银行回款", expanded=True, icon=":material/receipt_long:"):
         headers = [
             "批次",
             "订单",
@@ -384,12 +386,16 @@ def statements(client: WorkbenchApiClient) -> None:
             st.warning(
                 f"{bill['unknown']} 笔收扣方向待确认，已知差额 {amount(bill['known'])}，暂不合计。"
             )
-    with st.container(key="bill_actions"):
-        review, batches = st.columns(2)
-        with review:
-            _month(client, scope, bill, shop)
-        with batches:
-            _batches(bill, scope)
+    views = ["账单与回款", "差异跟进与预审", "月末复核锁定"]
+    if link.get("issue") or link.get("find"):
+        st.session_state["bill_view"] = views[1]
+    view = st.segmented_control("对账视图", views, default=views[0], key="bill_view")
+    if not view or view == views[0]:
+        _batches(bill, scope)
+        return
+    if view == views[2]:
+        _month(client, scope, bill, shop)
+        return
     items = bill["issues"]
     with panel("bill_list", "结算差异", f"{bill['count']} 笔待核　·　按期限排序"):
         if not items:
@@ -398,7 +404,11 @@ def statements(client: WorkbenchApiClient) -> None:
         statuses = {"open": "未清", "all": "全部状态", **STATUS}
         a, b, c, d = st.columns(4)
         key = token(scope)
-        if link:
+        pager = "issues_" + key
+        reset = st.button("重置筛选", key="reset_" + key)
+        if link or reset:
+            st.session_state[pager + "_page"] = 1
+            st.session_state.pop("issue_" + key, None)
             for part in ("cost", "person", "status", "find"):
                 field = part + "_" + key
                 if part in link:
@@ -443,6 +453,12 @@ def statements(client: WorkbenchApiClient) -> None:
         if not selected:
             st.info("没有符合筛选条件的差异。")
             return
+        if link.get("issue") in selected:
+            position = list(selected).index(link["issue"])
+            size = st.session_state.get(pager + "_size", 10)
+            st.session_state[pager + "_page"] = position // size + 1
+        visible, _, _ = paginate(list(selected), key=pager)
+        page_items = [selected[k] for k in visible]
         st.html(
             grid(
                 ["订单", "费用项目", "本方预期", "平台金额", "差额", "处理状态", "负责人", "期限"],
@@ -457,16 +473,18 @@ def statements(client: WorkbenchApiClient) -> None:
                         i["owner"],
                         i["due"],
                     )
-                    for i in selected.values()
+                    for i in page_items
                 ],
             )
         )
         widget = "issue_" + key
-        if link.get("issue") in selected:
+        if st.session_state.get(widget) not in visible:
+            st.session_state.pop(widget, None)
+        if link.get("issue") in visible:
             st.session_state[widget] = link["issue"]
         chosen = st.selectbox(
             "核对差异",
-            list(selected),
+            visible,
             key=widget,
             format_func=lambda k: (
                 selected[k]["order"] + " · " + _fee(selected[k]) + " · " + selected[k]["batch"]

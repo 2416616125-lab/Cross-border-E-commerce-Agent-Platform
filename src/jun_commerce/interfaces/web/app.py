@@ -64,7 +64,9 @@ def build_navigation(account: Mapping[str, object]) -> list[str]:
         return []
     grants = features(account)
     pages = [page for page, required in PAGES.items() if required & grants]
-    return pages or ([ANALYSIS] if "management:view" in grants else [])
+    return pages or (
+        [ANALYSIS] if grants & {"management:view", "service:safety_compliance"} else []
+    )
 
 
 @st.cache_resource(scope="session", on_release=WorkbenchApiClient.close)
@@ -270,12 +272,15 @@ def _workbench(client: WorkbenchApiClient) -> None:
 
             management(client)
         else:
-            from jun_commerce.interfaces.web.view_service import _history, _metrics
+            from jun_commerce.interfaces.web.view_service_analytics import (
+                history_audit,
+                service_metrics,
+            )
 
             if view == "知识规则与版本复核":
-                _history(client)
+                history_audit(client)
             else:
-                _metrics(client)
+                service_metrics(client)
     elif page == ADMIN:
         from jun_commerce.interfaces.web.view_admin import admin
 

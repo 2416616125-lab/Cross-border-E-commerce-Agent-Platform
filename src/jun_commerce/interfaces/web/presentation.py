@@ -6,8 +6,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import TypeVar
 
 import streamlit as st
+from streamlit.errors import StreamlitAPIException
+
+T = TypeVar("T")
 
 _ROOT = Path(__file__).parent
 _MARK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
@@ -84,7 +88,7 @@ class _Page:
     keywords: str
     # Business pages require at least one of these grants. Staff modules are role-gated.
     grants: tuple[str, ...] = ()
-    scenario: str = ""
+    children: tuple["_Page", ...] = ()
 
 
 _RESEARCH = ("research:use",)
@@ -97,19 +101,34 @@ _SUPPORT = ("service:support",)
 _COMPLIANCE = ("service:safety_compliance",)
 _ANALYSTS = (*_COMPLIANCE, "management:view")
 
-# Keep tools searchable even when they are contextual actions within a larger job.
+# Child links are searchable without becoming sidebar entries.
+_RESEARCH_TOOLS = (
+    _Page("市场概览", "单项查询 单维度 市场容量 价格带", _RESEARCH),
+    _Page("趋势分析", "趋势曲线 季节性 增长率", _RESEARCH),
+    _Page("类目穿透", "类目树 BSR", _RESEARCH),
+    _Page("竞品分析", "ASIN 竞品价格 销量", _RESEARCH),
+    _Page("评论分析", "ASIN 情感 痛点", _RESEARCH),
+    _Page("关键词研究", "长尾词 竞争度 CPC", _RESEARCH),
+    _Page("单品利润测算", "单件利润 采购成本 关税 头程运费 费率 FBA", _RESEARCH),
+    _Page("供应商寻源", "1688 Alibaba 比价", _RESEARCH),
+    _Page("综合评分", "五维评分 推荐等级", _RESEARCH),
+)
+_OPERATIONS = (
+    _Page(
+        "采购计划",
+        "计划编制 新建计划 供应商选择 供应商评选 供应商评分 供应商合规筛选与评分 "
+        "交期 起订量 MOQ 提交计划",
+        (*_STOCK, *_RUN),
+    ),
+    _Page("采购执行", "待执行与撤回 执行计划 发起采购 重新发起 下单 采购单 ERP PO", _RUN),
+    _Page("采购状态", "在途与到货 流程跟踪 到货跟踪 到货状态 采购进度 回执", (*_STOCK, *_RUN)),
+    _Page("补货草稿", "单独提交补货草稿 补货请求 SKU", _RUN),
+)
+
 _TASKS = {
     RESEARCH: (
         _Page("选品问答", "快捷调研 咨询 智能问答", _RESEARCH),
-        _Page("市场概览", "单项查询 单维度 市场容量 价格带", _RESEARCH, "单项调研"),
-        _Page("趋势分析", "趋势曲线 季节性 增长率", _RESEARCH, "单项调研"),
-        _Page("类目穿透", "类目树 BSR", _RESEARCH, "单项调研"),
-        _Page("竞品分析", "ASIN 竞品价格 销量", _RESEARCH, "单项调研"),
-        _Page("评论分析", "ASIN 情感 痛点", _RESEARCH, "单项调研"),
-        _Page("关键词研究", "长尾词 竞争度 CPC", _RESEARCH, "单项调研"),
-        _Page("单品利润测算", "单件利润 采购成本 关税 头程运费 费率 FBA", _RESEARCH, "单项调研"),
-        _Page("供应商寻源", "1688 Alibaba 比价", _RESEARCH, "单项调研"),
-        _Page("综合评分", "五维评分 推荐等级", _RESEARCH, "单项调研"),
+        _Page("单项调研", "分组选择", _RESEARCH, _RESEARCH_TOOLS),
         _Page("完整调研", "发起调研 专项调研 九步调研 调研条件 目标利润率", _RESEARCH),
         _Page(
             "调研记录与报告",
@@ -118,17 +137,9 @@ _TASKS = {
         ),
     ),
     SUPPLY: (
-        _Page("补货计划", "补货测算 SKU", (*_STOCK, *_PLAN)),
-        _Page(
-            "采购计划",
-            "新建计划 供应商选择 供应商评选 供应商评分 供应商合规筛选与评分 "
-            "交期 起订量 MOQ 草稿 提交计划",
-            (*_STOCK, *_RUN),
-        ),
-        _Page("补货草稿", "单独提交补货草稿 补货请求 SKU", _RUN, "采购计划"),
-        _Page("采购执行", "执行计划 发起采购 撤回 重新发起 下单 采购单 ERP PO", _RUN),
+        _Page("补货计划", "补货测算 SKU 智能采购规划", (*_STOCK, *_PLAN)),
+        _Page("采购作业", "采购流程", (*_STOCK, *_RUN), _OPERATIONS),
         _Page("采购审批", "审批意见 审批待办 待审批采购 审批编号 驳回", ("approval:decide",)),
-        _Page("采购状态", "流程跟踪 到货跟踪 到货状态 采购进度 回执", (*_STOCK, *_RUN)),
         _Page(
             "采购分析", "采购计划记录 采购审计 审计看板 审批记录 策略版本 风险统计 决策解释", _STOCK
         ),
@@ -176,22 +187,29 @@ _TASKS = {
         _Page("客诉处理", "客诉记录 转交 工单 处理记录 投诉", _SUPPORT),
         _Page("退货处理", "RMA 售后核对 退货流程 退货单 退款回执 收货 检验 处置", _SUPPORT),
         _Page("退货根因分析", "退货率核对 退货原因分析 尺码诊断 低样本 履约量 取证", _SUPPORT),
-        _Page("合规预审", "材料 销售前 清单", _COMPLIANCE),
     ),
     ADMIN: (
-        _Page("账号管理", "账号列表 业务账号 权限预览"),
-        _Page("新建业务账号", "创建账号 用户名 初始密码"),
-        _Page("功能权限", "下发 回收 授权 审批人角色"),
-        _Page("账号启停", "启用 停用 禁用"),
+        _Page(
+            "账号管理",
+            "账号列表 新建业务账号 创建账号 用户名 初始密码 权限预览 功能权限 "
+            "下发 回收 授权 审批角色 审批人角色 账号启停 启用 停用 禁用",
+        ),
         _Page("权限变更审计", "变更记录 授权记录"),
     ),
     MAINTAINER: (
-        _Page("运行概览", "服务状态 工具概览"),
-        _Page("工具清单", "目录 工具详情 使用限制"),
+        _Page("运行与工具", "服务状态 运行概览 工具概览 工具清单 目录 工具详情 使用限制"),
         _Page("动作账本", "原始记录 审计 编号"),
-        _Page("策略治理", "供应链策略 风险控制 注册 回滚"),
-        _Page("版本记录与复算", "历史版本 多版本复算 策略版本"),
+        _Page(
+            "策略与版本复算",
+            "策略治理 供应链策略 风险控制 注册 回滚 历史版本 多版本复算 策略版本 版本记录与复算",
+        ),
     ),
+}
+_PARENTS = {
+    child.title: task.title
+    for tasks in _TASKS.values()
+    for task in tasks
+    for child in task.children
 }
 PAGES = {
     module: {grant for task in tasks for grant in task.grants}
@@ -200,15 +218,10 @@ PAGES = {
 }
 _MANAGEMENT_ICONS = {
     "账号管理": "group",
-    "新建业务账号": "person_add",
-    "功能权限": "admin_panel_settings",
-    "账号启停": "toggle_on",
     "权限变更审计": "history",
-    "运行概览": "monitor_heart",
-    "工具清单": "construction",
+    "运行与工具": "monitor_heart",
     "动作账本": "receipt_long",
-    "策略治理": "policy",
-    "版本记录与复算": "history",
+    "策略与版本复算": "policy",
 }
 
 
@@ -228,10 +241,7 @@ def sections(page: str, grants: set[str]) -> list[str]:
 
 
 def scenarios(page: str, grants: set[str]) -> dict[str, list[str]]:
-    groups: dict[str, list[str]] = {}
-    for task in _authorized(page, grants):
-        groups.setdefault(task.scenario or task.title, []).append(task.title)
-    return groups
+    return {name: [name] for name in sections(page, grants)}
 
 
 def apply_theme() -> None:
@@ -248,8 +258,10 @@ def login_cover() -> None:
     )
 
 
-def task_destination(title: str) -> str:
-    """Resolve old shortcuts and handoffs to the job that owns each tool."""
+def shortcut_destination(title: str) -> str:
+    """Normalize saved shortcuts without selecting a child while rendering home."""
+    if title in _PARENTS:
+        return _PARENTS[title]
     if title == "智能采购规划":
         return "补货计划"
     for module in (PROFIT, ADS):
@@ -259,11 +271,23 @@ def task_destination(title: str) -> str:
     return title
 
 
+def task_destination(title: str) -> str:
+    destination = shortcut_destination(title)
+    if destination != title:
+        if destination == "单项调研":
+            st.session_state["rs_tool"] = title
+        elif destination == "采购作业":
+            from .view_plans import OPERATIONS
+
+            st.session_state["supply_ops_tab"] = OPERATIONS[title]
+    return destination
+
+
 def go(page: str, section: str | None = None) -> None:
     """Queue a destination in a callback, checked against fresh grants on rerun."""
     st.session_state["jc_module"] = None if page in (HOME, MESSAGES, LOG, ANALYSIS) else page
     st.session_state["jc_space"] = page if page in (MESSAGES, LOG, ANALYSIS) else None
-    st.session_state["jc_target"] = section
+    st.session_state["jc_target"] = task_destination(section) if section else None
 
 
 def _module_changed() -> None:
@@ -285,6 +309,13 @@ def _normalized(text: str) -> str:
     return "".join(char for char in text.casefold() if char.isalnum())
 
 
+def _searchable(module: str, grants: set[str], *, include_children: bool) -> Iterator[_Page]:
+    for task in _authorized(module, grants):
+        yield task
+        if include_children:
+            yield from (child for child in task.children if grants.intersection(child.grants))
+
+
 def search_results(pages: list[str], grants: set[str], query: str) -> Iterator[tuple[str, str]]:
     term = _normalized(query)
     matches = []
@@ -295,9 +326,9 @@ def search_results(pages: list[str], grants: set[str], query: str) -> Iterator[t
     ):
         yield ANALYSIS, "经营概览"
     for module in pages:
-        for task in _authorized(module, grants):
+        for task in _searchable(module, grants, include_children=bool(term)):
             title = _normalized(task.title)
-            terms = [task.scenario, *task.keywords.split()]
+            terms = task.keywords.split()
             if module == SUPPLY and task.title == "补货计划":
                 if "supply_chain:plan" in grants:
                     terms.extend(("预算", "分配", "方案", "多商品", "促销", "V2"))
@@ -334,7 +365,9 @@ def _toolbar(pages: list[str], grants: set[str], profile: str, role: str) -> Non
     with st.container(key="jc_top", horizontal=True, vertical_alignment="center", wrap=False):
         st.html(_BRAND)
         st.html(f'<span class="jc-scope">{scope}</span>', width="content")
-        if pages and st.button("", icon=":material/search:", key="jc_find", help="查找功能"):
+        if pages and st.button(
+            "搜索功能", icon=":material/search:", key="jc_find", help="查找功能"
+        ):
             _search(pages, grants)
         with st.popover("", icon=":material/help:", help="帮助", key="jc_help"):
             st.subheader("工作台帮助", anchor=False)
@@ -408,30 +441,21 @@ def navigation(
                 on_change=_module_changed,
             )
             if page in pages:
-                choices = scenarios(page, grants)
-                destination = next(
-                    (name for name, tasks in choices.items() if target in tasks), None
-                )
-                if destination:
-                    st.session_state["jc_section"] = destination
+                choices = sections(page, grants)
+                if target in choices:
+                    st.session_state["jc_section"] = target
                 elif choices and st.session_state.get("jc_section") not in choices:
                     # Push a new value to the browser when the radio's option list changes.
-                    st.session_state["jc_section"] = next(iter(choices))
+                    st.session_state["jc_section"] = choices[0]
                 if choices:
-                    scenario = st.radio(
+                    st.radio(
                         "业务场景" if business else "模块页面",
-                        list(choices),
+                        choices,
                         format_func=_section_label,
                         key="jc_section",
                         label_visibility="collapsed",
                         width="stretch",
                     )
-                    tasks = choices[scenario]
-                    st.session_state["jc_choices"] = tasks
-                    if target in tasks:
-                        st.session_state["jc_task"] = target
-                    elif st.session_state.get("jc_task") not in tasks:
-                        st.session_state["jc_task"] = tasks[0]
     if business and pages:
         with st.sidebar.container(key="jc_personal"):
             st.html('<div class="jc-group">个人空间</div>')
@@ -468,7 +492,7 @@ def navigation(
 
 
 def active_section() -> str:
-    return str(st.session_state.get("jc_task", ""))
+    return str(st.session_state.get("jc_section", ""))
 
 
 def heading(page: str) -> None:
@@ -479,15 +503,10 @@ def heading(page: str) -> None:
         else ("个人空间" if page in (LOG, MESSAGES, ANALYSIS) else "")
     )
     crumb = "首页　/　" + (f"{group}　/　" if group else "")
-    tasks = st.session_state.get("jc_choices", []) if page in _NAV else []
-    if len(tasks) > 1 and (scenario := st.session_state["jc_section"]) != label:
-        crumb += f"{scenario}　/　"
     st.html(
         f'<div class="jc-heading"><div>{escape(crumb)}<span>{escape(label)}</span></div>'
         f"<h1>{escape(label)}</h1></div>"
     )
-    if len(tasks) > 1:
-        st.radio("当前功能", tasks, horizontal=True, key="jc_task", label_visibility="collapsed")
 
 
 @contextmanager
@@ -653,3 +672,71 @@ def download(
         icon=":material/download:",
         on_click="ignore",
     )
+
+
+def notify(message: str, *, icon: str = ":material/check_circle:") -> None:
+    try:
+        st.toast(message, icon=icon)
+    except StreamlitAPIException:
+        st.toast(message)
+
+
+def status_tag(text: str, tone: str = "info") -> str:
+    return f'<span class="jc-tag {escape(tone)}">{escape(text)}</span>'
+
+
+def skeleton(lines: int = 3) -> str:
+    bars = '<span class="jc-skeleton-line"></span>' * max(0, lines)
+    return f'<div class="jc-skeleton" role="status" aria-label="加载中">{bars}</div>'
+
+
+def paginate(
+    items: Sequence[T],
+    *,
+    key: str,
+    default_size: int = 10,
+    sizes: Sequence[int] = (10, 20, 50),
+    label: str = "条记录",
+) -> tuple[list[T], int, int]:
+    options = list(dict.fromkeys(size for size in sizes if size > 0)) or [max(1, default_size)]
+    index = options.index(default_size) if default_size in options else 0
+    page_key = f"{key}_page"
+
+    def select_page(number: int) -> None:
+        st.session_state[page_key] = number
+
+    with st.container(key=f"jc_pager_{key}", horizontal=True, vertical_alignment="center"):
+        st.caption(f"共 {len(items)} {label}", width="content")
+        size = st.selectbox(
+            "每页条数",
+            options,
+            index=index,
+            key=f"{key}_size",
+            format_func=lambda n: f"{n} 条/页",
+            label_visibility="collapsed",
+            width=110,
+            on_change=select_page,
+            args=(1,),
+        )
+        pages = max(1, (len(items) + size - 1) // size)
+        page = min(pages, max(1, st.session_state.get(page_key, 1)))
+        select_page(page)
+        st.button(
+            "上一页", key=f"{key}_prev", disabled=page == 1, on_click=select_page, args=(page - 1,)
+        )
+        st.caption(f"{page} / {pages}", width="content")
+        st.button(
+            "下一页",
+            key=f"{key}_next",
+            disabled=page == pages,
+            on_click=select_page,
+            args=(page + 1,),
+        )
+    start = (page - 1) * size
+    return list(items[start : start + size]), page, pages
+
+
+def copy_field(label: str, value: str) -> None:
+    with st.container():
+        st.html(f'<span class="jc-copy-row">{escape(label)}</span>')
+        st.code(value, language=None)

@@ -1,5 +1,7 @@
 """Browser-independent workbench flows against the local golden service."""
 
+from xml.etree import ElementTree
+
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -22,13 +24,24 @@ def _select(page: AppTest, name: str) -> None:
     assert not page.exception and not page.error and not page.json
 
 
+def _numbers(page: AppTest, label: str) -> dict[str, str]:
+    strip = next(
+        h.proto.body
+        for h in page.get("html")
+        if 'class="jc-numbers"' in h.proto.body and f"<span>{label}</span>" in h.proto.body
+    )
+    return {
+        cell.findtext("span"): cell.findtext("strong") for cell in ElementTree.fromstring(strip)
+    }
+
+
 def test_acc_011_027_028_034_035_039_042_business_views(monkeypatch) -> None:
     page = _open(monkeypatch, "ops_demo")
     assert len(page.sidebar.radio[0].options) == 5
     _select(page, "供应链计划与审批审计")
     assert page.sidebar.radio[1].value == "补货计划"
     page.form_submit_button[0].click().run()
-    assert {m.label: m.value for m in page.metric} == {
+    assert _numbers(page, "建议补货量") == {
         "净缺口": "230",
         "建议补货量": "240",
         "需要审批": "是",
@@ -36,7 +49,12 @@ def test_acc_011_027_028_034_035_039_042_business_views(monkeypatch) -> None:
     _select(page, "利润与对账")
     page.selectbox(key="profit_store").select("US").run()
     page.text_input(key="profit_orders").input("P1").run()
-    assert [m.value for m in page.metric] == ["850.00", "300.00", "35.29%"]
+    assert _numbers(page, "成本与扣费") == {
+        "净销售": "850.00",
+        "成本与扣费": "550.00",
+        "贡献利润": "300.00",
+        "贡献率": "35.29%",
+    }
     assert len(page.get("plotly_chart")) == 1
     scope = page.dataframe[0].value
     assert "广告费用" in scope["费用项目"].tolist()
@@ -70,13 +88,14 @@ def test_acc_011_027_028_034_035_039_042_business_views(monkeypatch) -> None:
         ("buyer_demo", "前往采购计划", "恢复运行"),
         ("cs_demo", "智能客服", "合规预审"),
         ("admin", "新建业务账号", "供应链策略治理"),
-        ("maintainer", "运行概览", "新建业务账号"),
+        ("maintainer", "运行与工具", "新建业务账号"),
     ],
 )
 def test_acc_017_navigation_and_actions(monkeypatch, user, present, absent) -> None:
     page = _open(monkeypatch, user)
     if user == "buyer_demo":
-        page.sidebar.radio[1].set_value("采购执行").run()
+        page.sidebar.radio[1].set_value("采购作业").run()
+        page.segmented_control(key="supply_ops_selection").set_value("待执行与撤回").run()
     controls = {el.label for el in page.button} | {page.sidebar.radio[1].value}
     assert present in controls and absent not in controls
     assert len(page.sidebar.radio[0].options) == 1
@@ -85,7 +104,9 @@ def test_acc_017_navigation_and_actions(monkeypatch, user, present, absent) -> N
     if user == "maintainer":
         assert list(page.dataframe[0].value.columns) == ["功能", "适用场景", "使用限制"]
     if user == "admin":
-        page.sidebar.radio[1].set_value("账号启停").run()
+        assert page.sidebar.radio[1].value == "账号管理"
+        next(b for b in page.button if b.label == "账号启停").click().run()
+        assert not page.exception and not page.error
         assert next(b for b in page.button if b.label in ("启用业务账号", "停用业务账号")).disabled
 
 
@@ -223,25 +244,14 @@ def test_acc_010_023_default_workbench_uses_online_api(monkeypatch, section) -> 
 _TASK_CONTROLS = {
     "选品调研": {
         "选品问答": "市场概览",
-        "市场概览": "开始市场概览",
-        "趋势分析": "开始趋势分析",
-        "类目穿透": "开始类目穿透",
-        "竞品分析": "开始竞品分析",
-        "评论分析": "开始评论分析",
-        "关键词研究": "开始关键词研究",
-        "单品利润测算": "仅测算利润",
-        "供应商寻源": "开始供应商寻源",
-        "综合评分": "开始综合评分",
+        "单项调研": "开始市场概览",
         "完整调研": "开始调研",
         "调研记录与报告": "去完整调研",
     },
     "供应链计划与审批审计": {
         "补货计划": "计算补货计划",
-        "采购计划": "提交采购计划",
-        "补货草稿": "提交补货草稿",
-        "采购执行": "计划状态",
+        "采购作业": "提交采购计划",
         "采购审批": "搜索待办",
-        "采购状态": "计划或批次状态",
         "采购分析": "决策解释",
     },
     "利润与对账": {"利润核算": "核算状态", "结算对账": "结算账期"},
@@ -251,23 +261,63 @@ _TASK_CONTROLS = {
         "客诉处理": "新增客诉",
         "退货处理": "新增退货",
         "退货根因分析": "查看退货处理记录",
-        "合规预审": "合规预审",
     },
     "账号与功能权限管理": {
-        "账号管理": "账号搜索",
-        "新建业务账号": "创建业务账号",
-        "功能权限": "保存完整授权",
-        "账号启停": "状态管理账号",
+        "账号管理": ("账号搜索", "新建业务账号", "调整功能权限", "账号启停"),
         "权限变更审计": "按服务端记录",
     },
     "系统维护与策略治理": {
-        "运行概览": "模块筛选",
-        "工具清单": "查找工具",
+        "运行与工具": ("模块筛选", "查找工具"),
         "动作账本": "刷新账本",
-        "策略治理": "设置自主级别",
-        "版本记录与复算": "执行复算",
+        "策略与版本复算": ("设置自主级别", "执行复算"),
     },
 }
+
+_TOOL_GROUPS = {
+    "市场与趋势": ["市场概览", "趋势分析", "类目穿透"],
+    "竞品与评论": ["竞品分析", "评论分析", "关键词研究"],
+    "利润与寻源": ["单品利润测算", "供应商寻源", "综合评分"],
+}
+_OPERATIONS = {
+    "采购计划": "计划编制",
+    "采购执行": "待执行与撤回",
+    "采购状态": "在途与到货",
+    "补货草稿": "补货草稿",
+}
+_CHILD_CONTROLS = {
+    "单项调研": {
+        "市场概览": "开始市场概览",
+        "趋势分析": "开始趋势分析",
+        "类目穿透": "开始类目穿透",
+        "竞品分析": "开始竞品分析",
+        "评论分析": "开始评论分析",
+        "关键词研究": "开始关键词研究",
+        "单品利润测算": "仅测算利润",
+        "供应商寻源": "开始供应商寻源",
+        "综合评分": "开始综合评分",
+    },
+    "采购作业": {
+        "采购计划": "提交采购计划",
+        "补货草稿": "提交补货草稿",
+        "采购执行": "计划状态",
+        "采购状态": "计划或批次状态",
+    },
+}
+
+
+def _select_tool(page, tool):
+    group = next(name for name, tools in _TOOL_GROUPS.items() if tool in tools)
+    direction = next(c for c in page.segmented_control if c.label == "调研方向")
+    assert direction.options == list(_TOOL_GROUPS)
+    if direction.value != group:
+        direction.set_value(group).run()
+        assert not page.exception and not page.error
+    selector = next(c for c in page.segmented_control if c.label == "调研工具")
+    assert selector.options == _TOOL_GROUPS[group]
+    if selector.value != tool:
+        selector.set_value(tool).run()
+    assert next(c for c in page.segmented_control if c.label == "调研方向").value == group
+    assert next(c for c in page.segmented_control if c.label == "调研工具").value == tool
 
 
 @pytest.mark.parametrize("user", ["ops_demo", "admin", "maintainer"])
@@ -314,10 +364,8 @@ def test_every_task_matches_menu_breadcrumb_search_and_active_controls(monkeypat
                 ("优化跟进", "tasks"),
             ]
         },
-        "运行概览": ["/api/v1/maintainer/overview", "/api/v1/tools"],
-        "工具清单": ["/api/v1/tools"],
-        "策略治理": ["/api/v1/maintainer/overview"],
-        "版本记录与复算": ["/api/v1/maintainer/overview"],
+        "运行与工具": ["/api/v1/maintainer/overview", "/api/v1/tools"],
+        "策略与版本复算": ["/api/v1/maintainer/overview"],
     }
     for module in pages:
         if len(pages) > 1:
@@ -326,45 +374,69 @@ def test_every_task_matches_menu_breadcrumb_search_and_active_controls(monkeypat
         assert sections(module, grants) == list(expected)
         groups = scenarios(module, grants)
         assert page.sidebar.radio[1].value == next(iter(groups))
-        if user == "ops_demo":
-            assert page.sidebar.radio[1].options == list(groups)
+        assert [label.split()[-1] for label in page.sidebar.radio[1].options] == list(expected)
+        primary_labels = {
+            label
+            for value in expected.values()
+            for label in (value if isinstance(value, tuple) else (value,))
+        }
+        for task in expected:
+            primary_labels.update(_CHILD_CONTROLS.get(task, {}).values())
         for task, primary in expected.items():
-            calls.clear()
-            group = next(name for name, tasks in groups.items() if task in tasks)
-            if task == groups[group][0]:
-                page.sidebar.radio[1].set_value(group).run()
-            else:
-                page.main.radio(key="jc_task").set_value(task).run()
-            assert not page.error and not page.exception and not page.tabs, task
-            assert page.sidebar.radio[1].value == group
-            if len(groups[group]) > 1:
-                assert page.main.radio(key="jc_task").options == groups[group]
-                assert page.main.radio(key="jc_task").value == task
+            assert groups[task] == [task]
             assert next(search_results(pages, grants, task)) == (module, task)
-            html = "".join(x.proto.body for x in page.get("html"))
-            root = f"首页　/　{module_label(module)}　/　"
-            if group != task:
-                root += f"{group}　/　"
-            assert f"{root}<span>{task}</span>" in html
-            assert f"<h1>{task}</h1>" in html
-            controls = {
-                item.label
-                for item in [
-                    *page.main.button,
-                    *page.main.text_input,
-                    *page.main.selectbox,
-                    *page.main.checkbox,
-                ]
-            }
-            if task == "权限变更审计":
-                assert primary in html
-            else:
-                assert set(expected.values()) & controls == {primary}, task
-            assert bool(page.chat_input) == (task in ("选品问答", "智能客服"))
-            allowed = reads.get(task, [])
-            if user == "admin" and task != "新建业务账号":
-                allowed = ["/api/v1/admin/accounts"]
-            assert calls == ["/api/v1/auth/me", *allowed], task
+            variants = _CHILD_CONTROLS.get(task, {task: primary})
+            for index, (child, active) in enumerate(variants.items()):
+                calls.clear()
+                if index == 0:
+                    page.sidebar.radio[1].set_value(task).run()
+                if task == "单项调研":
+                    if index:
+                        _select_tool(page, child)
+                    else:
+                        assert page.session_state["rs_tool"] == child
+                elif task == "采购作业":
+                    selector = page.segmented_control(key="supply_ops_selection")
+                    assert selector.options == list(_OPERATIONS.values())
+                    if index:
+                        selector.set_value(_OPERATIONS[child]).run()
+                    assert (
+                        page.segmented_control(key="supply_ops_selection").value
+                        == _OPERATIONS[child]
+                    )
+                assert not page.error and not page.exception and not page.tabs, child
+                assert page.sidebar.radio[1].value == task
+                assert next(search_results(pages, grants, child)) == (module, child)
+                html = "".join(x.proto.body for x in page.get("html"))
+                assert f"首页　/　{module_label(module)}　/　<span>{task}</span>" in html
+                assert f"<h1>{task}</h1>" in html
+                controls = {
+                    item.label
+                    for item in [
+                        *page.main.button,
+                        *page.main.text_input,
+                        *page.main.selectbox,
+                        *page.main.checkbox,
+                    ]
+                }
+                if task == "权限变更审计":
+                    assert active in html
+                    assert not primary_labels.intersection(controls)
+                else:
+                    wanted = set(active) if isinstance(active, tuple) else {active}
+                    assert primary_labels & controls == wanted, child
+                assert bool(page.chat_input) == (task in ("选品问答", "智能客服"))
+                allowed = reads.get(child, [])
+                if user == "admin":
+                    allowed = ["/api/v1/admin/accounts"]
+                assert calls == ["/api/v1/auth/me", *allowed], child
+        if user == "admin":
+            page.sidebar.radio[1].set_value("账号管理").run()
+            calls.clear()
+            next(b for b in page.button if b.label == "新建业务账号").click().run()
+            assert not page.exception and not page.error
+            assert [b.label for b in page.form_submit_button] == ["创建业务账号"]
+            assert calls == ["/api/v1/auth/me", "/api/v1/admin/accounts"]
     assert "jc_events" not in page.session_state
     app.st.cache_resource.clear()
 
@@ -373,12 +445,19 @@ def test_grant_scoped_tasks_and_search_do_not_offer_unavailable_actions():
     from jun_commerce.interfaces.web.presentation import SERVICE, SUPPLY, search_results, sections
 
     for grants, allowed in [
-        ({"supply_chain:view"}, ["补货计划", "采购计划", "采购状态", "采购分析"]),
-        ({"supply_chain:plan"}, ["补货计划", "采购计划", "补货草稿", "采购执行", "采购状态"]),
-        ({"supply_chain:buy"}, ["采购计划", "补货草稿", "采购执行", "采购状态"]),
+        ({"supply_chain:view"}, ["补货计划", "采购作业", "采购分析"]),
+        ({"supply_chain:plan"}, ["补货计划", "采购作业"]),
+        ({"supply_chain:buy"}, ["采购作业"]),
         ({"approval:decide"}, ["采购审批"]),
     ]:
         assert sections(SUPPLY, grants) == allowed
+        for child, alias in _OPERATIONS.items():
+            permitted = "采购作业" in allowed and (
+                "supply_chain:view" not in grants or child in ("采购计划", "采购状态")
+            )
+            assert list(search_results([SUPPLY], grants, alias)) == (
+                [(SUPPLY, child)] if permitted else []
+            )
         assert list(search_results([SUPPLY], grants, "")) == [(SUPPLY, x) for x in allowed]
     assert list(search_results([SUPPLY], {"supply_chain:buy"}, "到货跟踪")) == [
         (SUPPLY, "采购状态")
@@ -386,9 +465,7 @@ def test_grant_scoped_tasks_and_search_do_not_offer_unavailable_actions():
     assert not list(search_results([SUPPLY], {"supply_chain:view"}, "补货草稿"))
     assert not list(search_results([SUPPLY], {"supply_chain:buy"}, "库存预警"))
     assert not list(search_results([SERVICE], {"service:support"}, "合规"))
-    assert sections(SERVICE, {"service:safety_compliance"}) == [
-        "合规预审",
-    ]
+    assert sections(SERVICE, {"service:safety_compliance"}) == []
     roleless = {"account_type": "business", "granted_features": ["approval:decide"]}
     assert not app.build_navigation(roleless)
     assert app.build_navigation({**roleless, "approver_roles": ["approver_manager"]}) == [SUPPLY]
@@ -408,10 +485,10 @@ def test_scenarios_keep_search_aliases_and_restricted_actions_in_scope():
     grants = set().union(*app.PAGES.values())
     for module, labels in [
         (RESEARCH, ["选品问答", "单项调研", "完整调研", "调研记录与报告"]),
-        (SUPPLY, ["补货计划", "采购计划", "采购执行", "采购审批", "采购状态", "采购分析"]),
+        (SUPPLY, ["补货计划", "采购作业", "采购审批", "采购分析"]),
         (PROFIT, ["利润核算", "结算对账"]),
         (ADS, ["投放分析", "优化跟进"]),
-        (SERVICE, ["智能客服", "客诉处理", "退货处理", "退货根因分析", "合规预审"]),
+        (SERVICE, ["智能客服", "客诉处理", "退货处理", "退货根因分析"]),
     ]:
         groups = scenarios(module, grants)
         assert list(groups) == labels
@@ -427,7 +504,8 @@ def test_scenarios_keep_search_aliases_and_restricted_actions_in_scope():
         "退货处理",
         "退货根因分析",
     ]
-    assert list(scenarios(SERVICE, {"service:safety_compliance"})) == ["合规预审"]
+    assert list(scenarios(SERVICE, {"service:safety_compliance"})) == []
+    assert not list(search_results([SERVICE], {"service:safety_compliance"}, "合规预审"))
     assert list(scenarios(SUPPLY, {"approval:decide"})) == ["采购审批"]
 
 
@@ -483,7 +561,7 @@ def test_standalone_estimate_transfers_costs_only_on_request(monkeypatch):
         patch.object(WorkbenchApiClient, "research_chat") as chat,
     ):
         page.sidebar.radio[1].set_value("单项调研").run()
-        page.main.radio(key="jc_task").set_value("单品利润测算").run()
+        _select_tool(page, "单品利润测算")
         for label in ("带入无线鼠标示例", "仅测算利润", "将测算参数带入完整调研"):
             next(b for b in page.button if b.label == label).click().run()
             assert not page.error and not page.exception

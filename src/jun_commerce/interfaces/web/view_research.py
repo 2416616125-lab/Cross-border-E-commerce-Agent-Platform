@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -25,6 +26,7 @@ from jun_commerce.interfaces.api.schemas import (
     ProductResearchChatResponse,
     ResearchToolSelection,
 )
+from jun_commerce.interfaces.web import presentation
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.charts import (
     RESEARCH_STAGE_NAMES,
@@ -49,10 +51,14 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
+    CustomTargetError,
     Record,
     RecordPage,
     ResearchHistory,
+    SessionOnlyError,
     Snapshot,
+    evaluate_terminal_status,
+    is_safe_asin,
 )
 
 
@@ -84,16 +90,30 @@ def _market_summary(ui: ModuleType, data: object) -> None:
     if not isinstance(data, Mapping) or "total_product_count" not in data:
         return
     stats = data.get("price_stats")
-    prices = (
-        f"价格范围 {_price(stats['minimum'])} – {_price(stats['maximum'])}"
-        f" · 中位价 {_price(stats['median'])}（{stats['sample_count']} 条报价）"
-        if stats
-        else "暂无站点币种报价"
-    )
-    ui.text(
-        f"{data['keyword']}（{data['marketplace']}）· 商品样本 {data['total_product_count']} 条"
-        f" · {prices}"
-    )
+    items = [
+        ("关键词", data.get("keyword", "—")),
+        ("站点", data.get("marketplace", "—")),
+        ("商品样本", data["total_product_count"]),
+    ]
+    if stats:
+        items.extend(
+            [
+                ("价格范围", f"{_price(stats.get('minimum'))} – {_price(stats.get('maximum'))}"),
+                ("中位价", _price(stats.get("median"))),
+                ("报价数", stats.get("sample_count", "—")),
+            ]
+        )
+    else:
+        items.append(("报价", "暂无站点币种报价"))
+    ui.html(facts(items))
+
+
+def _result_table(ui: ModuleType, label: str, rows: list[dict[str, Any]]) -> None:
+    ui.dataframe(rows, hide_index=True)
+    if ui is st:
+        presentation.download(
+            f"下载{label} CSV", f"{label}.csv", list(rows[0]), [list(row.values()) for row in rows]
+        )
 
 
 def _show_research_data(ui: ModuleType, data: object) -> None:
@@ -101,13 +121,15 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
         return
     if data.get("offers"):
         ui.text(f"可用供应商报价 {len(data['offers'])} 条")
-        ui.dataframe(
+        _result_table(
+            ui,
+            "供应商",
             [
                 {
-                    "平台": offer["platform"],
-                    "供应商": offer["supplier_name"],
-                    "报价": _price(offer["unit_price"]),
-                    "最小起订量": offer["moq"],
+                    "平台": offer.get("platform", "—"),
+                    "供应商": offer.get("supplier_name") or "—",
+                    "报价": _price(offer.get("unit_price")),
+                    "最小起订量": offer.get("moq", "—"),
                     "店铺评分": offer.get("store_rating"),
                     "预估营收": _price(offer.get("revenue_estimate")),
                     "联系信息": offer.get("contact_info"),
@@ -115,7 +137,6 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
                 }
                 for offer in data["offers"]
             ],
-            hide_index=True,
         )
         return
     if data.get("keywords"):
@@ -124,29 +145,30 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
         return
     if "competitors" in data:
         if data["competitors"]:
-            ui.text(f"竞品样本 {data['competitor_count']} 条")
-            ui.dataframe(
+            ui.text(f"竞品样本 {data.get('competitor_count', len(data['competitors']))} 条")
+            _result_table(
+                ui,
+                "竞品",
                 [
                     {
                         "ASIN": item["asin"],
-                        "商品名称": item["title"],
+                        "商品名称": item.get("title") or item.get("asin", "—"),
                         "价格": _price(item.get("price")),
                         "评分": item.get("rating"),
                         "评价数": item.get("review_count"),
-                        "品牌": item.get("brand"),
+                        "品牌": item.get("brand") or "—",
                         "畅销排名": item.get("bsr"),
                         "预估月销量": item.get("estimated_monthly_sales"),
                         "详情页质量分": item.get("listing_quality_score"),
                     }
                     for item in data["competitors"]
                 ],
-                hide_index=True,
             )
         fig = build_competitor_price_chart(data["competitors"])
     elif "trend_data" in data:
         fig = build_trend_series_chart(data["trend_data"])
     elif "positive_ratio" in data:
-        ui.text(f"评论样本 {data['total_reviews']} 条")
+        ui.text(f"评论样本 {data.get('total_reviews', data.get('review_count', '—'))} 条")
         fig = build_review_sentiment_chart(data)
     elif "dimension_scores" in data:
         fig = build_composite_score_radar(data)
@@ -187,9 +209,9 @@ _STAGE_GAPS = {
 
 
 def _stage_label(row: Mapping[str, object]) -> str:
-    if row["status"] == "skipped":
+    if row.get("status") == "skipped":
         return "跳过"
-    if row["status"] != "completed":
+    if row.get("status") != "completed":
         return _STAGE_GAPS.get(str(row.get("error")), "失败")
     data = row.get("data")
     if isinstance(data, Mapping) and data.get("used_fallback"):
@@ -312,9 +334,9 @@ def _tool_details(ui: ModuleType, data: Mapping[str, object]) -> None:
             categories.append(
                 {
                     "类目": node["name"],
-                    "层级": node["level"],
+                    "层级": node.get("level", "—"),
                     "畅销排名基准": node["bsr_baseline"],
-                    "预估规模": node["estimated_size"],
+                    "预估规模": node.get("estimated_size", "—"),
                 }
             )
             pending.extend(reversed(node.get("children", [])))
@@ -524,6 +546,7 @@ class _Task:
     finished: float | None = None
     record_id: str = field(default_factory=lambda: uuid4().hex)
     storage_error: bool = False
+    session_note: str = ""
     estimate: dict[str, object] | None = None
 
     @property
@@ -538,7 +561,7 @@ class _Task:
         return Snapshot(
             record_id=self.record_id,
             created=self.created,
-            query=self.query,
+            query=self.query if self.stream else "",
             stream=self.stream,
             market=self.market,
             timeframe=self.timeframe,
@@ -591,7 +614,10 @@ class _Task:
     def report(self) -> str:
         if self.chat:
             return self.chat.report_markdown
-        return str(self.complete.get("report_markdown", ""))
+        report = self.complete.get("report_markdown") or self.complete.get("report")
+        if isinstance(report, dict):
+            return json.dumps(report, ensure_ascii=False, indent=2)
+        return report if isinstance(report, str) else ""
 
     @property
     def pipeline(self) -> bool:
@@ -621,23 +647,16 @@ class _Task:
         return self._final_status()
 
     def _final_status(self) -> str:
-        if self.error:
-            return "未完成"
-        if self.estimate is not None:
-            return "需补充信息" if self.estimate.get("error") else "已测算"
-        if self.stop:
-            return "提前停止"
-        if self.chat and not self.pipeline:
-            if self.chat.intent == "qna":
-                return "问答已完成"
-            if self.chat.tool_result and self.chat.tool_result.get("error"):
-                return "部分数据缺失"
-            if self.chat.mode == "qna":
-                return "需补充信息"
-            return "查询已完成"
-        if any(row.get("status") == "failed" or row.get("partial_failure") for row in self.stages):
-            return "部分数据缺失"
-        return "调研完成"
+        label, _ = evaluate_terminal_status(
+            self.error,
+            self.estimate,
+            self.chat,
+            self.pipeline,
+            self.stages,
+            self.complete,
+            self.chat.early_stop_reason if self.chat else self.complete.get("early_stop_reason"),
+        )
+        return label
 
     def record(self, event: dict[str, object]) -> None:
         self.events += (event,)
@@ -706,9 +725,20 @@ class _Task:
         self.finished = monotonic()
         try:
             # Never save rejected inputs or raw exceptions.
-            if history and (self.chat or self.events or self.estimate):
+            if history and not _is_question(self) and (self.chat or self.events or self.estimate):
+                if (
+                    self.chat
+                    and self.query.strip().casefold() != self.chat.keyword.strip().casefold()
+                ):
+                    raise SessionOnlyError("返回的调研对象与提交内容不一致。")
                 history.save(self.snapshot(), self.kind, self._final_status())
-        except (sqlite3.Error, OSError, ValueError, TypeError):
+        except CustomTargetError:
+            self.session_note = "自定义关键词结果仅在本次会话展示，不会写入本机历史库" + (
+                "；如需留存请点击「导出报告」。" if self.report else "。"
+            )
+        except SessionOnlyError:
+            self.session_note = "本次结果仅在当前会话展示，不会写入本机历史库。"
+        except (sqlite3.Error, OSError):
             self.storage_error = True
         finally:
             self.done.set()
@@ -916,7 +946,7 @@ def _conditions(
             key="rs_goal",
             max_chars=500,
             height=68,
-            placeholder="记录关注的需求、价格带和风险。随调研记录保存，不参与采集。",
+            placeholder="记录关注的需求、价格带和风险。仅本次会话可见，不参与采集。",
         )
         params = _profit_fields(st)
         if goal.strip():
@@ -1013,21 +1043,19 @@ def _show_step(row: dict[str, Any]) -> None:
         st.warning(_detail_text(row["error"]))
     if isinstance(data, dict):
         if data.get("keywords"):
-            st.html(
-                grid(
-                    ["搜索词", "分组", "搜索量", "竞争度", "建议点击成本"],
-                    [
-                        (
-                            v.get("keyword"),
-                            "长尾词" if v.get("is_long_tail") else "核心词",
-                            v.get("search_volume"),
-                            option(str(v.get("competition") or "—")),
-                            _price(v.get("suggested_cpc")),
-                        )
-                        for v in data["keywords"]
-                    ],
+            headers = ["搜索词", "分组", "搜索量", "竞争度", "建议点击成本"]
+            rows = [
+                (
+                    v.get("keyword"),
+                    "长尾词" if v.get("is_long_tail") else "核心词",
+                    v.get("search_volume"),
+                    option(str(v.get("competition") or "—")),
+                    _price(v.get("suggested_cpc")),
                 )
-            )
+                for v in data["keywords"]
+            ]
+            st.html(grid(headers, rows))
+            presentation.download("下载关键词 CSV", "关键词.csv", headers, rows)
         else:
             _market_summary(st, data)
             _show_research_data(st, data)
@@ -1035,9 +1063,110 @@ def _show_step(row: dict[str, Any]) -> None:
     _evidence(row)
 
 
+def _stage_metric(row: dict[str, Any]) -> str:
+    data = row.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    if row.get("partial_failure") or data.get("used_fallback"):
+        return "降级"
+    if row.get("status") == "failed":
+        return ""
+    if (median := (data.get("price_stats") or {}).get("median")) is not None:
+        return "中位价 " + _price(median)
+    if data.get("trend_data") and data.get("direction"):
+        return {"up": "上升", "stable": "平稳", "down": "下降"}.get(data["direction"], "")
+    if data.get("profit_margin_pct") is not None:
+        return f"利润率 {data['profit_margin_pct']}%"
+    if data.get("total_score") is not None:
+        return f"{data['total_score']} / 100"
+    if confidence := row.get("confidence"):
+        return "置信度 " + option(str(confidence))
+    return ""
+
+
+@dataclass(frozen=True)
+class _Node:
+    stage: str
+    state: str
+    label: str
+    metric: str = ""
+
+
+_TERMINAL_STATUSES = ("completed", "failed", "stopped")
+
+
+def _pipeline_nodes(task: _Task, rows: dict[str, dict[str, Any]]) -> list[_Node]:
+    order = [stage.value for stage in PIPELINE_STAGE_ORDER]
+    executed = [
+        key for key in order if key in rows and rows[key].get("status") in _TERMINAL_STATUSES
+    ]
+    stop = executed[-1] if task.stop and executed else None
+    finished = bool(
+        task.stop
+        or task.done.is_set()
+        or any(event.get("event") in ("complete", "early_stop", "done") for event in task.events)
+    )
+    live = not (finished or task.error)
+    nodes = []
+    for key in order:
+        if live and rows.get(key, {}).get("status") == "running":
+            nodes.append(_Node(key, "running", "进行中"))
+        elif key in executed:
+            row = rows[key]
+            label = "已停止" if row["status"] == "stopped" else _stage_label(row)
+            state = "stopped" if key == stop or row["status"] in ("failed", "stopped") else "done"
+            if key == stop:
+                label = "提前停止"
+            nodes.append(_Node(key, state, label, _stage_metric(row)))
+        elif finished or rows.get(key, {}).get("status") == "skipped":
+            nodes.append(_Node(key, "skipped", "已跳过"))
+        else:
+            nodes.append(_Node(key, "pending", "等待中"))
+    return nodes
+
+
+def _pipeline_html(nodes: list[_Node], selected: str | None) -> str:
+    parts = ['<div class="jc-pipe"><div class="jc-pipe-track">']
+    for i, node in enumerate(nodes, 1):
+        if i > 1:
+            # The stylesheet also animates the connector immediately after a running node.
+            running = nodes[i - 2].state == "running" or (
+                i == len(nodes) and node.state == "running"
+            )
+            active = " is-running" if running else ""
+            parts.append(f'<span class="jc-pipe-arrow{active}" aria-hidden="true"></span>')
+        state = f" is-{node.state}" if node.state else ""
+        chosen = " is-selected" if selected == node.stage else ""
+        metric = f"<br><small>{escape(node.metric)}</small>" if node.metric else ""
+        parts.append(
+            f'<div class="jc-pipe-node{state}{chosen}">'
+            f"<b>{i} · {RESEARCH_STAGE_NAMES[node.stage]}</b><br>"
+            f"{escape(node.label)}{metric}</div>"
+        )
+    return "".join(parts) + "</div></div>"
+
+
+def _flow(task: _Task, rows: dict[str, dict[str, Any]]) -> tuple[list[_Node], str | None]:
+    nodes = _pipeline_nodes(task, rows)
+    executed = [node.stage for node in nodes if node.state in ("done", "stopped")]
+    record, selected = st.session_state.get("rs_viewed", (None, None))
+    if record != task.record_id or selected not in executed:
+        selected = executed[-1] if executed else None
+    st.html(_pipeline_html(nodes, selected))
+    if task.done.is_set() and not task.error and rows:
+        chart = build_research_stages_chart(
+            [
+                {"stage": node.stage, "status": "跳过" if node.state == "skipped" else node.label}
+                for node in nodes
+            ]
+        )
+        st.plotly_chart(chart.update_layout(height=260), theme=None)
+    return nodes, selected
+
+
 def _progress(task: _Task) -> None:
-    stages = task.stages
-    completed = [row for row in stages if row.get("status") != "skipped"]
+    by_stage = {row["stage"]: row for row in task.stages}
+    completed = [row for row in by_stage.values() if row.get("status") in _TERMINAL_STATUSES]
     n = len(completed)
     elapsed = int((task.finished or monotonic()) - task.started)
     with panel("stage_status"):
@@ -1048,7 +1177,11 @@ def _progress(task: _Task) -> None:
                 [("调研进度", f"{n} / 9"), ("已用时间", f"{elapsed // 60:02}:{elapsed % 60:02}")],
             )
         )
+        nodes, selected = _flow(task, by_stage)
         st.progress(n / 9)
+        for node in nodes:
+            if node.state == "running":
+                st.caption(f"正在执行第 {n + 1} 步 · {RESEARCH_STAGE_NAMES[node.stage]}")
         if n:
             name = RESEARCH_STAGE_NAMES.get(str(completed[-1]["stage"]), "")
             st.text(f"已执行 {n}/9 · {name}")
@@ -1059,41 +1192,24 @@ def _progress(task: _Task) -> None:
     if task.error:
         st.error(task.error + " 未自动重试。")
     a, b = st.columns([1, 3])
-    by_stage = {row["stage"]: row for row in stages}
-    current_task, selected = st.session_state.get("rs_viewed", (None, None))
-    if current_task != task.record_id or selected not in by_stage:
-        selected = completed[-1]["stage"] if completed else None
     with a, panel("process", "调研流程", "共 9 步"):
-        for i, stage in enumerate(PIPELINE_STAGE_ORDER):
-            row = by_stage.get(stage.value)
-            active = i == n and not task.done.is_set()
-            enabled = row is not None and row.get("status") != "skipped"
-            label = (
-                _stage_label(row)
-                if row and row.get("status")
-                else (
-                    "完成"
-                    if enabled
-                    else "进行中"
-                    if active
-                    else "跳过"
-                    if task.done.is_set()
-                    else "待开始"
-                )
-            )
+        for i, node in enumerate(nodes):
+            label = node.label
+            active = node.state == "running"
+            enabled = node.state in ("done", "stopped")
             icon = (
                 "check_circle"
                 if label == "完成"
                 else ("error" if enabled else "pending" if active else "radio_button_unchecked")
             )
             st.button(
-                f"{i + 1}　{RESEARCH_STAGE_NAMES[stage.value]}　*{label}*",
+                f"{i + 1}　{RESEARCH_STAGE_NAMES[node.stage]}　*{label}*",
                 icon=f":material/{icon}:",
-                key=f"rs_step_{stage.value}",
-                type="primary" if selected == stage.value else "tertiary",
+                key=f"rs_step_{node.stage}",
+                type="primary" if selected == node.stage else "tertiary",
                 disabled=not enabled,
                 on_click=_view_stage,
-                args=(task.record_id, stage.value),
+                args=(task.record_id, node.stage),
                 width="stretch",
             )
     title = RESEARCH_STAGE_NAMES[str(selected)] if selected else "阶段结果"
@@ -1119,6 +1235,8 @@ def _pending(task: _Task, *, link: bool = False) -> None:
         st.button("查看进行中的调研", on_click=_choose, args=(task,))
     elif task.stream:
         _progress(task)
+    elif "tool" in task.inputs:
+        st.status(f"正在查询{RESEARCH_STAGE_NAMES[task.inputs['tool']]}…", state="running")
 
 
 def _decision_note(score: dict[str, Any], cost: dict[str, Any], target: str | None) -> str:
@@ -1157,8 +1275,8 @@ def _overview(data: dict[str, dict[str, Any]], target: str | None = None) -> Non
                         [
                             (
                                 v["title"][:64].rstrip() + "…"
-                                if len(v["title"]) > 64
-                                else v["title"],
+                                if len(v.get("title") or "") > 64
+                                else v.get("title") or v.get("asin", "—"),
                                 _price(v.get("price")),
                                 v.get("rating"),
                                 v.get("review_count"),
@@ -1245,12 +1363,23 @@ _OUTCOMES = {
 
 
 def _usage(task: _Task) -> None:
-    if task.storage_error:
+    if task.session_note:
+        st.caption(task.session_note)
+    elif task.storage_error:
         st.warning("这条记录未能写入本机历史，仅在当前会话可见。请及时导出。")
     result = task.chat.model_dump() if task.chat else task.complete
     if result.get("research_data_mode") == "golden":
         st.caption("离线样本 · 未发起在线采集，仅供演练。")
-    elif result.get("research_data_mode") == "http":
+    elif result.get("research_data_mode") == "http" and all(
+        result.get(key) is not None
+        for key in (
+            "paid_attempts",
+            "paid_limit",
+            "direct_attempts",
+            "llm_attempts",
+            "paid_limited",
+        )
+    ):
         count, limit = result["paid_attempts"], result["paid_limit"]
         cached = sum(bool(r.get("cached")) for r in task.stages) + result.get("cache_hits", 0)
         if task.chat and task.chat.tool_result:
@@ -1306,7 +1435,7 @@ def _usage(task: _Task) -> None:
 def _early_summary(task: _Task, data: dict[str, dict[str, Any]]) -> None:
     trend = data.get("trend", {})
     cost = data.get("profit", {})
-    reached = sum(row["status"] != "skipped" for row in task.stages)
+    reached = len({r["stage"] for r in task.stages if r.get("status") in _TERMINAL_STATUSES})
     with panel("stop_detail", "停止依据", f"已执行 {reached} 步，跳过 {9 - reached} 步"):
         if cost.get("net_profit"):
             st.html(
@@ -1330,7 +1459,7 @@ def _early_summary(task: _Task, data: dict[str, dict[str, Any]]) -> None:
         elif task.stop == _STOP_LABELS["trend_down"]:
             evidence = trend.get("trend_evidence") or {}
             growth = trend.get("growth_rate")
-            if evidence:
+            if evidence.get("earlier_avg") is not None and evidence.get("recent_avg") is not None:
                 st.html(
                     numbers(
                         [
@@ -1359,7 +1488,7 @@ def _report(task: _Task) -> None:
     market = overview.get("marketplace", task.market)
     score = data.get("score", {}).get("total_score")
     margin = profit.get("profit_margin_pct")
-    executed = [r for r in stages if r.get("status") != "skipped"]
+    executed = [r for r in stages if r.get("status") in _TERMINAL_STATUSES]
     metrics: list[tuple[str, object]] = [("已执行", f"{len(executed)} / 9")]
     if task.stop and executed:
         metrics.append(("停止阶段", RESEARCH_STAGE_NAMES[executed[-1]["stage"]]))
@@ -1387,6 +1516,9 @@ def _report(task: _Task) -> None:
         )
         if task.inputs.get("goal"):
             st.text("调研目标　" + task.inputs["goal"])
+        _flow(task, {row["stage"]: row for row in stages})
+        if stages:
+            st.caption("切换至「九步依据」可逐步查看数据来源、置信度和更新时间。")
     scoring = next((row for row in stages if row["stage"] == "score"), {})
     if score is not None and (scoring.get("partial_failure") or scoring.get("confidence") == "low"):
         st.warning("评分依据不完整，当前分数仅供参考。请先核实缺失数据，暂缓选品判断。")
@@ -1406,8 +1538,9 @@ def _report(task: _Task) -> None:
     result = task.chat.model_dump() if task.chat else task.complete
     if result.get("report_fallback_used"):
         st.warning("报告排版失败，已保留结构化结果供核对和导出。")
-        st.json(task.report)
-        return
+        if not data:
+            st.json(task.report)
+            return
     if not data:
         st.markdown(_report_text(task.report))
         return
@@ -1463,7 +1596,10 @@ def _estimate(
         st.warning("请移除个人信息后再测算。")
         return
     try:
-        row = client.research_profit(market, {k: params[k] for k in _PARAM_NAMES if k in params})
+        with st.spinner("正在测算单件利润…"):
+            row = client.research_profit(
+                market, {k: params[k] for k in _PARAM_NAMES if k in params}
+            )
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code != 404:
             raise
@@ -1472,7 +1608,9 @@ def _estimate(
     label = f"售价 {params['selling_price']} · 采购成本 {params['cost_price']}"
     item = _Task(label, False, market=market, inputs=params.copy(), estimate=row)
     item.finish(session.archive)
-    if item.storage_error or not session.archive:
+    if item.session_note:
+        st.caption(item.session_note)
+    elif item.storage_error or not session.archive:
         st.warning("本次测算未能写入本机历史，仅在当前会话可见。")
     else:
         st.caption("已保存至「调研记录与报告」。")
@@ -1489,8 +1627,8 @@ def _show_estimate(market: str, params: dict[str, str], row: dict[str, Any]) -> 
         st.html(
             numbers(
                 [
-                    ("售价", _price(cost["selling_price"])),
-                    ("单件净利润", _price(cost["net_profit"])),
+                    ("售价", _price(cost.get("selling_price"))),
+                    ("单件净利润", _price(cost.get("net_profit"))),
                     ("利润率", f"{Decimal(cost['profit_margin_pct']):.2f}%"),
                 ],
                 accent=1,
@@ -1697,11 +1835,18 @@ def _records(session: _ResearchSession) -> None:
         args=("rs_detail", None),
     )
     task = next((item for item in session.history if item.record_id == selected), None)
-    if task is None and session.archive:
+    if session.archive and (
+        task is None or (task.done.is_set() and not task.session_note and not task.storage_error)
+    ):
+        task = None
         try:
             snapshot = session.archive.read(selected)
             if snapshot:
                 task = _Task.restore(snapshot)
+                if task.kind != "选品问答":
+                    st.caption(
+                        "归档保留结构化指标与来源依据，外部商品文案和评论原文仅在运行会话中展示。"
+                    )
         except (sqlite3.Error, OSError, ValueError):
             pass
     if task is None:
@@ -1753,7 +1898,9 @@ def _record_detail(task: _Task, *, from_question: bool = False) -> None:
                 on_click="ignore",
             )
     if from_question:
-        st.caption("这份报告不会自动保存。如需留存，请在发送新问题或离开问答前导出。")
+        st.caption("这份报告仅在当前问答中可见。请在离开前导出。")
+    else:
+        presentation.copy_field("记录编号", task.record_id)
     if task.estimate is not None:
         _show_estimate(task.market, task.inputs, task.estimate)
         return
@@ -1768,7 +1915,7 @@ def _record_detail(task: _Task, *, from_question: bool = False) -> None:
                 st.markdown(_report_text(task.report))
         else:
             _report(task)
-    elif task.chat and "tool" in task.inputs and task.chat.tool_result:
+    elif task.chat and task.chat.intent in RESEARCH_STAGE_NAMES and task.chat.tool_result:
         with panel("single_result", RESEARCH_STAGE_NAMES[task.chat.intent], _SITES[task.market]):
             st.text(task.query)
             _show_step(task.chat.tool_result)
@@ -1778,6 +1925,17 @@ def _record_detail(task: _Task, *, from_question: bool = False) -> None:
         _progress(task)
     elif task.error:
         st.error(task.error + " 未自动重试。")
+
+
+def _research_inputs_allowed(keyword: str, params: dict[str, str], offline: bool) -> bool:
+    def allowed(value: str, identifier: bool) -> bool:
+        return analyze_privacy(value).original_export_allowed or (
+            offline and identifier and is_safe_asin(value)
+        )
+
+    return allowed(keyword, True) and all(
+        allowed(value, key == "asins") for key, value in params.items()
+    )
 
 
 def _full_research(
@@ -1794,9 +1952,7 @@ def _full_research(
         return
     if not _valid_costs(params):
         return
-    if not all(
-        analyze_privacy(text).original_export_allowed for text in (keyword, *params.values())
-    ):
+    if not _research_inputs_allowed(keyword, params, client.offline):
         st.warning("请移除个人信息后再调研。")
         return
     task = session.start(
@@ -1853,7 +2009,7 @@ def _quick_research(
                 st.html(
                     f'<div class="jc-question-start"><img src="{_RESEARCH_ICON}" alt="">'
                     "<h2>想调研哪款商品？</h2>"
-                    "<p>每次独立作答，不保存问答。请勿输入客户信息。</p></div>"
+                    "<p>每次独立作答，问答仅保留在当前会话。请勿输入客户信息。</p></div>"
                 )
                 if client.offline:
                     st.info("当前使用离线样本，分析结果仅供参考。", icon=":material/info:")
@@ -1993,7 +2149,7 @@ def _single_research(
         if not keyword:
             st.warning("请先填写商品关键词或 ASIN。")
             return
-        if not all(analyze_privacy(v).original_export_allowed for v in [keyword, *params.values()]):
+        if not _research_inputs_allowed(keyword, params, client.offline):
             st.warning("请移除个人信息后再调研。")
             return
         try:
@@ -2022,6 +2178,53 @@ def _single_research(
         st.caption("离线示例数据，仅供核对。")
 
 
+_TOOL_GROUPS = {
+    "市场与趋势": ("市场概览", "趋势分析", "类目穿透"),
+    "竞品与评论": ("竞品分析", "评论分析", "关键词研究"),
+    "利润与寻源": ("单品利润测算", "供应商寻源", "综合评分"),
+}
+_TOOL_GROUP = {tool: group for group, tools in _TOOL_GROUPS.items() for tool in tools}
+
+
+def _tool_selector(ui: ModuleType) -> str:
+    state = ui.session_state
+    target = state.get("jc_target")
+    targeted = target in _TOOL_GROUP
+    if targeted:
+        state["rs_tool"] = state.pop("jc_target")
+    current = state.get("rs_tool")
+    sync = targeted or state.get("_rs_synced_tool") != current
+
+    def selection_default(key: str, value: str) -> str | None:
+        # Let Streamlit initialize new widgets. Restore existing ones before rendering.
+        if key not in state:
+            return value
+        if sync or state[key] is None:
+            state[key] = value
+        return None
+
+    group = _TOOL_GROUP.get(current, "市场与趋势")
+    chosen = (
+        ui.segmented_control(
+            "调研方向",
+            list(_TOOL_GROUPS),
+            key="rs_tool_group",
+            default=selection_default("rs_tool_group", group),
+        )
+        or group
+    )
+    tools = _TOOL_GROUPS[chosen]
+    default = current if current in tools else tools[0]
+    key = f"rs_tool_pick_{chosen}"
+    tool = (
+        ui.segmented_control("调研工具", tools, key=key, default=selection_default(key, default))
+        or default
+    )
+    state["rs_tool"] = tool
+    state["_rs_synced_tool"] = tool
+    return tool
+
+
 def research(
     client: WorkbenchApiClient, ui: ModuleType = st, *, archive: ResearchHistory | None = None
 ) -> None:
@@ -2041,6 +2244,10 @@ def research(
         _records(session)
         return
     ui.session_state.pop("rs_detail", None)
+    if section == "单项调研":
+        section = _tool_selector(ui)
+    elif section in _TOOL_GROUP:
+        ui.session_state["rs_tool"] = section
     if section == "单品利润测算":
         _calculator(client, session)
         return

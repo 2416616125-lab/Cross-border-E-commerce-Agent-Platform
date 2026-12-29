@@ -7,11 +7,13 @@ from typing import TypeVar
 
 import streamlit as st
 
+from jun_commerce.interfaces.web import presentation
+
 T = TypeVar("T")
 
 
 def clear_filters(scope: str) -> None:
-    for suffix in ("keyword", "state", "type", "dates", "risk", "supplier", "source"):
+    for suffix in ("keyword", "state", "type", "dates", "risk", "supplier", "source", "versions"):
         st.session_state.pop(f"{scope}_{suffix}", None)
     st.session_state[scope + "_page"] = 1
 
@@ -33,33 +35,12 @@ def paginate(
     focus: int | None = None,
 ) -> list[T]:
     """Reset pages on changed criteria and clamp them after the last record is handled."""
-    key = scope + "_page"
-    with st.container(horizontal=True, vertical_alignment="center", key="jc_pager_" + scope):
-        size = st.selectbox(
-            "每页条数",
-            [5, 10, 20, 50],
-            format_func=lambda n: f"每页 {n} 条",
-            index=1,
-            key=scope + "_size",
-            label_visibility="collapsed",
-            width=120,
-        )
-        signature = (filters, size)
-        if signature != st.session_state.get(scope + "_criteria"):
-            st.session_state[key] = 1
-            st.session_state[scope + "_criteria"] = signature
-        pages = max(1, (len(rows) + size - 1) // size)
-        current = min(pages, max(1, st.session_state.get(key, 1)))
-        if focus is not None:
-            current = focus // size + 1
-        st.session_state[key] = current
-        st.caption(f"共 {len(rows)} 条　 第 {current} / {pages} 页")
-        for delta, label in ((-1, "上一页"), (1, "下一页")):
-            st.button(
-                label,
-                key=f"{scope}_move_{delta}",
-                disabled=not 1 <= current + delta <= pages,
-                on_click=st.session_state.update,
-                args=({key: current + delta},),
-            )
-    return rows[(current - 1) * size : current * size]
+    criteria = scope + "_criteria"
+    if st.session_state.get(criteria) != filters:
+        st.session_state[scope + "_page"] = 1
+        st.session_state[criteria] = filters
+    if focus is not None:
+        size = st.session_state.get(scope + "_size", 10)
+        st.session_state[scope + "_page"] = focus // size + 1
+    visible, _, _ = presentation.paginate(rows, key=scope, sizes=(5, 10, 20, 50))
+    return visible

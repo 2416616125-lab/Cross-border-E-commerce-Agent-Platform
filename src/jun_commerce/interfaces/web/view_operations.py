@@ -10,7 +10,7 @@ import httpx
 import streamlit as st
 
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
-from jun_commerce.interfaces.web.presentation import go, grid
+from jun_commerce.interfaces.web.presentation import go, grid, notify
 
 Row = dict[str, Any]
 
@@ -126,11 +126,9 @@ def comparison(query: Row) -> str:
 
 
 def notice(key: str) -> None:
-    # Reserve the same position on the next rerun so an open editor keeps its identity.
-    slot = st.empty()
     message = st.session_state.pop(key + "_notice", None)
     if message:
-        slot.success(message)
+        notify(message)
 
 
 def saved(key: str, message: str) -> None:

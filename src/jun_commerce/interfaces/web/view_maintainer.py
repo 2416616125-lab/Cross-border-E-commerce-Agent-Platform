@@ -14,10 +14,13 @@ from jun_commerce.interfaces.web.operations import request_form
 from jun_commerce.interfaces.web.presentation import (
     MAINTAINER,
     active_section,
+    download,
     facts,
     go,
     grid,
+    notify,
     numbers,
+    paginate,
     panel,
 )
 
@@ -94,7 +97,7 @@ def _controls(client: WorkbenchApiClient, health: s.MaintainerOverview) -> None:
             ):
                 client.supply_chain_autonomy(selected)
                 st.session_state["policy_message"] = "已更新自主级别。"
-                st.rerun()
+                st.rerun(scope="app")
     with panel("rollback", "回滚策略"):
         versions = [v for v in health.policy_versions if v != health.active_version]
         if not versions:
@@ -111,7 +114,7 @@ def _controls(client: WorkbenchApiClient, health: s.MaintainerOverview) -> None:
             ):
                 client.supply_chain_policy_rollback(target)
                 st.session_state["policy_message"] = "已切换策略版本。"
-                st.rerun()
+                st.rerun(scope="app")
 
 
 def _recent(key: str) -> None:
@@ -183,10 +186,17 @@ def _catalog(tools: list[dict[str, Any]]) -> None:
             st.text(guard)
 
 
+def _reset_ledger() -> None:
+    for name in ("action_type", "risk_level", "decision"):
+        st.session_state["ledger_" + name] = []
+    st.session_state.update(ledger_query="", ledger_start=None, ledger_end=None, ledger_page=1)
+
+
 def _ledger(rows: list[dict[str, object]]) -> None:
     if not rows:
         st.caption("还没有业务动作记录。")
         return
+    st.button("重置筛选", on_click=_reset_ledger)
     a, b, c = st.columns(3)
     filters = {}
     for column, label, name in (
@@ -195,12 +205,17 @@ def _ledger(rows: list[dict[str, object]]) -> None:
         (c, "策略判定", "decision"),
     ):
         filters[name] = column.multiselect(
-            label, sorted({str(r[name]) for r in rows}), format_func=option, placeholder="全部"
+            label,
+            sorted({str(r[name]) for r in rows}),
+            format_func=option,
+            placeholder="全部",
+            key="ledger_" + name,
         )
     d, e, f = st.columns([2, 1, 1])
-    query = d.text_input("搜索对象、审批编号、策略版本或幂等键").strip().casefold()
-    start = e.date_input("起始日期（UTC）", value=None)
-    end = f.date_input("截止日期（UTC）", value=None)
+    query = d.text_input("搜索对象、审批编号、策略版本或幂等键", key="ledger_query")
+    query = query.strip().casefold()
+    start = e.date_input("起始日期（UTC）", value=None, key="ledger_start")
+    end = f.date_input("截止日期（UTC）", value=None, key="ledger_end")
     if start and end and end < start:
         st.warning("截止日期需晚于或等于起始日期。")
         return
@@ -236,16 +251,42 @@ def _ledger(rows: list[dict[str, object]]) -> None:
         "判定结果　"
         + "　".join(f"{option(code)} {count}" for code, count in sorted(outcomes.items()))
     )
+    columns = [
+        "record_id",
+        "policy_version",
+        "action_type",
+        "decision",
+        "risk_level",
+        "approval_id",
+        "idempotency_key",
+        "object_ref",
+        "created_at",
+    ]
+    download(
+        f"导出全部筛选结果（{len(selected)} 条）",
+        "动作账本.csv",
+        columns,
+        [[row.get(key) for key in columns] for row in selected],
+    )
+    visible, _, _ = paginate(selected, key="ledger")
     st.dataframe(
-        selected,
+        [
+            {
+                "动作类型": option(str(row["action_type"])),
+                "策略判定": option(str(row["decision"])),
+                "风险等级": option(str(row["risk_level"])),
+                **row,
+            }
+            for row in visible
+        ],
         hide_index=True,
         width="stretch",
         column_config={
             "record_id": "记录编号",
             "policy_version": "策略版本",
-            "action_type": "动作类型",
-            "decision": "策略判定",
-            "risk_level": "风险等级",
+            "action_type": "动作类型代码",
+            "decision": "策略判定代码",
+            "risk_level": "风险等级代码",
             "approval_id": "审批编号",
             "idempotency_key": "幂等键",
             "object_ref": "业务对象",
@@ -264,20 +305,22 @@ def maintainer(client: WorkbenchApiClient) -> None:
     if section == "工具清单":
         _catalog(client.list_tools()["tools"])
         return
-    if section in ("运行概览", "策略治理"):
+    if section in ("运行概览", "策略治理", "运行与工具", "策略与版本复算"):
         with st.container(key="page_actions", horizontal=True, horizontal_alignment="right"):
             st.button("刷新状态", icon=":material/refresh:")
-            st.button(
-                "多版本复算",
-                icon=":material/history:",
-                type="primary",
-                on_click=go,
-                args=(MAINTAINER, "版本记录与复算"),
-            )
+            if section != "策略与版本复算":
+                replay = "策略与版本复算" if section == "运行与工具" else "版本记录与复算"
+                st.button(
+                    "多版本复算",
+                    icon=":material/history:",
+                    type="primary",
+                    on_click=go,
+                    args=(MAINTAINER, replay),
+                )
     health = s.MaintainerOverview.model_validate(client.maintainer_overview())
     if message := st.session_state.pop("policy_message", None):
-        st.success(message)
-    if section == "运行概览":
+        notify(message)
+    if section in ("运行概览", "运行与工具"):
         catalog: list[dict[str, Any]] = client.list_tools()["tools"]
         _service(health, "overview")
         with panel("modules", "工具概览", "最后检查　" + datetime.now().strftime("%H:%M:%S")):
@@ -295,16 +338,19 @@ def maintainer(client: WorkbenchApiClient) -> None:
                 hide_index=True,
                 width="stretch",
             )
-    elif section == "策略治理":
+        if section == "运行与工具":
+            _catalog(catalog)
+    elif section in ("策略治理", "策略与版本复算"):
         _service(health, "policy")
         left, right = st.columns([1.85, 1])
         with left:
             _versions(health, "active")
-            _recent("policy")
+            if section == "策略治理":
+                _recent("policy")
         with right:
             _controls(client, health)
         st.html('<div class="jc-notice">切换版本前请先复算。历史单据保留执行时的策略版本。</div>')
-    elif section == "版本记录与复算":
+    if section in ("版本记录与复算", "策略与版本复算"):
         with panel("replay", "多版本复算", "只复算风险和审批要求，不执行动作"):
             defaults: dict[str, Any] = {"versions": list(health.policy_versions)}
             if client.offline:
@@ -317,8 +363,10 @@ def maintainer(client: WorkbenchApiClient) -> None:
                 )
             params = request_form("执行复算", s.PolicyReplayRequest, defaults)
             if params:
-                result = client.supply_chain_policy_replay(**params)
+                with st.spinner("正在按策略版本复算…"):
+                    result = client.supply_chain_policy_replay(**params)
                 st.session_state["policy_result"] = (params, result)
-                st.rerun()
+                st.rerun(scope="app")
         _recent("history")
-        _versions(health, "history")
+        if section == "版本记录与复算":
+            _versions(health, "history")

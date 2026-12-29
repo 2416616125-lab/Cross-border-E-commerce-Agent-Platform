@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -188,6 +189,9 @@ def test_acc_010_web_research_form_and_early_stop() -> None:
     assert "利润率低于目标" in page.warning[0].value
     page.segmented_control[0].set_value("九步依据").run()
     assert any("已执行 7/9" in text.value for text in page.main.text)
+    assert not page.button(key="rs_step_profit").disabled
+    assert page.button(key="rs_step_supplier").disabled
+    assert page.button(key="rs_step_score").disabled
 
 
 def test_acc_023_shared_search_expiry_isolation_and_recovery(monkeypatch) -> None:
@@ -338,7 +342,12 @@ def test_acc_010_023_workbench_navigation_keeps_one_pending_run(monkeypatch, str
     def delayed(client, query, *args, **kwargs):
         calls.append(query)
         if stream:
-            kwargs["on_event"]({"event": "stage", "data": {"stage": "market_overview", "index": 1}})
+            kwargs["on_event"](
+                {
+                    "event": "stage",
+                    "data": {"stage": "market_overview", "index": 1, "status": "completed"},
+                }
+            )
         entered.set()
         try:
             assert release.wait(8)
@@ -374,6 +383,12 @@ def test_acc_010_023_workbench_navigation_keeps_one_pending_run(monkeypatch, str
             next(b for b in page.button if b.label == "查看详情").click().run()
             assert any("维生素AD" in item.value for item in page.main.text)
             assert any("市场概览" in item.value for item in page.main.text)
+            assert any("jc-pipe-node is-pending" in h.proto.body for h in page.get("html"))
+            assert not any(
+                '<div class="jc-pipe-track">' in h.proto.body and "is-running" in h.proto.body
+                for h in page.get("html")
+            )
+            assert page.button(key="rs_step_trend").disabled
             page.sidebar.radio[0].set_value("供应链计划与审批审计").run()
         else:
             page.sidebar.radio[1].set_value("选品问答").run()
@@ -401,7 +416,7 @@ def test_acc_010_023_workbench_navigation_keeps_one_pending_run(monkeypatch, str
         )
         if not stream:
             assert page.sidebar.radio[1].value == "选品问答" and page.get("download_button")
-            assert any("报告不会自动保存" in c.value for c in page.caption)
+            assert any("报告仅在当前问答中可见" in c.value for c in page.caption)
             next(b for b in page.button if b.label == "返回问答").click().run()
             assert page.chat_input and len(page.chat_message) == 2
             session = page.session_state["research_session"]
@@ -509,3 +524,88 @@ def test_acc_020_online_research_rejects_unconfirmed_sources(mode) -> None:
     client.health.assert_called_once_with()
     client._request.assert_not_called()
     client.research_pipeline_stream.assert_not_called()
+
+
+def test_pipeline_tracks_stream_and_early_stop_without_scoring():
+    from jun_commerce.interfaces.web import view_research as view
+
+    task = view._Task("lamp", True)
+
+    def diagram():
+        rows = {row["stage"]: row for row in task.stages}
+        return view._pipeline_html(view._pipeline_nodes(task, rows), "market_overview")
+
+    initial = view._pipeline_nodes(task, {})
+    assert [(node.state, node.label) for node in initial] == [("pending", "等待中")] * 9
+    assert "is-running" not in diagram()
+    task.record({"event": "stage", "data": {"stage": "market_overview", "status": "running"}})
+    assert 'is-running is-selected"><b>1 · 市场概览' in diagram()
+    task.record({"event": "stage", "data": {"stage": "market_overview", "status": "completed"}})
+    live = diagram()
+    assert live.count("jc-pipe-node") == 9 and live.count("jc-pipe-arrow") == 8
+    assert "jc-pipe-node is-done is-selected" in live
+    assert 'jc-pipe-node is-pending"><b>2 · 趋势分析' in live
+    assert "is-running" not in live
+    task.record({"event": "stage", "data": {"stage": "trend", "status": "running"}})
+    live = diagram()
+    assert 'jc-pipe-node is-running"><b>2 · 趋势分析' in live
+    assert live.count("jc-pipe-arrow is-running") == 1
+    task.record(
+        {
+            "event": "stage",
+            "data": {"stage": "trend", "status": "completed", "data": {"direction": "down"}},
+        }
+    )
+    rows = {row["stage"]: row for row in task.stages}
+    category = view._pipeline_nodes(task, rows)[2]
+    assert not task.done.is_set()
+    assert (category.stage, category.state, category.label) == ("category", "pending", "等待中")
+    assert "is-running" not in diagram() and "进行中" not in diagram()
+    task.record(
+        {"event": "complete", "data": {"early_stop": True, "early_stop_reason": "trend_down"}}
+    )
+    assert view._pipeline_nodes(task, rows)[2].state == "skipped"
+    task.finish(None)
+    stopped = diagram()
+    assert 'jc-pipe-node is-stopped"><b>2 · 趋势分析' in stopped
+    assert "提前停止" in stopped and stopped.count("is-skipped") == 7
+    assert "is-running" not in stopped and "/ 100" not in stopped
+
+
+def test_pipeline_requires_explicit_status_and_skips_unexecuted_stages():
+    from jun_commerce.interfaces.web import view_research
+
+    task = view_research._Task("lamp", True)
+    rows = {"market_overview": {}, "trend": {"status": "failed"}, "category": {"status": "stopped"}}
+    nodes = view_research._pipeline_nodes(task, rows)
+    assert [node.state for node in nodes[:3]] == ["pending", "stopped", "stopped"]
+    task.finish(None)
+    assert [node.state for node in view_research._pipeline_nodes(task, rows)].count("skipped") == 7
+
+
+def test_pipeline_keeps_real_zero_score_and_escapes_metrics():
+    from jun_commerce.interfaces.web import view_research as view
+
+    task = view._Task("lamp", True)
+    rows = {s.value: {"status": "completed"} for s in view.PIPELINE_STAGE_ORDER}
+    rows["score"]["data"] = {"total_score": 0}
+    rows["profit"]["data"] = {"profit_margin_pct": "<bad>"}
+    rows["keyword"]["partial_failure"] = True
+    task.finish(None)
+    html = view._pipeline_html(view._pipeline_nodes(task, rows), "score")
+    assert html.count("is-done") == 9 and "is-running" not in html
+    assert "0 / 100" in html and "降级" in html
+    assert "&lt;bad&gt;" in html and "<bad>" not in html
+
+
+def test_global_motion_uses_only_compositor_properties():
+    from jun_commerce.interfaces.web import view_research
+
+    css = Path(view_research.__file__).with_name("workbench.css").read_text()
+    motion = css.split("@media (prefers-reduced-motion: no-preference)")[1:]
+    rule = next(
+        block for block in motion if "transition-property:" in block and ".jc-pipe-node" in block
+    )
+    properties = rule.split("transition-property:", 1)[1].split(";", 1)[0]
+    assert [prop.strip() for prop in properties.split(",")] == ["transform", "opacity"]
+    assert "@media (prefers-reduced-motion: reduce)" in css

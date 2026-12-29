@@ -3,13 +3,13 @@
 from datetime import datetime
 from decimal import Decimal
 from html import escape
-from math import cos, pi, sin
 
 import httpx
 import streamlit as st
 
 from jun_commerce.interfaces.api.schemas import StockPreview
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
+from jun_commerce.interfaces.web.charts import build_inventory_comparison_chart
 from jun_commerce.interfaces.web.presentation import (
     ADS,
     LOG,
@@ -23,8 +23,8 @@ from jun_commerce.interfaces.web.presentation import (
     numbers,
     panel,
     sections,
+    shortcut_destination,
     svg_uri,
-    task_destination,
 )
 
 # Prefer one primary action per module. The picker includes all authorized tasks.
@@ -75,58 +75,6 @@ def days(item: StockPreview) -> str:
     return f"{value:.1f}".removesuffix(".0") + " 天" if value is not None else "—"
 
 
-def _radar(items: list[StockPreview]) -> str:
-    """Plot quantities in the same unit. Never invent a score from incomplete research."""
-    axes = ["本地可售", "平台可售", "预留库存", "不可用库存", "确认在途"]
-    series: list[tuple[str, list[int]]] = []
-    for item in items:
-        values = [item.on_hand, item.fba, item.reserved, item.unavailable, item.in_transit]
-        if not item.stop_reason and all(v is not None for v in values):
-            series.append((item.sku, [v for v in values if v is not None]))
-    if not series:
-        return '<p class="jc-muted">库存数据不完整，暂时无法比较。</p>'
-    extent = max(1, max(max(vals) for _, vals in series))
-    limit = ((extent + 24) // 25) * 25
-
-    def xy(i: int, radius: float) -> tuple[float, float]:
-        angle = 2 * pi * i / len(axes)
-        return 174 + radius * sin(angle), 130 - radius * cos(angle)
-
-    def polygon(radii: list[float]) -> str:
-        return " ".join("{:.1f},{:.1f}".format(*xy(i, r)) for i, r in enumerate(radii))
-
-    svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 348 264" fill="none">'
-    for i in range(1, 6):
-        svg += f'<polygon points="{polygon([19 * i] * 5)}" stroke="#dce5f3"/>'
-    for i, label in enumerate(axes):
-        x, y = xy(i, 95)
-        lx, ly = xy(i, 123)
-        svg += f'<path d="M174 130L{x} {y}" stroke="#e0e7f2"/>'
-        svg += (
-            f'<text fill="#667085" font-size="12" x="{lx}" y="{ly + 5}" '
-            f'text-anchor="middle">{label}</text>'
-        )
-    legend = ""
-    for (sku, vals), color in zip(series, ["#1677ff", "#ff932b", "#7254e8"], strict=False):
-        radii = [v * 95 / limit for v in vals]
-        svg += (
-            f'<polygon points="{polygon(radii)}" stroke="{color}" '
-            f'stroke-width="1.7" fill="{color}" fill-opacity=".11"/>'
-        )
-        for i, radius in enumerate(radii):
-            x, y = xy(i, radius)
-            svg += f'<circle cx="{x}" cy="{y}" r="2.8" fill="{color}"/>'
-        legend += f'<span><i style="background:{color}"></i>{escape(sku)}</span>'
-    alt = "；".join(
-        f"{k} " + "、".join(f"{n} {v}件" for n, v in zip(axes, a, strict=True))
-        for k, a in series[:3]
-    )
-    return (
-        f'<div class="jc-radar"><img src="{svg_uri(svg + "</svg>")}" alt="{escape(alt)}" '
-        f'title="{escape(alt)}"><div>{legend}</div></div>'
-    )
-
-
 def _links(pages: list[str], grants: set[str]) -> dict[str, str]:
     destinations = {name: page for page in pages for name in sections(page, grants)}
     return {name: destinations[name] for name in _PREFERRED if name in destinations} | destinations
@@ -141,7 +89,7 @@ def _shortcuts(links: dict[str, str]) -> None:
     with panel("launch", "快速开始"):
         pinned = st.session_state.get("jc_pinned")
         if pinned:
-            pinned = list(dict.fromkeys(map(task_destination, pinned)))
+            pinned = list(dict.fromkeys(map(shortcut_destination, pinned)))
         selected = (
             [item for item in pinned if item in links] if pinned is not None else list(links)[:6]
         )
@@ -204,12 +152,9 @@ def _activity(links: dict[str, str], gaps: int | None, awaiting: int = 0) -> Non
         "智能客服": ("headset_mic", "智能客服", "查看对话和回复建议"),
         "选品问答": ("manage_search", "选品调研", research_status),
         "投放分析": ("campaign", "投放分析", "按归因窗口检查转化"),
-        "合规预审": ("verified_user", "合规预审", "核对材料与适用条款"),
     }
-    if "采购审批" not in links and "采购执行" in links:
-        status["采购执行"] = ("local_shipping", "采购执行", "查看采购单与运行进度")
-    if "智能客服" in links:
-        status.pop("合规预审")
+    if "采购审批" not in links and "采购作业" in links:
+        status["采购作业"] = ("local_shipping", "采购作业", "查看采购计划、执行与到货进度")
     with panel("feed"):
         with st.container(key="jc_feed_head", horizontal=True, vertical_alignment="center"):
             st.html("<h3>工作动态</h3>")
@@ -380,7 +325,16 @@ def home(client: WorkbenchApiClient, pages: list[str], grants: set[str], name: s
         _shortcuts(links)
         if items:
             with panel("radar", "商品库存对比", "单位为件"):
-                st.html(_radar(focus[:3]))
+                fig = build_inventory_comparison_chart(focus[:3])
+                if fig.data:
+                    st.plotly_chart(
+                        fig,
+                        theme=None,
+                        config={"displayModeBar": False},
+                        key="home_inventory_chart",
+                    )
+                else:
+                    st.html('<p class="jc-muted">库存数据不完整，暂时无法比较。</p>')
         else:
             with panel("permissions", "我的权限"):
                 for page in pages:

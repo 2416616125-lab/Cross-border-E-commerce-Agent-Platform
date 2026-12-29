@@ -1,9 +1,12 @@
 """Business account management with a read-only permission preview and change log."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from html import escape
 from typing import Any
 
+import httpx
 import streamlit as st
 
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
@@ -11,11 +14,15 @@ from jun_commerce.interfaces.web.labels import option
 from jun_commerce.interfaces.web.presentation import (
     ADMIN,
     PAGES,
+    SERVICE,
     active_section,
+    download,
     facts,
     go,
     grid,
     module_label,
+    notify,
+    paginate,
     panel,
 )
 
@@ -29,6 +36,7 @@ _ACTIONS = {
     "reset_password": "重置密码",
 }
 _GRANT_GROUPS = {**PAGES, "管理分析": {"management:view"}}
+_GRANT_GROUPS[SERVICE] = PAGES[SERVICE] | {"service:safety_compliance"}
 _OPTIONS = [code for codes in _GRANT_GROUPS.values() for code in sorted(codes)]
 Account = dict[str, Any]
 
@@ -62,20 +70,28 @@ def _valid_roles(features: list[str], roles: list[str]) -> bool:
 
 
 def _change_account(username: str, section: str) -> None:
-    key = {"功能权限": "edit_user", "账号启停": "status_user", "权限变更审计": "audit_user"}[
-        section
-    ]
-    st.session_state[key] = username
-    go(ADMIN, section)
+    if section == "权限变更审计":
+        st.session_state["audit_user"] = username
+        st.session_state["audit_page"] = 1
+        go(ADMIN, section)
+    else:
+        st.session_state["account_dialog"] = (section, username)
+
+
+def _reset_accounts() -> None:
+    st.session_state.update(account_query="", account_status="全部状态", accounts_page=1)
+
+
+def _reset_audit() -> None:
+    st.session_state.update(audit_user=None, audit_page=1)
 
 
 def _changed(message: str, username: str) -> None:
     st.session_state["change_message"] = message
     st.session_state["account_chosen"] = username
     st.session_state["jc_target"] = "账号管理"
-    st.session_state.pop("account_query", None)
-    st.session_state.pop("account_status", None)
-    st.rerun()
+    st.session_state["account_focus"] = username
+    st.rerun(scope="app")
 
 
 def _permissions(account: Account) -> None:
@@ -106,7 +122,7 @@ def _permissions(account: Account) -> None:
             )
             st.button("账号启停", on_click=_change_account, args=(account["username"], "账号启停"))
             st.button(
-                "调整权限",
+                "调整功能权限",
                 type="primary",
                 on_click=_change_account,
                 args=(account["username"], "功能权限"),
@@ -133,6 +149,7 @@ def _audit(entries: list[Account], accounts: list[Account], *, compact: bool = F
                 for row in accounts
                 if row["account_type"] == "business" and row["username"] not in targets
             )
+            st.button("重置筛选", on_click=_reset_audit)
             selected = st.selectbox(
                 "目标账号", targets, index=None, placeholder="全部账号", key="audit_user"
             )
@@ -172,6 +189,8 @@ def _audit(entries: list[Account], accounts: list[Account], *, compact: bool = F
         if compact:
             st.html(grid(headers[:5], [row[:5] for row in rows]))
         else:
+            download("导出筛选结果", "权限变更审计.csv", headers, rows)
+            rows, _, _ = paginate(rows, key="audit")
             st.dataframe(
                 [dict(zip(headers, row, strict=True)) for row in rows],
                 hide_index=True,
@@ -180,6 +199,11 @@ def _audit(entries: list[Account], accounts: list[Account], *, compact: bool = F
 
 
 def _listing(business: dict[str, Account]) -> None:
+    if focus := st.session_state.pop("account_focus", None):
+        _reset_accounts()
+        if focus in business:
+            size = st.session_state.get("accounts_size", 10)
+            st.session_state["accounts_page"] = list(business).index(focus) // size + 1
     left, right = st.columns([1.85, 1])
     with left, panel("users", "业务账号", f"共 {len(business)} 个账号"):
         with st.container(horizontal=True, vertical_alignment="center"):
@@ -196,15 +220,14 @@ def _listing(business: dict[str, Account]) -> None:
                 key="account_status",
                 label_visibility="collapsed",
             )
+            st.button("重置筛选", on_click=_reset_accounts)
         filtered = [
             row
             for name, row in business.items()
             if query.strip().casefold() in (name + " " + row["display_name"]).casefold()
             and (state == "全部状态" or row["is_active"] == (state == "启用"))
         ]
-        if len(filtered) > 8:
-            page = st.selectbox("页码", range(1, (len(filtered) + 7) // 8 + 1))
-            filtered = filtered[(page - 1) * 8 : page * 8]
+        filtered, _, _ = paginate(filtered, key="accounts", label="个账号")
         if not filtered:
             st.caption("没有匹配的业务账号。")
             return
@@ -230,13 +253,14 @@ def _listing(business: dict[str, Account]) -> None:
                     st.html(
                         f'<div class="jc-user{css}"><div>'
                         f"<i>{escape(row['display_name'][0].upper())}</i>"
-                        f"<div><b>{escape(row['display_name'])}</b><small>{escape(name)}</small></div></div>"
+                        f"<div><b>{escape(row['display_name'])}</b>"
+                        f"<small>{escape(name)}</small></div></div>"
                         f'<span>{count} 个模块</span><span class="{active}">'
                         f"{'已启用' if row['is_active'] else '已停用'}</span></div>"
                     )
                     st.button(
                         "查看权限",
-                        key=f"user_show_{i}",
+                        key="user_show_" + row["account_id"],
                         type="tertiary",
                         on_click=st.session_state.update,
                         args=({"account_chosen": name},),
@@ -247,9 +271,6 @@ def _listing(business: dict[str, Account]) -> None:
 
 
 def admin(client: WorkbenchApiClient) -> None:
-    if active_section() == "新建业务账号":
-        _create(client)
-        return
     result = client.admin_list_accounts()
     accounts = result["accounts"]
     entries = result["audit_entries"]
@@ -257,7 +278,7 @@ def admin(client: WorkbenchApiClient) -> None:
         raise ValueError
     business = {row["username"]: row for row in accounts if row["account_type"] == "business"}
     if message := st.session_state.pop("change_message", None):
-        st.success(message)
+        notify(message)
     section = active_section()
     if section == "账号管理":
         with st.container(key="page_actions", horizontal=True, horizontal_alignment="right"):
@@ -265,11 +286,22 @@ def admin(client: WorkbenchApiClient) -> None:
                 "新建业务账号",
                 icon=":material/person_add:",
                 type="primary",
-                on_click=go,
-                args=(ADMIN, "新建业务账号"),
+                on_click=_change_account,
+                args=("", "新建业务账号"),
             )
         _listing(business)
         _audit(entries, accounts, compact=True)
+        # Consume once. Dialog interactions rerun locally, dismissal reruns the page.
+        if pending := st.session_state.pop("account_dialog", None):
+            action, name = pending
+            if action == "新建业务账号":
+                _new_dialog(client)
+            elif name in business:
+                _account_dialog(client, business[name], action)
+            else:
+                st.warning("该账号已不可用，请刷新列表。")
+    elif section == "新建业务账号":
+        _create(client)
     elif section == "权限变更审计":
         _audit(entries, accounts)
     elif not business:
@@ -278,6 +310,43 @@ def admin(client: WorkbenchApiClient) -> None:
         _assign(client, business)
     elif section == "账号启停":
         _status(client, business)
+
+
+@contextmanager
+def _dialog_errors() -> Iterator[None]:
+    # Dialog submissions run independently of the page's error handler.
+    try:
+        yield
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            st.rerun(scope="app")
+        st.error("保存失败，请核对输入内容和账号的最新状态。")
+    except httpx.RequestError:
+        st.error("连接中断，请刷新列表核对保存结果。")
+    except ValueError:
+        st.warning("请核对账号信息及授权范围。")
+
+
+@st.dialog("新建业务账号", width="large", on_dismiss="rerun")
+def _new_dialog(client: WorkbenchApiClient) -> None:
+    with _dialog_errors():
+        _create(client)
+
+
+def _account_dialog(client: WorkbenchApiClient, target: Account, action: str) -> None:
+    title = "调整功能权限" if action == "功能权限" else "账号启停"
+
+    @st.dialog(title, width="large", on_dismiss="rerun")
+    @_dialog_errors()
+    def render() -> None:
+        st.text(f"{target['display_name']} · {target['username']}")
+        if action == "功能权限":
+            _edit_grants(client, target)
+        elif action == "账号启停":
+            _edit_status(client, target)
+            _reset_password(client, target)
+
+    render()
 
 
 def _create(client: WorkbenchApiClient) -> None:
@@ -303,33 +372,42 @@ def _create(client: WorkbenchApiClient) -> None:
 def _assign(client: WorkbenchApiClient, business: dict[str, Account]) -> None:
     with panel("assign", "下发与回收功能", "保存后将替换该账号原有授权"):
         target = business[st.selectbox("授权账号", list(business), key="edit_user")]
-        identifier = target["account_id"]
-        with st.form("assign-" + identifier, border=False, enter_to_submit=False):
-            grants, roles = _grants("edit-" + identifier + "-" + target["updated_at"], target)
-            if st.form_submit_button("保存完整授权", type="primary") and _valid_roles(
-                grants, roles
-            ):
-                client.admin_assign_features(identifier, grants, roles)
-                _changed("已保存账号权限。", target["username"])
+        _edit_grants(client, target)
+
+
+def _edit_grants(client: WorkbenchApiClient, target: Account) -> None:
+    identifier = target["account_id"]
+    with st.form("assign-" + identifier, border=False, enter_to_submit=False):
+        grants, roles = _grants("edit-" + identifier + "-" + target["updated_at"], target)
+        if st.form_submit_button("保存完整授权", type="primary") and _valid_roles(grants, roles):
+            client.admin_assign_features(identifier, grants, roles)
+            _changed("已保存账号权限。", target["username"])
 
 
 def _status(client: WorkbenchApiClient, business: dict[str, Account]) -> None:
     with panel("status", "启用与停用", "停用后将撤销该账号的全部会话"):
         target = business[st.selectbox("状态管理账号", list(business), key="status_user")]
-        confirmation = f"confirm-{target['account_id']}-{target['is_active']}"
-        confirmed = st.checkbox("我已确认目标账号和状态变更", key=confirmation)
-        if (
-            st.button(
-                "停用业务账号" if target["is_active"] else "启用业务账号",
-                key="status-" + target["account_id"],
-                disabled=not confirmed,
-                type="primary",
-            )
-            and confirmed
-        ):
-            client.admin_set_account_status(target["account_id"], not target["is_active"])
-            _changed("已更新业务账号状态。", target["username"])
+        _edit_status(client, target)
+    _reset_password(client, target)
 
+
+def _edit_status(client: WorkbenchApiClient, target: Account) -> None:
+    confirmation = f"confirm-{target['account_id']}-{target['is_active']}"
+    confirmed = st.checkbox("我已确认目标账号和状态变更", key=confirmation)
+    if (
+        st.button(
+            "停用业务账号" if target["is_active"] else "启用业务账号",
+            key="status-" + target["account_id"],
+            disabled=not confirmed,
+            type="primary",
+        )
+        and confirmed
+    ):
+        client.admin_set_account_status(target["account_id"], not target["is_active"])
+        _changed("已更新业务账号状态。", target["username"])
+
+
+def _reset_password(client: WorkbenchApiClient, target: Account) -> None:
     with panel("password_reset", "重置业务账号密码", "重置后该账号的全部会话将失效，启停状态不变"):
         identifier = target["account_id"]
         st.write("当前账号", target["username"])

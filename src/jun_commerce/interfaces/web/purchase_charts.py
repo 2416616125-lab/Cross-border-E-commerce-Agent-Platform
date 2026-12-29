@@ -78,6 +78,7 @@ def _ring(counts: Counter[str], colors: Mapping[str, str], unit: str) -> go.Figu
         y=0.5,
     )
     return _styled(chart).update_layout(
+        transition_duration=180,
         height=315,
         margin=dict(t=12, l=8, r=8, b=8),
         legend=dict(
@@ -127,6 +128,7 @@ def _ranking(rows: list[StockPreview], metric: str, top: int) -> go.Figure | Non
         )
     )
     _styled(chart).update_layout(
+        transition_duration=180,
         height=max(315, len(pairs) * 30),
         margin=dict(t=8, b=8, l=4, r=45),
         bargap=0.42,
@@ -244,7 +246,12 @@ def batch_analysis(plans: list[dict[str, Any]], states: dict[str, str]) -> None:
                     + " %{y:,.2f}<extra></extra>",
                 )
         chart.update_layout(
-            barmode="stack", height=285, xaxis_type="category", yaxis_title=currency, bargap=0.45
+            transition_duration=180,
+            barmode="stack",
+            height=285,
+            xaxis_type="category",
+            yaxis_title=currency,
+            bargap=0.45,
         )
         st.plotly_chart(_styled(chart), theme=None, key="purchase_dates")
         st.caption("计划金额按批次状态拆分，不计草稿、撤回、驳回及执行失败的批次。")

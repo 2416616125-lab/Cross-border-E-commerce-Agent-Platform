@@ -1,6 +1,7 @@
 """Business results use labelled text and tables, never a raw response dump."""
 
 from collections.abc import Mapping, Sequence
+from decimal import Decimal, DecimalException, localcontext
 from typing import Any
 
 import streamlit as st
@@ -41,7 +42,19 @@ def display(name: str, value: object) -> str:
         return "、".join(display(name, part) for part in value) or "无"
     if isinstance(value, Mapping):
         if "cents" in value and "currency" in value:
-            return f"{value['cents']} 分（{value['currency']}）"
+            cents = value["cents"]
+            if isinstance(cents, bool) or not isinstance(cents, (int, Decimal, str)):
+                return "未提供"
+            try:
+                raw = Decimal(str(cents))
+                if not raw.is_finite():
+                    return "未提供"
+                with localcontext() as context:
+                    context.prec = max(context.prec, len(raw.as_tuple().digits))
+                    amount = raw.scaleb(-2)
+                return f"{value['currency']} {amount:,.2f}"
+            except DecimalException:
+                return "未提供"
         return "，".join(f"{FIELDS[k]} {display(k, v)}" for k, v in value.items() if k in FIELDS)
     return option(value) if name in _ENUMS and isinstance(value, str) else str(value)
 

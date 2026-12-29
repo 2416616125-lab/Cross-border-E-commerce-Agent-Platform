@@ -20,10 +20,12 @@ from jun_commerce.interfaces.web.operations import operation
 from jun_commerce.interfaces.web.presentation import (
     SUPPLY,
     active_section,
+    copy_field,
     download,
     facts,
     go,
     grid,
+    notify,
     numbers,
     panel,
     remember,
@@ -32,7 +34,7 @@ from jun_commerce.interfaces.web.presentation import (
 )
 from jun_commerce.interfaces.web.purchase_charts import stock_analysis
 from jun_commerce.interfaces.web.purchase_lists import clear_filters, date_span, in_span, paginate
-from jun_commerce.interfaces.web.results import show_result
+from jun_commerce.interfaces.web.results import display
 from jun_commerce.interfaces.web.view_home import available, cover, days, stock
 
 _SCENARIOS = [
@@ -269,23 +271,24 @@ def _stock_result(item: s.StockPreview, run: bool) -> None:
             return
         route = policy.outcome.value if policy else None
         if item.open_purchase_qty:
-            a, active, b, c = st.columns(4)
-            active.metric("采购中", item.open_purchase_qty)
             st.caption(
                 f"采购中 {item.open_purchase_qty} 件，其中待审批 {item.pending_approval_qty} 件。"
                 f"剩余缺口 {item.remaining_gap} 件。采购中数量不计入可售库存或确认在途，"
                 "请留意审批进度和到货时间。"
             )
-        else:
-            a, b, c = st.columns(3)
-        a.metric("净缺口", str(item.net_gap) if item.net_gap is not None else "—")
-        b.metric("建议补货量", item.suggested_qty if item.suggested_qty is not None else "—")
-        c.metric(
-            "需要审批",
-            {"approval": "是", "multi_approval": "多级审批", "auto": "否", "deny": "禁止提交"}.get(
-                route or "", "—"
-            ),
+        approval = {
+            "approval": "是",
+            "multi_approval": "多级审批",
+            "auto": "否",
+            "deny": "禁止提交",
+        }
+        metrics: list[tuple[str, object]] = [("净缺口", item.net_gap)]
+        if item.open_purchase_qty:
+            metrics.append(("采购中", item.open_purchase_qty))
+        metrics.extend(
+            [("建议补货量", item.suggested_qty), ("需要审批", approval.get(route or "", "—"))]
         )
+        st.html(numbers(metrics))
         if policy:
             chain = "、".join(policy.required_approvers)
             st.caption(
@@ -386,15 +389,17 @@ def _plan(client: WorkbenchApiClient, run: bool) -> None:
                         icon=":material/calculate:",
                         disabled=item is None,
                     )
-            if st.session_state.get("stock_plan") != item:
-                st.session_state.pop("stock_plan", None)
             if calculate and item:
                 st.session_state["stock_plan"] = item
                 remember("已核对补货计划", attention=bool(item.stop_reason))
         else:
             st.info("暂无可用的库存快照，请核对数据源后重试。")
     if items:
-        if item and (item.stop_reason or st.session_state.get("stock_plan") == item):
+        previous = st.session_state.get("stock_plan")
+        if previous and previous != item:
+            st.warning(f"{previous.sku} 的上次测算已过期，请重新计算后再带入采购表单。")
+            _stock_result(previous, False)
+        elif item and (item.stop_reason or previous == item):
             _stock_result(item, run)
         _stock_list(filtered, item)
     st.button(
@@ -406,7 +411,7 @@ def _plan(client: WorkbenchApiClient, run: bool) -> None:
 
 
 def _draft(client: WorkbenchApiClient) -> None:
-    with panel("draft_request", "单独提交补货草稿", "按商品规则计算，可能进入审批"):
+    with panel("draft_request", "独立提交单品补货草稿（单 SKU）", "按商品规则计算，可能进入审批"):
         st.warning("这里单独记录补货请求。需要创建采购计划时，请在「补货计划」测算并带入采购表单。")
         with st.form("replenishment_draft", border=False, enter_to_submit=False):
             sku = st.text_input("SKU", placeholder="请输入商品编号", key="replenish_sku").strip()
@@ -416,7 +421,8 @@ def _draft(client: WorkbenchApiClient) -> None:
         if not sku:
             st.warning("请填写商品编号。")
             return
-        plan = client.supply_chain_replenish(sku)
+        with st.spinner("正在提交单品补货草稿..."):
+            plan = client.supply_chain_replenish(sku)
         covered = plan.get("open_purchase_qty") and not plan["suggested_qty"]
         if covered and not plan["stop_reason"]:
             st.info("已有采购单覆盖当前缺口，未新增草稿或审批。")
@@ -780,12 +786,13 @@ def _procurement_v2(client: WorkbenchApiClient) -> None:
             st.warning("请输入采购目标。")
             return
         try:
-            result = client.procurement_v2_plan(
-                query.strip(),
-                scenario_id=scenario or None,
-                budget_currency=currency or None,
-                profit_metric=metric or None,
-            )
+            with st.status("正在测算多商品预算方案...", expanded=False):
+                result = client.procurement_v2_plan(
+                    query.strip(),
+                    scenario_id=scenario or None,
+                    budget_currency=currency or None,
+                    profit_metric=metric or None,
+                )
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 422:
                 raise
@@ -879,6 +886,8 @@ def _decision_dialog(
             ]
         )
     )
+    copy_field("审批编号", ticket)
+    copy_field("运行编号", run.run_id)
     _run_notice(run.model_dump(mode="json"))
     with st.form(f"decision_{decision}_{ticket}", border=False, enter_to_submit=False):
         reason = st.text_area(
@@ -950,7 +959,7 @@ def _approvals(client: WorkbenchApiClient, grants: set[str]) -> None:
         if stale := st.session_state.pop("approval_stale", None):
             st.warning(stale)
         if notice := st.session_state.pop("approval_notice", None):
-            st.success(notice)
+            notify(notice)
         try:
             pending = client.pending_purchases()
         except httpx.HTTPStatusError as exc:
@@ -1046,31 +1055,100 @@ def _audit(client: WorkbenchApiClient) -> None:
             placeholder="留空解释默认场景",
         )
         if st.button("决策解释"):
-            show_result("决策依据", client.supply_chain_explain(ref or None))
+            result = client.supply_chain_explain(ref.strip() or None)
+            if run_id := result.get("run_id") or ref.strip():
+                copy_field("运行编号", str(run_id))
+            subjects = {
+                "replenishment": "库存补货",
+                "purchase_plan": "采购计划",
+                "run_checkpoint": "采购进度",
+            }
+            subject = result.get("subject_type")
+            subject_label = subjects.get(subject, subject) if isinstance(subject, str) else None
+            fields = {
+                "sku": "商品",
+                "cargo_value": "货值",
+                "total": "采购总额",
+                "used_fallback": "使用备用解释",
+                "fallback_reason": "回退原因",
+            }
+            details = [
+                (label, display(key, result[key]))
+                for key, label in fields.items()
+                if result.get(key) is not None
+            ]
+            st.html(facts([("决策类型", subject_label), *details]))
+            st.text(display("summary", result["summary"]))
+            if evidence := result.get("grounded_facts"):
+                st.caption("已核实事实")
+                st.text(display("grounded_facts", evidence))
+
+
+def _sync_legacy_section() -> None:
+    selected = st.session_state.get("supply_ops_selection")
+    for section, label in view_plans.OPERATIONS.items():
+        if label == selected:
+            go(SUPPLY, section)
+            return
+
+
+def _operations(client: WorkbenchApiClient, grants: set[str], section: str, run: bool) -> None:
+    tabs = view_plans.OPERATIONS
+    if not run and "supply_chain:view" not in grants:
+        return
+    allowed = [title for legacy, title in tabs.items() if run or legacy in ("采购计划", "采购状态")]
+    key = "supply_ops_selection"
+    target = st.session_state.pop("supply_ops_tab", None)
+    legacy = section in tabs
+    if legacy and tabs[section] not in allowed:
+        return
+    current = tabs[section] if legacy else tabs.get(target, target)
+    if current not in allowed:
+        current = st.session_state.get(key)
+    if current not in allowed:
+        current = allowed[0]
+    if st.session_state.get(key) != current:
+        st.session_state[key] = current
+    selected = (
+        st.segmented_control(
+            "采购作业", allowed, key=key, on_change=_sync_legacy_section if legacy else None
+        )
+        or current
+    )
+    if selected not in allowed:
+        return
+    if selected == "计划编制":
+        view_plans.plans_view(client, run)
+    elif selected == "待执行与撤回":
+        view_plans.execute_view(client)
+    elif selected == "在途与到货":
+        view_plans.status_view(client, grants)
+    elif selected == "补货草稿":
+        _draft(client)
 
 
 def supply(client: WorkbenchApiClient, grants: set[str]) -> None:
     section = active_section()
+    run = bool(grants & {"supply_chain:plan", "supply_chain:buy"})
+    if section == "采购作业" or section in view_plans.OPERATIONS:
+        _operations(client, grants, section, run)
+        return
     if section not in sections(SUPPLY, grants):
         return
-    run = bool(grants & {"supply_chain:plan", "supply_chain:buy"})
     if section == "补货计划":
         can_view = "supply_chain:view" in grants
-        compare = "supply_chain:plan" in grants and (
-            not can_view or st.toggle("按预算比较方案", key="stock_compare")
-        )
-        if compare:
+        can_plan = "supply_chain:plan" in grants
+        modes = ["单品库存补货", "预算方案规划（V2）"]
+        if can_view and can_plan:
+            mode = st.segmented_control("补货方式", modes, default=modes[0], key="stock_mode")
+        else:
+            mode = modes[1] if can_plan else modes[0]
+            if can_plan or can_view:
+                st.caption(mode)
+        if can_plan and mode == modes[1]:
             _procurement_v2(client)
         elif can_view:
             _plan(client, run)
-    elif section == "采购计划":
-        view_plans.plans_view(client, run)
-    elif section == "采购状态":
-        view_plans.status_view(client, grants)
-    elif section == "补货草稿":
-        _draft(client)
-    elif section == "采购执行":
-        view_plans.execute_view(client)
     elif section == "采购审批":
         _approvals(client, grants)
     elif section == "采购分析":
