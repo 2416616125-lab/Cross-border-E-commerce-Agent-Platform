@@ -51,6 +51,7 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
+    ARCHIVABLE_KINDS,
     ArchivedChat,
     CustomTargetError,
     Record,
@@ -156,6 +157,8 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
         return
     if data.get("keywords"):
         label = "预设扩展词" if data.get("used_fallback") else "建议关键词"
+        if data.get("metrics_estimated"):
+            ui.caption(data.get("estimation_note") or "搜索量、竞争度与建议 CPC 为估算值")
         ui.text(label + " · " + "、".join(item["keyword"] for item in data["keywords"]))
         return
     if "competitors" in data:
@@ -336,6 +339,8 @@ def _tool_details(ui: ModuleType, data: Mapping[str, object]) -> None:
             "net_profit": "净利润",
         }
         ui.subheader("扣费范围表", anchor=False)
+        if data.get("referral_rate_estimated"):
+            ui.caption("销售佣金按父类或站点默认费率估算，请核对具体商品费率。")
         ui.dataframe(
             [{"项目": label, "金额": _price(data.get(key))} for key, label in scope.items()],
             hide_index=True,
@@ -1060,7 +1065,9 @@ def _show_step(row: dict[str, Any]) -> None:
         st.warning(_detail_text(row["error"]))
     if isinstance(data, dict):
         if data.get("keywords"):
-            headers = ["搜索词", "分组", "搜索量", "竞争度", "建议点击成本"]
+            if data.get("estimation_note"):
+                st.caption(data["estimation_note"])
+            headers = ["搜索词", "分组", "搜索量", "竞争度", "建议点击成本", "量价来源"]
             rows = [
                 (
                     v.get("keyword"),
@@ -1068,6 +1075,7 @@ def _show_step(row: dict[str, Any]) -> None:
                     v.get("search_volume"),
                     option(str(v.get("competition") or "—")),
                     _price(v.get("suggested_cpc")),
+                    "站点估算" if v.get("metrics_estimated") else "样本",
                 )
                 for v in data["keywords"]
             ]
@@ -1088,6 +1096,8 @@ def _stage_metric(row: dict[str, Any]) -> str:
         return "降级"
     if row.get("status") == "failed":
         return ""
+    if data.get("metrics_estimated"):
+        return "量价估算"
     if (median := (data.get("price_stats") or {}).get("median")) is not None:
         return "中位价 " + _price(median)
     if data.get("trend_data") and data.get("direction"):
@@ -1309,7 +1319,10 @@ def _overview(data: dict[str, dict[str, Any]], target: str | None = None) -> Non
         with panel("feedback", "评论与关键词"):
             review = data.get("review", {})
             review = review.get("analysis", review)
-            words = [v["keyword"] for v in data.get("keyword", {}).get("keywords", [])]
+            keyword_data = data.get("keyword", {})
+            if keyword_data.get("estimation_note"):
+                st.caption(keyword_data["estimation_note"])
+            words = [v["keyword"] for v in keyword_data.get("keywords", [])]
             tags = words[:5] + list(review.get("pain_points", []))[:4]
             if tags:
                 st.html(
@@ -1698,6 +1711,12 @@ def _filter_records(reset: bool = False) -> None:
 def _record_filters() -> tuple[str, str, str]:
     # Keep the last submitted filters independent of the widgets removed on detail pages.
     keyword, kind, market = st.session_state.get("rs_filters", _ALL_RECORDS)
+    kinds = ["全部", *ARCHIVABLE_KINDS]
+    if kind not in kinds or st.session_state.get("rs_find_kind", kind) not in kinds:
+        kind = "全部"
+        st.session_state["rs_filters"] = (keyword, kind, market)
+        st.session_state["rs_find_kind"] = kind
+        st.session_state["rs_page"] = 1
     for key, value in zip(_HISTORY_FILTERS, (keyword, kind, market), strict=True):
         st.session_state.setdefault(key, value)
     with (
@@ -1712,7 +1731,7 @@ def _record_filters() -> tuple[str, str, str]:
         )
         st.selectbox(
             "调研类型",
-            ["全部", "完整调研", "单项查询", "选品问答", "单品利润测算"],
+            kinds,
             key="rs_find_kind",
             width=160,
         )

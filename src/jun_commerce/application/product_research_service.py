@@ -21,6 +21,9 @@ from jun_commerce.domain.product_research.calculators import (
     degraded_score_inputs,
     derive_composite_score_input,
     evaluate_stage,
+    merge_review_insights,
+    review_samples,
+    wrap_review_data,
 )
 from jun_commerce.domain.product_research.intent import (
     build_intent_messages,
@@ -35,6 +38,8 @@ from jun_commerce.domain.product_research.models import (
     COST_KEYS,
     PIPELINE_STAGE_ORDER,
     SCORE_DIMENSIONS,
+    AmbiguousReferralCategoryError,
+    CategoryNode,
     CompetitorAnalysis,
     CompositeScoreInput,
     EarlyStopDecision,
@@ -47,6 +52,7 @@ from jun_commerce.domain.product_research.models import (
     ResearchIntent,
     ResearchResponse,
     ReviewAnalysis,
+    ReviewSample,
     SizeTier,
     SupplierSourcingAnalysis,
     ToolResult,
@@ -67,6 +73,7 @@ from jun_commerce.domain.product_research.ports import (
 from jun_commerce.domain.product_research.prompts import (
     build_research_qna_system_prompt,
     build_research_report_system_prompt,
+    build_review_insight_system_prompt,
 )
 from jun_commerce.domain.product_research.report import (
     build_report_fallback_payload,
@@ -273,6 +280,31 @@ class ProductResearchService:
             "en": "Check demand and costs. Please share a keyword and marketplace.",
             "ja": "商品のキーワードと対象のマーケットを教えてください。",
         }[lang]
+
+    def _assist_reviews(
+        self, result: ToolResult[ReviewAnalysis], reviews: Sequence[ReviewSample]
+    ) -> ToolResult[ReviewAnalysis]:
+        if self.llm is None or not result.data.total_reviews:
+            return result
+        try:
+            samples = review_samples(result.data, reviews)
+            if not samples:
+                return result
+            rows = [
+                {"index": i, "polarity": polarity, "text": text}
+                for i, (polarity, text) in enumerate(samples)
+            ]
+            messages = (
+                LLMMessage("system", build_review_insight_system_prompt()),
+                LLMMessage("user", wrap_review_data(json.dumps(rows, ensure_ascii=False))),
+            )
+            reply = self.llm.complete(messages, temperature=0.0, max_tokens=1200)
+            merged = merge_review_insights(result.data, samples, json.loads(reply.content))
+            if merged.insight_source == "llm_assisted":
+                return replace(result, data=merged, evidence=result.evidence + "；模型辅助归纳")
+        except Exception:
+            return result
+        return result
 
     def estimate_profit(
         self, marketplace: Marketplace, params: Mapping[str, str]
@@ -497,7 +529,7 @@ class ProductResearchService:
                     partial_failure=True,
                     evidence=evidence,
                 )
-        if not self.cache:
+        if not self.cache or (stage is PipelineStage.REVIEW and self.llm is not None):
             return self._run_tool(stage, request, profit, score)
         key = self.cache.make_cache_key(
             stage.value,
@@ -625,34 +657,33 @@ class ProductResearchService:
                             return low(None, "Conflicting referral fee categories")
                         profit = replace(profit, category=category)
                     category = profit.category
-                if (
-                    fees.category_referral_rates
-                    and category is not None
-                    and category.strip() not in dict(fees.category_referral_rates)
-                ):
-                    return ToolResult(
-                        stage.value,
-                        None,
-                        fees.version,
-                        "Category not listed. Verify the referral rate before recalculating.",
-                        Confidence.LOW,
-                        self.clock(),
-                        error=_UNLISTED_CATEGORY,
-                    )
+                if category is not None and not category.strip():
+                    return low(None, _UNLISTED_CATEGORY)
                 if not requested:
                     return low(None, "未提供成本参数，待补充成本")
                 try:
                     inputs = _profit_input(params, market, fees.currency, profit)
                 except (TypeError, ValueError):
                     return low(None, _COST_CONFLICT)
-                breakdown = compute_profit_breakdown(inputs, fees)
+                nodes: Sequence[CategoryNode] = ()
+                if fees.resolve_referral_rate(category).estimated:
+                    try:
+                        nodes, _, _ = self.category_data.fetch_category_tree(None, 3)
+                    except Exception:
+                        nodes = ()
+                breakdown = compute_profit_breakdown(inputs, fees, nodes)
                 error = breakdown.note
+                evidence = error or f"margin={breakdown.profit_margin}"
+                confidence = Confidence.HIGH
+                if estimate := breakdown.referral_estimate_note():
+                    evidence += f"; {estimate}"
+                    confidence = Confidence.MEDIUM
                 return ToolResult(
                     stage.value,
                     breakdown,
                     fees.version,
-                    error or f"margin={breakdown.profit_margin}",
-                    Confidence.LOW if error else Confidence.HIGH,
+                    evidence,
+                    Confidence.LOW if error else confidence,
                     self.clock(),
                     error=error,
                 )
@@ -679,6 +710,8 @@ class ProductResearchService:
                 error=reason,
             )
             return _collection_result(collected, samples, count)
+        except AmbiguousReferralCategoryError as exc:
+            return low(None, str(exc))
         except Exception as exc:
             reason = f"{stage.value} 采集或参数处理失败 ({type(exc).__name__})"
             if stage is PipelineStage.MARKET_OVERVIEW:
@@ -709,14 +742,15 @@ class ProductResearchService:
             )
             review = compute_review_analysis(asins, reviews, source=source, updated_at=stamp)
             if isinstance(reviews, IncompleteRows):
-                return _collection_result(review, reviews, review.data.total_reviews)
+                review = _collection_result(review, reviews, review.data.total_reviews)
+                return self._assist_reviews(review, reviews)
             if not review.data.total_reviews:
                 return replace(
                     review,
                     error=review.evidence,
                     evidence=f"No matching reviews. ASIN: {','.join(asins)}",
                 )
-            return review
+            return self._assist_reviews(review, reviews)
         if stage is PipelineStage.KEYWORD:
             limit = int(params.get("max_keywords", "20"))
             try:
@@ -725,9 +759,10 @@ class ProductResearchService:
                 )
             except Exception:
                 suggestions, source, stamp = (), "Autocomplete 采集失败", self.clock()
-            templates = self.keyword_data.get_keyword_fallbacks(market) if not suggestions else ()
+            need_template = not suggestions or any(isinstance(v, str) for v in suggestions)
+            templates = self.keyword_data.get_keyword_fallbacks(market) if need_template else ()
             if (
-                not suggestions
+                need_template
                 and not templates
                 and cast(object, self.keyword_data) is not cast(object, self.market_data)
                 and hasattr(self.market_data, "get_keyword_fallbacks")

@@ -37,6 +37,7 @@ from jun_commerce.application.research_history import _STATS as _STATS
 from jun_commerce.application.research_history import _STOPS as _STOPS
 from jun_commerce.application.research_history import _USAGE as _USAGE
 from jun_commerce.application.research_history import _VALUES as _VALUES
+from jun_commerce.application.research_history import ARCHIVABLE_KINDS as ARCHIVABLE_KINDS
 from jun_commerce.application.research_history import (
     TERMINAL_STAGE_STATUSES as TERMINAL_STAGE_STATUSES,
 )

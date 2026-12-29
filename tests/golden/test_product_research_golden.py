@@ -208,9 +208,44 @@ def test_acc_002_unlisted_category() -> None:
     assert MOUSE.profit
     inputs = replace(MOUSE.profit.inputs, category="unlisted")
     run = _run(replace(MOUSE, profit=replace(MOUSE.profit, inputs=inputs)))
-    assert run.executed_stages == PIPELINE_STAGE_ORDER[:7]
-    assert run.early_stop and run.early_stop.reason_code == "profit_indeterminate"
-    assert run.stage_results[Stage.PROFIT].error == "unlisted_referral_category"
+    result = run.stage_results[Stage.PROFIT]
+    assert result.error is None and result.confidence == Confidence.MEDIUM
+    assert isinstance(result.data, ProfitBreakdown)
+    assert result.data.referral_rate_applied == Decimal("0.15")
+    assert result.data.referral_rate_estimated and result.data.note is None
+    assert "默认佣金率 15%" in result.evidence
+    assert "default referral rate 15%" in run.report_markdown
+    assert not re.search("[一-鿿]", run.report_markdown)
+
+
+def test_parent_rate_evidence() -> None:
+    assert MOUSE.profit
+    inputs = replace(MOUSE.profit.inputs, category="Mice")
+    run = _run(replace(MOUSE, profit=replace(MOUSE.profit, inputs=inputs)))
+    result = run.stage_results[Stage.PROFIT]
+    assert result.confidence == Confidence.MEDIUM and not result.error
+    assert "computers_accessories" in result.evidence
+    assert "parent category computers_accessories" in run.report_markdown
+    assert isinstance(result.data, ProfitBreakdown)
+    assert result.data.referral_fee == Money(300, "USD")
+
+
+def test_site_catalog_rates_and_fallbacks() -> None:
+    provider = load_golden_research_provider()
+    nodes, _, _ = provider.fetch_category_tree()
+    assert len(nodes) >= 12 and all(node.children for node in nodes)
+    schedules = load_golden_fee_schedules()
+    assert {f.marketplace for f in schedules} == set(Marketplace)
+    for fees in schedules:
+        assert 6 <= len(provider.get_keyword_fallbacks(fees.marketplace)) <= 8
+        assert len(fees.category_referral_rates) >= 16
+        assert fees.resolve_referral_rate("electronics").match_kind == "exact"
+        assert fees.resolve_referral_rate("Home & Kitchen").match_kind == "normalized"
+        assert fees.resolve_referral_rate(None).match_kind == "default"
+        parent = fees.resolve_referral_rate("Mice", nodes)
+        assert parent.match_kind == "parent" and parent.estimated
+        assert parent.parent == "computers_accessories"
+        assert parent.rate == dict(fees.category_referral_rates)["computers_accessories"]
 
 
 def test_acc_003_market() -> None:

@@ -536,10 +536,10 @@ class ProfitTests(TestCase):
             replace(result, profit_margin=Decimal(".275"))
 
     def test_calculator_uses_default_rate_outside_listed_categories(self) -> None:
-        # 未列示类目由服务层阻断，直接计算沿用费率表的默认费率。
         for category, cents in (("special", 200), ("unlisted", 300), (None, 300)):
             result = compute_profit_breakdown(replace(self.order, category=category), schedule())
             self.assertEqual(result.referral_fee, usd(cents))
+            self.assertEqual(result.referral_rate_estimated, category == "unlisted")
 
     def test_explicit_free_shipping(self) -> None:
         result = compute_profit_breakdown(self.order, schedule())
@@ -792,10 +792,21 @@ class ProductResearchP1Tests(TestCase):
         self.assertEqual(data.long_tail_keywords, (self.seed, self.seed + " for laptop"))
         self.assertEqual(data.low_competition_keywords, (self.seed + " for laptop",))
         self.assertFalse(data.used_fallback)
+        self.assertFalse(data.metrics_estimated)
+        self.assertTrue(all(not m.metrics_estimated for m in data.keywords))
+        self.assertTrue(all(m.is_estimated for m in suffixes))
+        live = compute_keyword_research(
+            self.seed, US, suffixes, (), source=source, updated_at=stamp
+        )
+        self.assertEqual(live.confidence, Confidence.MEDIUM)
+        self.assertTrue(live.data.metrics_estimated)
+        self.assertIn("非实采量价", live.evidence)
         result = compute_keyword_research(
             "desk", US, (), suffixes, max_keywords=1, source=source, updated_at=stamp
         )
         self.assertTrue(result.data.used_fallback)
+        self.assertTrue(result.data.metrics_estimated)
+        self.assertIn("非实采流量信号", result.evidence)
         self.assertEqual(result.confidence, Confidence.LOW)
         self.assertEqual(result.data.long_tail_keywords, ("desk for office",))
         self.assertEqual(result.data.keywords[0].suggested_cpc, usd(65))
@@ -811,6 +822,8 @@ class ProductResearchP1Tests(TestCase):
             source="text",
             updated_at=self.stamp,
         ).data
+        self.assertTrue(data.keywords[0].metrics_estimated)
+        self.assertIn("非实采量价", data.estimation_note)
         self.assertEqual(data.core_keywords, ("desk fan",))
         self.assertEqual(data.keywords[0].suggested_cpc, Money(8000, "JPY"))
         missing = compute_keyword_research("desk", US, (), (), source="text", updated_at=self.stamp)

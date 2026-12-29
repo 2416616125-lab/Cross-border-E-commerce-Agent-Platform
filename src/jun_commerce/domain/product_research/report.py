@@ -225,6 +225,8 @@ def build_report_fallback_payload(
                     if isinstance(value, str):
                         result[key] = _english_evidence(value)
                 data = result.get("data")
+                if stage == "keyword" and isinstance(data, dict) and data.get("estimation_note"):
+                    data["estimation_note"] = _english_evidence(data["estimation_note"])
                 if stage in {"market_overview", "trend", "profit"} and isinstance(data, dict):
                     note = data.get("note")
                     if isinstance(note, str):
@@ -298,40 +300,51 @@ def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple
             f"{v:.1%}" if v is not None else "—"
             for v in (data.positive_ratio, data.neutral_ratio, data.negative_ratio)
         )
+
+        def join_points(points: tuple[str, ...]) -> str:
+            return ", ".join(p for p in points if not en or not re.search("[一-鿿]", p))
+
         review_values = (
             str(data.total_reviews),
             f"{data.average_rating:.2f}" if data.average_rating is not None else missing,
             ", ".join(f"{star}★ {count}" for star, count in data.rating_distribution.items()),
             ratios,
-            ", ".join(data.praise_points),
-            ", ".join(data.pain_points),
-            ", ".join(data.improvement_suggestions),
+            join_points(data.praise_points),
+            join_points(data.pain_points),
+            join_points(data.improvement_suggestions),
         )
         items = tuple(f"{k} {v or '—'}" for k, v in zip(review_labels, review_values, strict=True))
-        return (" · ".join(items[:2]), *items[2:])
+        label = ""
+        if data.insight_source == "llm_assisted":
+            label = "Model-assisted themes" if en else "模型辅助归纳"
+        return (" · ".join(items[:2]), *items[2:], label)
     if isinstance(data, KeywordResearchAnalysis):
         volume = "volume" if en else "搜索量"
         tail = "long tail" if en else "长尾"
         core = "core" if en else "核心"
-        return (
-            tuple(
-                f"{m.keyword} · {tail if m.is_long_tail else core} · "
-                f"{volume} {m.search_volume:,} · "
-                f"{m.competition.value if en else '竞争' + _LEVELS[m.competition.value]} · "
-                f"CPC {show(m.suggested_cpc)}"
-                for m in data.keywords
-            )
-            or "—"
+        note = _english_evidence(data.estimation_note) if en else data.estimation_note
+        rows = tuple(
+            f"{m.keyword} · {tail if m.is_long_tail else core} · "
+            f"{volume} {m.search_volume:,} · "
+            f"{m.competition.value if en else '竞争' + _LEVELS[m.competition.value]} · "
+            f"CPC {show(m.suggested_cpc)}"
+            for m in data.keywords
         )
+        return (note, *rows) if note else rows or "—"
     if isinstance(data, SupplierSourcingAnalysis):
         revenue = "est. revenue" if en else "预估营收"
         moq = "MOQ" if en else "起订量 MOQ"
+
+        def supplier_label(name: str, index: int) -> str:
+            return f"Supplier {index}" if en and re.search("[㐀-鿿]", name) else name
+
         return (
             tuple(
-                f"{o.supplier_name} ({o.platform}) · {show(o.unit_price)} · {moq} {o.moq:,} · "
+                f"{supplier_label(o.supplier_name, index)} ({o.platform}) · "
+                f"{show(o.unit_price)} · {moq} {o.moq:,} · "
                 f"★{o.store_rating} · {revenue} {show(o.revenue_estimate)} · "
                 f"{o.contact_info} {o.url}"
-                for o in data.offers
+                for index, o in enumerate(data.offers, 1)
             )
             or "—"
         )
@@ -442,13 +455,26 @@ def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple
         if data.profit_margin is not None and data.profit_margin_pct is not None:
             ratio = f"{data.profit_margin:.6f}".rstrip("0").rstrip(".")
             fees[-1] = f"{fee_labels[-1]} {ratio} ({data.profit_margin_pct:.2f}%)"
-        return (" · ".join(fees[8:]), " · ".join(fees[:3]), " · ".join(fees[3:8]))
+        return (
+            " · ".join(fees[8:]),
+            " · ".join(fees[:3]),
+            " · ".join(fees[3:8]),
+            data.referral_estimate_note(en),
+        )
     if isinstance(data, Mapping) and not data:
         return "No results" if en else "暂无结果"
     return show(data)
 
 
 _EN_EVIDENCE = {
+    "搜索词、搜索量与建议 CPC 均为站点预设估算占位值，非实采流量信号": (
+        "Terms, volume and suggested CPC are site estimates, not observed traffic."
+    ),
+    "搜索词为实采建议，搜索量、竞争度与建议 CPC 为站点基准估算占位值，非实采量价": (
+        "Observed suggestions. Volume, competition and suggested CPC are site estimates."
+    ),
+    "基于买家摘要摘录匹配卖点与痛点（缺逐条星级）": "Themes from unrated review excerpts",
+    "按星级统计情感并结合无星级摘录匹配评论关键词": "Ratings and unrated review excerpts",
     "类目树，BSR 与规模为估计值": "Category tree with estimated BSR and size",
     "未找到类目": "No matching category",
     "按星级统计情感并匹配评论关键词": "Sentiment by rating and review keyword matches",
@@ -479,6 +505,13 @@ _EN_EVIDENCE = {
 
 
 def _english_evidence(text: str) -> str:
+    if text.endswith("；模型辅助归纳"):
+        return _english_evidence(text.removesuffix("；模型辅助归纳")) + ". Model-assisted themes"
+    if text.startswith("部分采集失败"):
+        return "Partial collection failure"
+    detail, separator, estimate = text.rpartition("; ")
+    if separator and estimate.startswith(("未精确命中类目", "按父类 ")):
+        return _english_evidence(detail)
     for prefix, translation in (
         ("P1 未注册评论工具，ASIN:", "P1 review tool unavailable, ASIN:"),
         ("缺少费率表版本 ", "Missing fee schedule version "),
@@ -643,8 +676,13 @@ def render_research_report(
             if r.error and r.error != r.evidence:
                 evidence += " · " + evidence_text(r.error)
             level = r.confidence.value if en else _LEVELS[r.confidence.value]
+            source = r.source
+            if en and source == "市场、趋势、竞品、利润与供应商样本":
+                source = "Market, trends, competitors, profit and suppliers"
+            if en:
+                source = source.replace("采集失败", "collection failed")
             lines.append(
-                f"| {_cell(r.source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
+                f"| {_cell(source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
             )
         if not results:
             lines.append("| — | — | low | — |")

@@ -8,7 +8,9 @@ from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from math import gcd
 from statistics import mean, median
+from typing import TypeGuard
 
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money, safe_ratio
 
@@ -310,7 +312,9 @@ def compute_competitor_analysis(
 
 
 def compute_profit_breakdown(
-    profit_input: ProfitInput, fee_schedule: FeeSchedule
+    profit_input: ProfitInput,
+    fee_schedule: FeeSchedule,
+    category_nodes: Sequence[CategoryNode] = (),
 ) -> ProfitBreakdown:
     """每超出包含重量 100 克计一单位，不足 100 克按一单位计。"""
     if profit_input.marketplace != fee_schedule.marketplace:
@@ -322,8 +326,9 @@ def compute_profit_breakdown(
     if shipping is not None:
         check_money(shipping, fee_schedule.currency)
     tier = fee_schedule.tier_fee_for(profit_input.size_tier)
+    resolved = fee_schedule.resolve_referral_rate(profit_input.category, category_nodes)
     referral = max(
-        price.multiply(fee_schedule.referral_rate_for(profit_input.category)),
+        price.multiply(resolved.rate),
         fee_schedule.min_referral_fee,
     )
     units = (max(0, profit_input.weight_grams - tier.included_weight_grams) + 99) // 100
@@ -366,6 +371,9 @@ def compute_profit_breakdown(
         percent,
         fee_schedule.version,
         note,
+        resolved.rate,
+        resolved.parent or resolved.match_kind,
+        resolved.estimated,
     )
 
 
@@ -536,6 +544,102 @@ def compute_review_analysis(
     )
 
 
+def review_samples(
+    analysis: ReviewAnalysis, reviews: Sequence[ReviewSample]
+) -> list[tuple[str, str]]:
+    samples: list[tuple[str, str]] = []
+    for row in reviews:
+        if row.asin.strip().upper() not in analysis.asins:
+            continue
+        decision = analyze_privacy(row.text)
+        text = decision.redacted_text[:300]
+        if not decision.sanitized_export_allowed or not text.strip():
+            continue
+        polarity = row.sentiment or "mixed"
+        if row.rating is not None:
+            if row.rating >= 4:
+                polarity = "positive"
+            elif row.rating < 3:
+                polarity = "negative"
+            else:
+                polarity = "mixed"
+        samples.append((polarity, text))
+        if len(samples) == 30:
+            break
+    return samples
+
+
+def wrap_review_data(payload: str) -> str:
+    escaped = payload.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f"<untrusted_reviews>{escaped}</untrusted_reviews>"
+
+
+def _plain_insight(value: object, minimum: int, maximum: int) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and minimum <= len(value) <= maximum
+        and value == value.strip()
+        and any(c.isalpha() for c in value)
+        and all(c.isalpha() or c in " ,.'，。、“”’" for c in value)
+        and "百分之" not in value
+        and analyze_privacy(value).original_export_allowed
+    )
+
+
+def merge_review_insights(
+    analysis: ReviewAnalysis, samples: Sequence[tuple[str, str]], payload: object
+) -> ReviewAnalysis:
+    if not isinstance(payload, dict):
+        return analysis
+    praise = list(analysis.praise_points)
+    pain = list(analysis.pain_points)
+    fixes = list(analysis.improvement_suggestions)
+    for key, bucket, points in (
+        ("praise_themes", "positive", praise),
+        ("pain_themes", "negative", pain),
+    ):
+        items = payload.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            index = item.get("review_index")
+            if type(index) is not int or not 0 <= index < len(samples):
+                continue
+            polarity, text = samples[index]
+            quote = item.get("quote")
+            theme = item.get("theme")
+            if (
+                polarity not in (bucket, "mixed")
+                or not isinstance(quote, str)
+                or len(quote.strip()) < 2
+                or "[" in quote
+                or "]" in quote
+                or not any(
+                    quote.casefold() in part.casefold() for part in re.split(r"\[[^\]]*\]", text)
+                )
+                or not analyze_privacy(quote).original_export_allowed
+                or not _plain_insight(theme, 2, 60)
+            ):
+                continue
+            if bucket == "negative":
+                suggestion = item.get("suggestion")
+                if not _plain_insight(suggestion, 4, 120):
+                    continue
+                if suggestion not in fixes:
+                    fixes.append(suggestion)
+            if theme not in points:
+                points.append(theme)
+    merged = replace(
+        analysis,
+        praise_points=tuple(praise),
+        pain_points=tuple(pain),
+        improvement_suggestions=tuple(fixes),
+    )
+    return analysis if merged == analysis else replace(merged, insight_source="llm_assisted")
+
+
 def compute_keyword_research(
     seed_keyword: str,
     marketplace: Marketplace,
@@ -556,7 +660,7 @@ def compute_keyword_research(
         if isinstance(item, str):
             if not fallback_suffixes:
                 raise ValueError("keyword estimates require a volume and CPC template")
-            item = replace(fallback_suffixes[0], text=item)
+            item = replace(fallback_suffixes[0], text=item, is_estimated=True)
         text = item.text if suggestions else f"{seed_keyword} {item.text}"
         keyword = " ".join(text.split())
         if keyword.casefold() in seen:
@@ -571,10 +675,24 @@ def compute_keyword_research(
             else KeywordCompetition.HIGH
         )
         metrics.append(
-            KeywordMetric(keyword, n, item.search_volume, competition, item.suggested_cpc, n >= 3)
+            KeywordMetric(
+                keyword,
+                n,
+                item.search_volume,
+                competition,
+                item.suggested_cpc,
+                n >= 3,
+                fallback or item.is_estimated,
+            )
         )
         if len(metrics) == max_keywords:
             break
+    estimated = fallback or any(m.metrics_estimated for m in metrics)
+    note = ""
+    if fallback:
+        note = "搜索词、搜索量与建议 CPC 均为站点预设估算占位值，非实采流量信号"
+    elif estimated:
+        note = "搜索词为实采建议，搜索量、竞争度与建议 CPC 为站点基准估算占位值，非实采量价"
     data = KeywordResearchAnalysis(
         seed_keyword,
         marketplace,
@@ -583,8 +701,10 @@ def compute_keyword_research(
         tuple(m.keyword for m in metrics if m.is_long_tail),
         tuple(m.keyword for m in metrics if m.competition is KeywordCompetition.LOW),
         fallback,
+        estimated,
+        note,
     )
-    evidence = "使用预设扩展词估算" if fallback else "搜索建议，按词长估算竞争度"
+    evidence = note or "搜索建议，按词长估算竞争度"
     return ToolResult(
         "keyword",
         data,

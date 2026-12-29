@@ -318,11 +318,19 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch, web_acc
         assert any("单件净利润" in item.proto.body for item in page.get("html"))
         _click(page, "返回列表")
         assert page.selectbox(key="rs_find_kind").value == "单品利润测算"
-        page.selectbox(key="rs_find_kind").select("选品问答")
-        _click(page, "查询")
-        _click(page, "查看详情")
-        assert any("亚马逊物流" in item.value for item in page.markdown)
-        _click(page, "返回列表")
+        assert page.selectbox(key="rs_find_kind").options == [
+            "全部",
+            "完整调研",
+            "单项查询",
+            "单品利润测算",
+        ]
+        page.session_state["rs_filters"] = ("", "选品问答", "全部")
+        page.session_state["rs_page"] = 3
+        page.run()
+        assert not page.exception
+        assert page.selectbox(key="rs_find_kind").value == "全部"
+        assert page.session_state["rs_filters"] == ("", "全部", "全部")
+        assert page.session_state["rs_page"] == 1
         page.text_input(key="rs_find_keyword").input("没有匹配的内容")
         _click(page, "查询")
         assert "没有符合条件" in page.info[0].value
@@ -482,6 +490,16 @@ def test_direct_save_filters_tool_and_estimate_fields(tmp_path):
     with archive._connect() as db:
         rows = db.execute("SELECT query,snapshot FROM research_v1").fetchall()
     assert len(rows) == 2 and "synthetic-marker" not in str(rows)
+
+
+def test_estimation_flags_and_review_text_projection():
+    for stage, key in (("profit", "referral_rate_estimated"), ("keyword", "metrics_estimated")):
+        data = {key: True, "referral_rate_basis": _CUSTOM, "estimation_note": _CUSTOM}
+        assert _stage({"stage": stage, "data": data})["data"] == {key: True}
+        data[key] = _CUSTOM
+        assert key not in _stage({"stage": stage, "data": data})["data"]
+    review = {"total_reviews": 2, "praise_points": [_CUSTOM], "pain_points": [_CUSTOM]}
+    assert _stage({"stage": "review", "data": review})["data"] == {"total_reviews": 2}
 
 
 def test_category_projection_preserves_only_structured_numbers():
@@ -1455,3 +1473,40 @@ def test_archive_allows_canonical_iso_timestamp_with_microseconds(tmp_path):
         ("created",), "2026-12-29T17:25:02.123456 4155550123"
     )
     assert not research_history._authorized_scalar(("other",), "2026-12-29T17:25:02.123456")
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_profit_stage_timestamp_with_microseconds_survives_archive(pipeline):
+    stamp = "2026-12-29T17:25:02.123456+00:00"
+    assert not history_rules.analyze_privacy(stamp).original_export_allowed
+    row = {
+        "stage": "profit",
+        "status": "completed",
+        "updated_at": stamp,
+        "data": {"profit_margin": "0.43", "referral_rate_estimated": False},
+    }
+    item = _snapshot(1)
+    item.inputs = {"selling_price": "30", "cost_price": "8", "category": "electronics"}
+    if pipeline:
+        item.events[0]["data"] = row
+        kind, status = "完整调研", "调研完成"
+    else:
+        item.stream = False
+        item.events = ()
+        item.estimate = row
+        kind, status = "单品利润测算", "已测算"
+    projected = history_rules.validate_archivable(item, kind, status)
+    saved = history_rules.validate_archivable(projected, kind, status)
+    stage = saved.events[0]["data"] if pipeline else saved.estimate
+    assert stage["updated_at"] == stamp
+    assert stage["data"]["referral_rate_estimated"] is False
+
+
+def test_timestamp_authorization_requires_exact_path_and_valid_datetime():
+    stamp = "2026-12-29T17:25:02.123456+00:00"
+    authorized = history_rules._authorized_scalar
+    assert authorized(("chat", "tool_result", "updated_at"), stamp)
+    assert not authorized(("inputs", "updated_at"), stamp)
+    assert not authorized(("estimate", "data", "updated_at"), stamp)
+    for invalid in (stamp + " 4155550123", stamp.replace("12-29", "02-30"), stamp + "0"):
+        assert not authorized(("estimate", "updated_at"), invalid)

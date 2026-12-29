@@ -74,6 +74,7 @@ class Snapshot(BaseModel):
     error: str = ""
 
 
+ARCHIVABLE_KINDS = ("完整调研", "单项查询", "单品利润测算")
 TERMINAL_STAGE_STATUSES = frozenset({"completed", "stopped", "skipped", "failed"})
 _STAGES = {stage.value for stage in PipelineStage}
 _PARAMS = RESEARCH_PARAM_KEYS | {"target", "tool"}
@@ -217,6 +218,8 @@ _METRICS = {
     "max_depth",
     "is_estimated",
     "used_fallback",
+    "metrics_estimated",
+    "referral_rate_estimated",
     "total_score",
     "grade",
     "recommended_action",
@@ -237,7 +240,14 @@ _COMPETITOR = {
     "fulfillment",
 }
 _OFFER = {"platform", "moq", "rating", "store_rating", "estimated_revenue", "lead_time_days"}
-_KEYWORD = {"keyword", "search_volume", "cpc", "competition_score", "opportunity_score"}
+_KEYWORD = {
+    "metrics_estimated",
+    "keyword",
+    "search_volume",
+    "cpc",
+    "competition_score",
+    "opportunity_score",
+}
 _STATS = {"mean", "median", "minimum", "maximum", "std_dev"}
 _POINT = {"label", "value", "month", "year", "rank"}
 _FLAGS = {
@@ -248,6 +258,8 @@ _FLAGS = {
     "is_prime",
     "is_estimated",
     "used_fallback",
+    "metrics_estimated",
+    "referral_rate_estimated",
 }
 _RATINGS = {"rating", "store_rating", "avg_rating", "average_rating"}
 _RATIOS = {
@@ -926,15 +938,19 @@ def _valid_record_id(value: str) -> str:
     return value
 
 
+_TIMESTAMP_PATHS = {
+    ("created",),
+    ("estimate", "updated_at"),
+    ("events", "[]", "data", "updated_at"),
+    ("chat", "tool_result", "updated_at"),
+}
+
+
 def _authorized_scalar(path: tuple[str, ...], text: str) -> bool:
-    if path == ("created",) and re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?", text
-    ):
-        try:
-            datetime.fromisoformat(text)
-            return True
-        except ValueError:
-            return False
+    # Seconds and fractional seconds can resemble a phone number. Only authorize
+    # complete wire timestamps at the snapshot and projected stage timestamp paths.
+    if path in _TIMESTAMP_PATHS and "T" in text:
+        return _valid_date(text)
     privacy = analyze_privacy(text)
     if privacy.original_export_allowed:
         return True
