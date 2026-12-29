@@ -148,10 +148,17 @@ def _show_order(bridge: Bridge, *, manual: bool = False) -> None:
             source = fx["fx_source"]
             if source == "historical":
                 source = "订单历史汇率（historical）"
-            st.text(
-                f"商品成本 {bridge['cogs_cny']} CNY ÷ {fx['rate']} = {bridge['cogs_usd']} USD"
-                f"　 /　 {fx['direction']}　 /　 {fx['fx_date']}　 /　 来源 {source}"
-            )
+            currency = bridge["currency"]
+            cost = bridge.get("cogs_converted") or bridge.get("cogs_usd")
+            if isinstance(cost, dict):
+                cost = amount(cost["cents"])
+            pair = (str(fx["base_currency"]), str(fx["quote_currency"]))
+            operator = {("CNY", currency): "×", (currency, "CNY"): "÷"}.get(pair)
+            if operator and cost is not None:
+                st.text(
+                    f"商品成本 {bridge['cogs_cny']} CNY {operator} {fx['rate']} = {cost} {currency}"
+                    f"　 /　 {fx['direction']}　 /　 {fx['fx_date']}　 /　 来源 {source}"
+                )
     if bridge["stop_reason"] == "missing_fx":
         st.warning("缺少历史汇率。请补齐订单汇率、日期和来源，再核定商品成本与利润。")
     elif bridge["note"]:
@@ -244,7 +251,8 @@ def _refund_check(client: WorkbenchApiClient, shop: Row, line: Row) -> None:
     }
     with panel("refund_check", "退款成本核验", line["order_no"] + "　·　" + line["sku"]):
         st.text("退货单　" + evidence.get("return_id", "待补充"))
-        if not line["bridge"]["cogs_usd"]:
+        bridge = line["bridge"]
+        if not (bridge.get("cogs_converted") or bridge.get("cogs_usd")):
             st.warning("需先核定原始商品成本。")
             return
         with st.form(
@@ -277,13 +285,13 @@ def _refund_check(client: WorkbenchApiClient, shop: Row, line: Row) -> None:
         st.caption("仅核验证据。成本回转仍须财务确认。")
 
 
-def _trial(client: WorkbenchApiClient, query: Row) -> None:
+def _trial(client: WorkbenchApiClient, query: Row, currency: str) -> None:
     labels = {"ad_fee": "广告费", "refund": "退款", "cogs": "商品成本"}
     with st.expander("按所选商品试算", icon=":material/calculate:"):
         with st.form("trial-" + token(query), border=False):
             a, b, c = st.columns([2, 2, 1], vertical_alignment="bottom")
             factor = a.selectbox("变动项目", list(labels), format_func=labels.__getitem__)
-            change = b.number_input("变动金额（USD，可填负数）", value=50.0, step=1.0)
+            change = b.number_input(f"变动金额（{currency}，可填负数）", value=50.0, step=1.0)
             submit = c.form_submit_button("试算", width="stretch")
         if submit:
             try:
@@ -403,9 +411,9 @@ def _product_table(rows: list[Row], omitted: set[str], sort: str) -> None:
             download("导出所选商品", "商品利润.csv", headers, full)
 
 
-def _product_bridge(report: Row, query: Row, can_link: bool) -> None:
+def _product_bridge(report: Row, query: Row, can_link: bool, currency: str) -> None:
     t, prev = report["total"], report["previous"]
-    with panel("profit_bridge", "利润桥", f"{len(report['products'])} 款合计　·　USD"):
+    with panel("profit_bridge", "利润桥", f"{len(report['products'])} 款合计　·　{currency}"):
         st.text(
             f"标价 {amount(t['gross'])} − 折扣 {amount(t['discount'])} − 退款 "
             f"{amount(t['refund'])} = 净销售 {amount(t['net'])}"
@@ -553,13 +561,15 @@ def _details(client: WorkbenchApiClient, shop: Row, report: Row, search: bool) -
         _refund_check(client, shop, line)
 
 
-def _selected_results(client: WorkbenchApiClient, report: Row, query: Row, can_link: bool) -> None:
+def _selected_results(
+    client: WorkbenchApiClient, report: Row, query: Row, can_link: bool, currency: str
+) -> None:
     selected = query | {"skus": [p["sku"] for p in report["products"]]}
     if query["orders"]:
         selected["orders"] = sorted({r["order_no"] for r in report["lines"]})
-    _product_bridge(report, selected, can_link)
+    _product_bridge(report, selected, can_link, currency)
     if not report["total"]["missing"]:
-        _trial(client, selected)
+        _trial(client, selected, currency)
 
 
 def _portfolio(client: WorkbenchApiClient) -> None:
@@ -627,7 +637,7 @@ def _portfolio(client: WorkbenchApiClient) -> None:
             st.info("所选商品已不在当前数据范围内。")
             return
         _details(client, shop, report, True)
-        _selected_results(client, report, query, can_link)
+        _selected_results(client, report, query, can_link, shop["currency"])
         return
     if report["unmatched_orders"]:
         st.warning(
@@ -659,7 +669,7 @@ def _portfolio(client: WorkbenchApiClient) -> None:
         with panel("portfolio_products", "商品利润", note):
             _product_table(rows, omitted, sort)
         if total:
-            _selected_results(client, report, query, can_link)
+            _selected_results(client, report, query, can_link, shop["currency"])
             _details(client, shop, report, bool(orders))
         else:
             st.info("勾选商品以查看合计和利润桥。")

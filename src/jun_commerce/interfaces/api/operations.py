@@ -7,6 +7,7 @@ from datetime import date
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import Field
 
@@ -31,22 +32,33 @@ from jun_commerce.application.operations.statements import (
     statement_report,
     update_issue,
 )
+from jun_commerce.application.profit_reconciliation_service import select_hypotheses
 from jun_commerce.config import AccountSettings
 from jun_commerce.domain.profit_reconciliation import (
+    DiscrepancyItem,
+    EvidenceBackedHypothesisPack,
     FeeDisputeInput,
+    GroundedFinancialExplanation,
     RefundCostReversalInput,
     RefundCostReversalResult,
     RefundDisposalType,
+    build_discrepancy_table,
+    build_evidence_backed_hypotheses,
     compute_multi_sku_contribution,
     compute_profit_bridge,
     evaluate_refund_cost_reversal,
+    match_reconciliation_lines,
+    rank_discrepancies,
+    render_deterministic_financial_explanation,
+    sanitize_unverified_causal_claims,
     summarize_four_calibers,
+    verify_financial_explanation_grounding,
 )
 from jun_commerce.domain.profit_reconciliation.p1_analysis import (
     SensitivityFactor,
     run_single_factor_sensitivity,
 )
-from jun_commerce.domain.shared import Money
+from jun_commerce.domain.shared import LLMMessage, LLMPort, Money
 from jun_commerce.domain.shared.accounts import Account, FeatureCode, has_feature, require_feature
 from jun_commerce.domain.shared.control_plane import PermissionDenied
 from jun_commerce.infrastructure.repositories.operations import (
@@ -66,6 +78,8 @@ POLICIES = {
     for action in (
         "catalog",
         "profit",
+        "explain",
+        "hypotheses",
         "trial",
         "refund",
         "statements",
@@ -167,6 +181,15 @@ class CheckRefund(StoreQuery):
 
 class BillQuery(StoreQuery):
     month: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class ExplainQuery(ProfitQuery):
+    month: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    evidence_refs: list[s.Text] = []
+
+
+class HypothesesQuery(BillQuery):
+    finance_owner: s.Text = "财务负责人"
 
 
 class Resolution(BillQuery):
@@ -307,6 +330,85 @@ def _line(row: ComputedLine) -> Row:
     )
 
 
+def _selected(
+    shop: Shop, body: ProfitQuery, snapshots: dict[str, list[Row]]
+) -> tuple[Row, list[ComputedLine]]:
+    period = body.period(shop)
+    report, rows = profit_report(shop, period, body.skus, body.orders, body.selection, snapshots)
+    if body.picked is None:
+        return report, rows
+    available = report["products"]
+    keep = set(body.picked)
+    filtered = [p["sku"] for p in available if p["sku"] in keep]
+    if filtered:
+        orders = (
+            sorted({r.line.record.order_no for r in rows if r.line.sku in keep})
+            if body.orders
+            else []
+        )
+        report, rows = profit_report(shop, period, filtered, orders, month_snapshots=snapshots)
+    else:
+        report.update(total={}, products=[], previous=None, prior_only=[])
+        report["month_end_adjustments"].update(adjusted_profit=None, adjusted_rate=None)
+        rows = []
+    report["available"] = available
+    return report, rows
+
+
+def _discrepancies(shop: Shop, month: str) -> tuple[DiscrepancyItem, ...]:
+    batches = [b for b in shop.batches if b.month == month]
+    if not batches:
+        raise ValueError("no such statement")
+    items: list[DiscrepancyItem] = []
+    for batch in batches:
+        matches = match_reconciliation_lines(batch.expected, batch.actual)
+        deadlines: dict[str, date] = {}
+        if batch.due is not None:
+            deadlines = dict.fromkeys((m.key.order_no for m in matches), batch.due)
+        deadlines.update(batch.deadlines)
+        items.extend(
+            build_discrepancy_table(
+                matches, as_of=shop.as_of, fee_rate_port=shop.rates, resolution_deadlines=deadlines
+            )
+        )
+    return rank_discrepancies(items)
+
+
+def _model(request: Request, container: AppContainer) -> LLMPort | None:
+    # Preserve the local-session restriction for paid workbench inference.
+    if container.profit_service.llm is None:
+        return None
+    if container.settings.llm_provider != "stub" and (
+        not request.client or request.client.host not in {"127.0.0.1", "::1"}
+    ):
+        raise PermissionDenied("Local workbench only")
+    return container.profit_service.llm
+
+
+def _polish(
+    result: GroundedFinancialExplanation, llm: LLMPort | None
+) -> GroundedFinancialExplanation:
+    if llm is None:
+        return result
+    try:
+        text = llm.complete(
+            (
+                LLMMessage("system", "仅润色财务解释，保留全部字段、顺序和原值，禁止新增结论。"),
+                LLMMessage("user", result.summary),
+            ),
+            temperature=0.0,
+        ).content
+        _, flags = sanitize_unverified_causal_claims(text)
+        valid, reason = verify_financial_explanation_grounding(text, result)
+    except Exception:
+        return replace(result, used_fallback=True, fallback_reason="llm_error")
+    if flags or not valid:
+        return replace(
+            result, used_fallback=True, fallback_reason=reason, flagged_causal_phrases=flags
+        )
+    return replace(result, summary=text.strip(), used_llm=True)
+
+
 def bind_operations(
     api: FastAPI, current: Callable[[], AppContainer], database: Callable[[], OperationsStore]
 ) -> None:
@@ -340,30 +442,48 @@ def bind_operations(
     @api.post(BASE + "profit")
     def profit(request: Request, body: ProfitQuery) -> Row:
         shop = _shop(request.state.account, body.store_id, FeatureCode.PROFIT_RECONCILE)
-        report, rows = profit_report(
-            shop, body.period(shop), body.skus, body.orders, body.selection
-        )
-        if body.picked is not None:
-            keep = set(body.picked)
-            report["available"] = report["products"]
-            filtered = [p["sku"] for p in report["products"] if p["sku"] in keep]
-            if filtered:
-                picked_orders = (
-                    sorted({r.line.record.order_no for r in rows if r.line.sku in keep})
-                    if body.orders
-                    else []
-                )
-                new, rows = profit_report(shop, body.period(shop), filtered, picked_orders)
-                report.update(new)
-            else:
-                report.update(total={}, products=[], previous=None, prior_only=[])
-                rows = []
+        db = database()
+        report, rows = _selected(shop, body, db.history(shop.store_id, "month"))
+        checks = db.history(shop.store_id, "refund_check")
         orders = {r.line.record.order_no for r in rows}
         matches: dict[str, list[Row]] = {}
         for batch in shop.batches:
             for order in {p.order_no for p in (*batch.expected, *batch.actual)} & orders:
                 matches.setdefault(order, []).append(dict(month=batch.month, batch=batch.key))
-        return dict(**report, lines=[_line(row) for row in rows], statement_links=matches)
+        lines = [
+            _line(row) | dict(refund_verifications=checks.get(row.line.key, [])) for row in rows
+        ]
+        return dict(**report, lines=lines, statement_links=matches)
+
+    @api.post(BASE + "explain")
+    def explain(request: Request, body: ExplainQuery) -> s.FinancialExplanationResponse:
+        shop = _shop(request.state.account, body.store_id, FeatureCode.PROFIT_RECONCILE)
+        _, rows = _selected(shop, body, {})
+        if not rows:
+            raise ValueError("select at least one order line")
+        bridges = [r.bridge for r in rows]
+        orders = {b.order_no for b in bridges}
+        items = _discrepancies(shop, body.month) if body.month else ()
+        result = render_deterministic_financial_explanation(
+            bridge=bridges[0] if len(rows) == 1 else compute_multi_sku_contribution(bridges),
+            discrepancies=tuple(i for i in items if i.source_order_no in orders),
+            evidence_refs=body.evidence_refs,
+        )
+        return s.FinancialExplanationResponse.model_validate(
+            _polish(result, _model(request, current()))
+        )
+
+    @api.post(BASE + "hypotheses")
+    def hypotheses(request: Request, body: HypothesesQuery) -> EvidenceBackedHypothesisPack:
+        shop = _shop(request.state.account, body.store_id, FeatureCode.PROFIT_RECONCILE)
+        items = _discrepancies(shop, body.month)
+        pack = build_evidence_backed_hypotheses(
+            subject_id=f"{shop.store_id}:{body.month}",
+            as_of=shop.as_of,
+            discrepancies=items,
+            finance_owner=body.finance_owner,
+        )
+        return select_hypotheses(pack, items, _model(request, current()))
 
     @api.post(BASE + "trial")
     def trial(request: Request, body: Trial) -> s.SensitivityResponse:
@@ -390,19 +510,30 @@ def bind_operations(
         if not line or not line.record.refund.cents:
             raise ValueError("expected a refunded order line")
         bridge = compute_profit_bridge(line.record)
-        if bridge.cogs_usd is None:
+        cost = bridge.cogs_converted or bridge.cogs_usd
+        if cost is None:
             raise ValueError("cost required")
-        return evaluate_refund_cost_reversal(
+        result = evaluate_refund_cost_reversal(
             RefundCostReversalInput(
                 bridge.order_no,
                 line.sku,
                 body.refund_type,
-                bridge.cogs_usd,
+                cost,
                 body.inspection_record_id,
                 body.inventory_disposal_record_id,
                 body.cost_reversal_evidence,
             )
         )
+
+        db = database()
+        version = len(db.history(shop.store_id, "refund_check").get(body.line, []))
+        event = body.model_dump(mode="json", exclude={"store_id", "line"}) | jsonable_encoder(
+            result
+        )
+        db.append(
+            shop.store_id, "refund_check", body.line, version, request.state.account.username, event
+        )
+        return result
 
     @api.post(BASE + "statements")
     def statements(request: Request, body: BillQuery) -> Row:
@@ -585,6 +716,7 @@ def bind_operations(
             db.history(shop.store_id, "issue"),
             tasks,
             _today(),
+            month_snapshots=db.history(shop.store_id, "month"),
         )
         return dict(**report, lines=[_line(r) for r in lines])
 

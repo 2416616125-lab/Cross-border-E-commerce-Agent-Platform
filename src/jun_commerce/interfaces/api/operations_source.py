@@ -32,6 +32,7 @@ from jun_commerce.domain.profit_reconciliation import (
 )
 from jun_commerce.domain.profit_reconciliation.ports import FeeScheduleScope
 from jun_commerce.domain.shared import ExchangeRate, Money
+from jun_commerce.domain.shared.currencies import CURRENCY_CODES
 from jun_commerce.infrastructure.repositories.ads_operations_golden import (
     GoldenAdTrafficCase,
     GoldenDimensionCase,
@@ -66,6 +67,7 @@ class ImportedLine(s.RequestModel):
     source: s.Text
     refund_evidence: ReturnRecord | None = None
     detail: s.ProfitDetailRequest
+    cogs_local: str | None = Field(default=None, pattern=r"^\d{1,15}(\.\d{1,2})?$")
 
 
 class Posting(s.RequestModel):
@@ -77,14 +79,14 @@ class Posting(s.RequestModel):
     fee_rate_version: s.Text | None = None
     evidence_ref: s.Text
 
-    def to_line(self, period: str, source: str) -> ReconciliationLine:
+    def to_line(self, period: str, source: str, currency: str) -> ReconciliationLine:
         return ReconciliationLine(
             self.record_id,
             self.order_no,
             self.transaction_type,
-            "USD",
+            currency,
             period,
-            Money.from_str(self.amount, "USD"),
+            Money.from_str(self.amount, currency),
             self.sign,
             self.fee_rate_version,
             source,
@@ -107,16 +109,16 @@ class Batch(s.RequestModel):
     actual: list[Posting]
     bank: list[Receipt] = []
 
-    def to_batch(self, cutoff: date) -> Settlement:
+    def to_batch(self, cutoff: date, currency: str) -> Settlement:
         if self.end > cutoff or any(r.date > cutoff for r in self.bank):
             raise ValueError("statement after cutoff")
         month = self.end.strftime("%Y-%m")
         return Settlement(
             self.id,
             Period(self.start, self.end),
-            tuple(p.to_line(month, "订单") for p in self.expected),
-            tuple(p.to_line(month, "平台") for p in self.actual),
-            tuple((r.id, r.date, Money.from_str(r.amount, "USD").cents) for r in self.bank),
+            tuple(p.to_line(month, "订单", currency) for p in self.expected),
+            tuple(p.to_line(month, "平台", currency) for p in self.actual),
+            tuple((r.id, r.date, Money.from_str(r.amount, currency).cents) for r in self.bank),
             self.due,
             {},
         )
@@ -159,6 +161,8 @@ class CampaignLine(s.RequestModel):
 
 
 class ApprovalFX(s.RequestModel):
+    base_currency: str = "USD"
+    quote_currency: str = "CNY"
     rate: Decimal = Field(gt=0, allow_inf_nan=False)
     day: date
     source: s.Text
@@ -179,7 +183,7 @@ class StoreSearchPolicy(s.AdsReviewPolicy):
 class StoreInput(s.RequestModel):
     store_id: s.Text
     name: s.Text
-    currency: Literal["USD"]
+    currency: str = "USD"
     caliber_version: s.Text
     as_of: date
     start: date
@@ -227,6 +231,8 @@ class StoreInput(s.RequestModel):
 
     @model_validator(mode="after")
     def valid_dates(self) -> "StoreInput":
+        if self.currency not in CURRENCY_CODES:
+            raise ValueError("invalid store currency")
         if (
             (self.end - self.start).days >= 366
             or not self.coverage_from <= self.start <= self.end <= self.coverage_to <= self.as_of
@@ -235,11 +241,19 @@ class StoreInput(s.RequestModel):
         return self
 
     def shop(self) -> Shop:
+        fx = self.approval_fx
+        if fx and fx.day > self.as_of:
+            raise ValueError("future risk conversion")
+        rate = (
+            ExchangeRate(fx.rate, fx.day, fx.source, fx.base_currency, fx.quote_currency)
+            if fx
+            else None
+        )
         rows = []
         seen = set()
         for raw in self.orders:
             detail = raw.copy()
-            meta = {
+            meta: dict[str, object] = {
                 k: detail.pop(k)
                 for k in ("id", "quantity", "source", "refund_evidence")
                 if k in detail
@@ -249,8 +263,49 @@ class StoreInput(s.RequestModel):
             )
             if fields.keys() & detail.keys():
                 raise ValueError("order cannot override store scope")
+            if self.currency != "USD" and "cogs_usd" in detail:
+                raise ValueError("USD cost requires explicit FX conversion for non-USD store")
+            if "cogs_local" in detail:
+                if "cogs_usd" in detail or detail.get("cogs_cny") is not None:
+                    raise ValueError("duplicate cost columns")
+                meta["cogs_local"] = detail.pop("cogs_local")
             line = ImportedLine.model_validate(dict(**meta, detail=detail | fields))
             record = replace(line.detail.record(), source_system=line.source)
+            cost = (
+                Money.from_str(line.cogs_local, self.currency)
+                if line.cogs_local is not None
+                else None
+            )
+            if self.currency == "USD":
+                if cost is not None:
+                    record = replace(record, cogs_local=cost)
+            else:
+                if record.cogs_cny is not None:
+                    # Order-level rates have an implicit USD/CNY pair.
+                    if (
+                        any((line.detail.fx_rate, line.detail.fx_source, line.detail.fx_date))
+                        or rate is None
+                        or (rate.base_currency, rate.quote_currency)
+                        not in ((self.currency, "CNY"), ("CNY", self.currency))
+                    ):
+                        raise ValueError("CNY cost requires matching historical FX")
+                    record = replace(record, fx_rate=rate)
+
+                def local(value: Money | None) -> Money | None:
+                    return Money(value.cents, self.currency) if value is not None else None
+
+                record = replace(
+                    record,
+                    gross_sales=Money(record.gross_sales.cents, self.currency),
+                    discount=Money(record.discount.cents, self.currency),
+                    refund=Money(record.refund.cents, self.currency),
+                    platform_fee=local(record.platform_fee),
+                    fulfillment_fee=local(record.fulfillment_fee),
+                    ad_fee=local(record.ad_fee),
+                    settlement_amount=local(record.settlement_amount),
+                    cash_received=local(record.cash_received),
+                    cogs_local=cost,
+                )
             if line.id in seen or record.sku_key not in self.products:
                 raise ValueError("duplicate order line or unknown SKU")
             if not self.coverage_from <= record.business_date <= self.coverage_to:
@@ -279,9 +334,6 @@ class StoreInput(s.RequestModel):
             ):
                 raise ValueError("inconsistent fee period")
             scopes.append(FeeScheduleScope(rule.version, rule.region, rule.fee_type, rule.spec))
-        fx = self.approval_fx
-        if fx and fx.day > self.as_of:
-            raise ValueError("future risk conversion")
         return Shop(
             self.store_id,
             self.name,
@@ -305,10 +357,10 @@ class StoreInput(s.RequestModel):
                 ],
             ),
             tuple(self.access),
-            tuple(b.to_batch(self.as_of) for b in self.batches),
+            tuple(b.to_batch(self.as_of, self.currency) for b in self.batches),
             InMemoryReconciliationFeeRatePort(valid, scopes=scopes),
             self.traffic(),
-            ExchangeRate(fx.rate, fx.day, fx.source) if fx else None,
+            rate,
         )
 
 

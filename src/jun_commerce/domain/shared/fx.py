@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
+from .currencies import CURRENCY_CODES
 from .money import CurrencyMismatchError, Money, _product, safe_ratio
 
 
@@ -32,11 +33,15 @@ class ExchangeRate:
             raise MissingExchangeRateError("rate, fx_date and fx_source required")
         if not isinstance(self.rate, Decimal) or not self.rate.is_finite() or self.rate <= 0:
             raise InvalidExchangeRateError("expected positive Decimal rate")
-        if not isinstance(self.fx_date, date) or (self.base_currency, self.quote_currency) != (
-            "USD",
-            "CNY",
+        if (
+            not isinstance(self.fx_date, date)
+            or not isinstance(self.base_currency, str)
+            or not isinstance(self.quote_currency, str)
+            or self.base_currency not in CURRENCY_CODES
+            or self.quote_currency not in CURRENCY_CODES
+            or self.base_currency == self.quote_currency
         ):
-            raise InvalidExchangeRateError("expected dated USD/CNY rate")
+            raise InvalidExchangeRateError("expected dated rate between distinct currencies")
 
     @classmethod
     def create(
@@ -65,6 +70,33 @@ class ExchangeRate:
 
 class RateConverter(Protocol):
     def convert(self, amount: Money, fx: ExchangeRate | None) -> tuple[Money, Decimal]: ...
+
+
+class MultiCurrencyConverter:
+    def convert(self, amount: Money, fx: ExchangeRate | None) -> tuple[Money, Decimal]:
+        if fx is None:
+            raise MissingExchangeRateError("historical exchange rate required")
+        target = fx.quote_currency if amount.currency == fx.base_currency else fx.base_currency
+        return self.convert_to(amount, target, fx)
+
+    def convert_to(
+        self, amount: Money, target_currency: str, fx: ExchangeRate | None
+    ) -> tuple[Money, Decimal]:
+        if amount.currency == target_currency:
+            return amount, amount.amount_decimal
+        if fx is None:
+            raise MissingExchangeRateError("historical exchange rate required")
+        pair = fx.base_currency, fx.quote_currency
+        if pair == (amount.currency, target_currency):
+            exact = _product(amount.amount_decimal, fx.rate)
+        elif pair == (target_currency, amount.currency):
+            quotient = safe_ratio(amount.amount_decimal, fx.rate)
+            if quotient is None:
+                raise InvalidExchangeRateError("zero rate")
+            exact = quotient
+        else:
+            raise InvalidExchangeRateError("exchange rate does not match currency pair")
+        return Money.from_decimal(exact, target_currency), exact
 
 
 class USDToCNYConverter:

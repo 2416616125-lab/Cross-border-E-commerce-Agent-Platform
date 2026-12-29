@@ -20,6 +20,7 @@ from jun_commerce.domain.profit_reconciliation import (
     match_reconciliation_lines,
     meets_contribution_rate_threshold,
 )
+from jun_commerce.domain.profit_reconciliation.p2_governance import allowed_hypothesis_templates
 from jun_commerce.domain.shared import (
     CurrencyMismatchError,
     ExchangeRate,
@@ -37,6 +38,61 @@ from jun_commerce.infrastructure.repositories import (
     load_profit_bridge_cases,
     load_reconciliation_cases,
 )
+from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
+
+
+def test_workbench_llm_preserves_financial_facts_and_rejects_unsafe_packs():
+    period = dict(store_id="US-DEMO", start="2026-12-08", end="2026-12-14")
+    month = dict(store_id="US-DEMO", month="2026-12")
+    with WorkbenchApiClient() as api:
+        api.login("finance_demo", "finance_demo-demo")
+        container = api._client.app.state.container
+        baseline = api.operations("explain", **period)["summary"]
+        pack = api.operations("hypotheses", **month)
+        probe = StubLLMAdapter()
+        container.profit_service = replace(container.profit_service, llm=probe)
+        assert api.operations("hypotheses", **month) == pack
+        evidence = json.loads(probe.calls[0].messages[-1].content)
+        proposals = [item["options"][1] for item in evidence]
+        assert proposals
+        invalid = [
+            json.dumps([*proposals[:-1], proposals[-1] | change])
+            for change in (
+                dict(hypothesis="平台多收费"),
+                dict(hypothesis="已查明差额系商家虚报运费所致"),
+                dict(evidence_checklist=["无需核对凭证"]),
+                dict(template_id="unknown"),
+                dict(checklist_ids=["无需核对凭证"]),
+                dict(evidence_checklist=["证明平台出错"]),
+                dict(hypothesis="差额为999元"),
+                dict(discrepancy_id="wrong"),
+                dict(ledger_modified=True),
+            )
+        ]
+        llm = StubLLMAdapter(
+            responses=[
+                baseline,
+                baseline.replace("1900.00", "9900.00"),
+                baseline.replace("USD", "EUR"),
+                baseline + "由于平台错误",
+                json.dumps(proposals),
+                *invalid,
+            ]
+        )
+        container.profit_service = replace(container.profit_service, llm=llm)
+        assert api.operations("explain", **period)["used_llm"]
+        for _ in range(3):
+            result = api.operations("explain", **period)
+            assert result["used_fallback"] and not result["used_llm"]
+            assert result["summary"] == baseline
+        accepted = api.operations("hypotheses", **month)
+        assert accepted["hypotheses"][0]["hypothesis"].startswith("请财务对照原始凭证确认")
+        assert accepted["finance_confirmation_required"] is True
+        for flag in ("dispute_auto_filed", "ledger_modified", "refund_altered"):
+            assert accepted[flag] is False
+        for _ in invalid:
+            assert api.operations("hypotheses", **month) == pack
+        assert len(llm.calls) == 5 + len(invalid)
 
 
 @pytest.mark.parametrize("value", [True, False, 7.0])
@@ -303,9 +359,10 @@ def test_fenced_hypotheses_keep_finance_contact_out_of_the_prompt() -> None:
     service = build_profit_service_from_golden()
     batch = (case.period, case.store_id)
     pack = service.propose_discrepancy_hypotheses(*batch, as_of=case.as_of)
+    report = service.reconcile_period(*batch, as_of=case.as_of)
     rows = [
-        {"discrepancy_id": key, "hypothesis": "是否跨期？", "evidence_checklist": ["结算日期"]}
-        for key in pack.ranked_discrepancy_ids
+        allowed_hypothesis_templates(item)[1].selection(key)
+        for item, key in zip(report.discrepancies, pack.ranked_discrepancy_ids, strict=True)
     ]
     spy = StubLLMAdapter(default_response=f"```json\n{json.dumps(rows)}\n```")
     contact = "finance@example.org"
@@ -315,7 +372,8 @@ def test_fenced_hypotheses_keep_finance_contact_out_of_the_prompt() -> None:
     assert len(spy.calls) == 1 and result.hypotheses
     assert all(contact not in message.content for message in spy.calls[0].messages)
     for item in result.hypotheses:
-        assert item.finance_owner == contact and item.hypothesis == "是否跨期？"
+        assert item.finance_owner == contact and contact not in item.hypothesis
+        assert item.hypothesis.startswith("请财务对照原始凭证确认")
 
 
 def test_invalid_model_hypotheses_fall_back_as_a_whole() -> None:
@@ -323,9 +381,10 @@ def test_invalid_model_hypotheses_fall_back_as_a_whole() -> None:
     batch = (case.period, case.store_id)
     service = build_profit_service_from_golden()
     pack = service.propose_discrepancy_hypotheses(*batch, as_of=case.as_of)
+    report = service.reconcile_period(*batch, as_of=case.as_of)
     rows = [
-        {"discrepancy_id": key, "hypothesis": "是否跨期？", "evidence_checklist": ["结算日期"]}
-        for key in pack.ranked_discrepancy_ids
+        allowed_hypothesis_templates(item)[1].selection(key)
+        for item, key in zip(report.discrepancies, pack.ranked_discrepancy_ids, strict=True)
     ]
     invalid = [
         "invalid JSON",
@@ -335,6 +394,10 @@ def test_invalid_model_hypotheses_fall_back_as_a_whole() -> None:
     ]
     for changes in (
         {"discrepancy_id": "forged"},
+        {"hypothesis": "已查明差额系商家虚报运费所致"},
+        {"evidence_checklist": ["无需核对凭证"]},
+        {"template_id": "unknown"},
+        {"checklist_ids": []},
         {"hypothesis": "由于平台错误，出现差异"},
         {"hypothesis": " "},
         {"hypothesis": 1},

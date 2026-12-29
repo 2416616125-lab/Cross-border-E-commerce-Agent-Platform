@@ -8,7 +8,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from jun_commerce.domain.profit_reconciliation import compute_profit_bridge
 from jun_commerce.interfaces.api import operations as operations_api
+from jun_commerce.interfaces.api.operations_source import StoreInput
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 
 CURRENT = {"store_id": "US-DEMO", "start": "2026-12-08", "end": "2026-12-14"}
@@ -28,6 +30,8 @@ def test_finance_job_follows_selection_and_line_evidence(operator: WorkbenchApiC
     assert catalog["sample"] is True
     result = operator.operations("profit", **CURRENT)
     assert result["total"]["profit"] == 190000
+    assert result["total"]["adjustment_delta"] == 0
+    assert result["total"]["adjusted_profit"] == 190000
     assert result["previous"]["profit"] == 250000
     assert result["total"]["rate"] == "17.27%"
     assert {item["sku"]: item["profit"] for item in result["products"]} == {
@@ -172,6 +176,16 @@ def test_whole_month_snapshots_preserve_prior_and_block_duplicate_adjustment(ope
         **(args | {"version": 1, "reference": "F-143", "kind": "refund", "amount": "-20.51"}),
         action="save",
     )
+    report = operator.operations("profit", **CURRENT)
+    adjustments = report["month_end_adjustments"]
+    assert adjustments["delta"] == -2401
+    assert adjustments["adjusted_profit"] == 187599
+    assert adjustments["adjusted_rate"] == "17.05%"
+    assert [i["reference"] for i in adjustments["items"]] == ["F-142", "F-143"]
+    assert not any(i["locked"] for i in adjustments["items"])
+    assert report["total"]["profit"] == 190000
+    assert report["total"]["cost"] == sum(p["cost"] for p in report["products"])
+    assert operator.operations("management", **CURRENT)["month_end_adjustments"] == adjustments
     versions = operator.operations("statements", **DEC)["snapshots"]
     assert [v["after"] for v in versions] == [439650, 437599]
     with pytest.raises(httpx.HTTPStatusError):
@@ -457,6 +471,71 @@ def _imported(monkeypatch, tmp_path, shop):
     return path
 
 
+def test_eur_profit_statement_and_refund_history_survive_restart(tmp_path, monkeypatch):
+    shop = json.loads(BOOK.read_text())["stores"][0]
+    shop["currency"] = "EUR"
+    shop["approval_fx"] = dict(
+        rate="8", day=shop["as_of"], source="bank", base_currency="EUR", quote_currency="CNY"
+    )
+    for order in shop["orders"]:
+        order["cogs_local"] = order.pop("cogs_usd")
+    _imported(monkeypatch, tmp_path, shop)
+    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_DB", str(tmp_path / "journal.sqlite3"))
+    with WorkbenchApiClient() as api:
+        api.login("finance_demo", "finance_demo-demo")
+        report = api.operations("profit", **CURRENT)
+        assert report["total"]["profit"] == 190000
+        assert report["total"]["cost"] > 0
+        assert report["lines"]
+        for line in report["lines"]:
+            bridge = line["bridge"]
+            assert bridge["currency"] == "EUR"
+            assert bridge["cogs_converted"] is not None
+            assert bridge["cogs_converted"]["currency"] == "EUR"
+        bill = api.operations("statements", **DEC)
+        assert bill["received"] == 914000
+        assert {i["currency"] for i in bill["issues"]} == {"EUR"}
+        for inspection in (None, "I-42"):
+            decision = api.operations(
+                "refund",
+                **STORE,
+                line="US-1842-TEE-WH-M",
+                refund_type="damaged",
+                inspection_record_id=inspection,
+                inventory_disposal_record_id="D-42",
+            )
+            assert decision["adjusted_net_cost"]["currency"] == "EUR"
+    with WorkbenchApiClient() as api:
+        api.login("finance_demo", "finance_demo-demo")
+        result = api.operations("profit", **CURRENT, orders=["US-1842"])
+        events = result["lines"][0]["refund_verifications"]
+        assert [e["version"] for e in events] == [1, 2]
+        assert events[0]["missing_evidence"] == ["inspection_record_id"]
+        assert events[1]["inspection_record_id"] == "I-42"
+        assert events[1]["actor"] == "finance_demo"
+        assert all(events[1][k] == v for k, v in decision.items())
+        assert not events[1]["auto_reversed"]
+
+
+def test_workbench_financial_explanation_and_hypotheses(operator):
+    single = operator.operations(
+        "explain", **CURRENT, orders=["US-1842"], evidence_refs=["receipt"]
+    )
+    assert single["subject_id"] == "US-1842"
+    assert single["evidence_refs"] == ["receipt"]
+    summary = operator.operations("explain", **CURRENT, month=DEC["month"])
+    assert summary["subject_id"] == "multi_sku" and "1900.00 USD" in summary["summary"]
+    pack = operator.operations("hypotheses", **DEC, finance_owner="复核人")
+    assert pack["finance_confirmation_required"]
+    assert not any(pack[k] for k in ("ledger_modified", "refund_altered", "dispute_auto_filed"))
+    assert {h["finance_owner"] for h in pack["hypotheses"]} == {"复核人"}
+    operator.login("owner_demo", "owner_demo-demo")
+    for endpoint, body in (("explain", CURRENT), ("hypotheses", DEC)):
+        with pytest.raises(httpx.HTTPStatusError) as denied:
+            operator.operations(endpoint, **body)
+        assert denied.value.response.status_code == 403
+
+
 def test_shared_fees_round_once_before_order_and_product_filters(tmp_path, monkeypatch):
     sample = json.loads(BOOK.read_text())["stores"][0]
     lines = sorted(
@@ -563,6 +642,16 @@ def test_ledger_changes_require_fresh_review_and_a_lock_preserves_history(tmp_pa
         monkeypatch.setattr(operations_api, "_today", lambda: date(2027, 1, 2))
         lock = dict(**DEC, action="lock", version=2, note="已核对账期", basis=fresh["basis"])
         api.operations("month", **lock)
+        scope = dict(**STORE, start="2026-12-01", end="2026-12-31")
+        report = api.operations("profit", **scope)
+        assert report["total"]["profit"] == 450000
+        assert report["total"]["adjustment_delta"] == -350
+        assert report["total"]["adjusted_profit"] == 449650
+        assert report["month_end_adjustments"]["items"][0]["locked"] is True
+        api.login("owner_demo", "owner_demo-demo")
+        view = api.operations("management", **scope)
+        assert view["month_end_adjustments"] == report["month_end_adjustments"]
+        api.login("finance_demo", "finance_demo-demo")
         shop["orders"][0]["gross_sales"] = "2101"
         path.write_text(json.dumps({"stores": [shop]}))
         final = api.operations("statements", **DEC)
@@ -807,3 +896,90 @@ def test_campaign_filter_preserves_full_spend_and_reports_unconfirmed_stock(tmp_
         report = api.operations("management", **CURRENT, window=7)
         assert report["total"]["ad"] == 240000
         assert report["ads"]["rows"][0]["stock_note"] == single["stock_note"]
+
+
+def test_eur_rejects_usd_before_profit_or_refund(tmp_path, monkeypatch):
+    shop = json.loads(BOOK.read_text())["stores"][0]
+    shop["currency"] = "EUR"
+    shop["approval_fx"].update(base_currency="EUR", quote_currency="CNY")
+    path = _imported(monkeypatch, tmp_path, shop)
+    with pytest.raises(
+        ValueError, match="USD cost requires explicit FX conversion for non-USD store"
+    ):
+        StoreInput.model_validate(shop).shop()
+    with WorkbenchApiClient(None) as api:
+        api.login("finance_demo", "finance_demo-demo")
+        for endpoint, body in (
+            ("profit", CURRENT),
+            ("refund", dict(**STORE, line="US-1842-TEE-WH-M", refund_type="damaged")),
+        ):
+            with pytest.raises(httpx.HTTPStatusError) as rejected:
+                api.operations(endpoint, **body)
+            assert rejected.value.response.status_code == 503
+        for order in shop["orders"]:
+            order["cogs_local"] = order.pop("cogs_usd")
+        path.write_text(json.dumps({"stores": [shop]}))
+        report = api.operations("profit", **CURRENT, orders=["US-1842"])
+        assert report["lines"][0]["refund_verifications"] == []
+
+
+@pytest.mark.parametrize(("base", "quote", "rate"), [("EUR", "CNY", "8"), ("CNY", "EUR", "0.125")])
+def test_eur_cny_cost_requires_explicit_pair(base, quote, rate):
+    shop = json.loads(BOOK.read_text())["stores"][0]
+    shop["currency"] = "EUR"
+    for order in shop["orders"]:
+        order["cogs_local"] = order.pop("cogs_usd")
+    first = shop["orders"][0]
+    first.pop("cogs_local")
+    first["cogs_cny"] = "800"
+    with pytest.raises(ValueError, match="matching historical FX"):
+        StoreInput.model_validate(shop).shop()
+    shop["approval_fx"].update(base_currency=base, quote_currency=quote, rate=rate)
+    imported = StoreInput.model_validate(shop).shop()
+    record = imported.lines[0].record
+    assert (record.fx_rate.base_currency, record.fx_rate.quote_currency) == (base, quote)
+    assert record.cogs_usd is None
+    cost = compute_profit_bridge(record).cogs_converted
+    assert (cost.currency, cost.cents) == ("EUR", 10000)
+    first.update(fx_rate="7", fx_source="bank", fx_date=shop["as_of"])
+    with pytest.raises(ValueError, match="matching historical FX"):
+        StoreInput.model_validate(shop).shop()
+
+
+def test_month_adjustments_follow_store_currency(tmp_path, monkeypatch):
+    monkeypatch.setattr(operations_api, "_today", lambda: date(2026, 12, 23))
+    shop = json.loads(BOOK.read_text())["stores"][0]
+    path = _imported(monkeypatch, tmp_path, shop)
+    usd = path.read_text()
+    adjustment = dict(
+        **DEC,
+        version=0,
+        note="补扣仓储费",
+        reference="F-142",
+        effective="2026-12-16",
+        amount="-3.50",
+        kind="fee_adjustment",
+    )
+    with WorkbenchApiClient(None) as api:
+        api.login("finance_demo", "finance_demo-demo")
+        preview = api.operations("month", **adjustment, action="preview")
+        assert preview["currency"] == "USD"
+        api.operations("month", **adjustment, action="save", basis=preview["basis"])
+        shop["currency"] = "EUR"
+        shop["approval_fx"].update(base_currency="EUR", quote_currency="CNY")
+        for order in shop["orders"]:
+            order["cogs_local"] = order.pop("cogs_usd")
+        path.write_text(json.dumps({"stores": [shop]}))
+        for endpoint in ("profit", "management"):
+            if endpoint == "management":
+                api.login("owner_demo", "owner_demo-demo")
+            adjustments = api.operations(endpoint, **CURRENT)["month_end_adjustments"]
+            assert adjustments["delta"] == 0 and adjustments["items"] == []
+            assert adjustments["adjusted_profit"] == 190000
+        api.login("finance_demo", "finance_demo-demo")
+        review = api.operations(
+            "month", **DEC, version=1, kind="review", action="preview", note="复核"
+        )
+        assert review["currency"] == "EUR" and review["carried"] == 0
+        path.write_text(usd)
+        assert api.operations("profit", **CURRENT)["month_end_adjustments"]["delta"] == -350

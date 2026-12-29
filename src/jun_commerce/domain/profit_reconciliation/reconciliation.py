@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import date
+from math import gcd
 from operator import attrgetter
 
 from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money, StopReason
@@ -163,23 +164,43 @@ def build_discrepancy_table(
     return tuple(items)
 
 
+def _rate_ratio(rate: ExchangeRate, currency: str) -> tuple[int, int]:
+    num, den = rate.rate.as_integer_ratio()
+    return (num, den) if rate.base_currency == currency else (den, num)
+
+
 def rank_discrepancies(
-    items: Sequence[DiscrepancyItem], *, fx_rate: ExchangeRate | None = None
+    items: Sequence[DiscrepancyItem],
+    *,
+    fx_rate: ExchangeRate | None = None,
+    fx_rates: Sequence[ExchangeRate] | None = None,
+    target_currency: str = "USD",
 ) -> tuple[DiscrepancyItem, ...]:
     currencies = {i.impact_amount.currency for i in items if i.impact_amount is not None}
-    usd_scale = cny_scale = 1
+    scales = {currency: (1, 1) for currency in currencies}
+    common_den = 1
     if len(currencies) > 1:
-        if currencies != {"USD", "CNY"} or not isinstance(fx_rate, ExchangeRate):
-            raise CurrencyMismatchError(
-                "cannot rank mixed-currency discrepancies without valid exchange rate"
-            )
-        # 同乘汇率分子，避免折算后舍入改变排序。
-        usd_scale, cny_scale = fx_rate.rate.as_integer_ratio()
+        rates = (*(fx_rates or ()), fx_rate)
+        for currency in currencies - {target_currency}:
+            factors = {
+                _rate_ratio(rate, currency)
+                for rate in rates
+                if isinstance(rate, ExchangeRate)
+                and {rate.base_currency, rate.quote_currency} == {currency, target_currency}
+            }
+            if len(factors) != 1:
+                raise CurrencyMismatchError(
+                    "cannot rank mixed-currency discrepancies without valid exchange rate"
+                )
+            scales[currency] = factors.pop()
+            den = scales[currency][1]
+            common_den *= den // gcd(common_den, den)
+
+    # 按最小公倍数通分，排序时只比较整数分子。
+    weights = {currency: num * (common_den // den) for currency, (num, den) in scales.items()}
 
     def impact(amount: Money | None) -> int:
-        if amount is None:
-            return 0
-        return abs(amount.cents) * (cny_scale if amount.currency == "CNY" else usd_scale)
+        return 0 if amount is None else abs(amount.cents) * weights[amount.currency]
 
     priority = {
         EvidenceCompleteness.COMPLETE: 0,

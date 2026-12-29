@@ -8,8 +8,10 @@ from math import gcd
 from jun_commerce.domain.shared import (
     CurrencyMismatchError,
     ExchangeRate,
+    InvalidExchangeRateError,
     MissingExchangeRateError,
     Money,
+    MultiCurrencyConverter,
     RateConverter,
     StopReason,
     USDToCNYConverter,
@@ -36,6 +38,8 @@ def convert_cny_cost_to_usd(
 ) -> tuple[Money, Decimal, FxMetadata]:
     if fx_rate is None:
         raise MissingExchangeRateError("historical rate, fx_source and fx_date required")
+    if {fx_rate.base_currency, fx_rate.quote_currency} != {"USD", "CNY"}:
+        raise InvalidExchangeRateError("expected a rate between USD and CNY")
     if cogs_cny.currency != "CNY":
         raise CurrencyMismatchError("expected CNY")
     if cogs_cny.cents < 0:
@@ -63,8 +67,10 @@ def compute_profit_bridge(
     converter: RateConverter | None = None,
 ) -> ProfitBridgeResult:
     net = record.gross_sales - record.discount - record.refund
-    cost = record.cogs_usd
-    cost_ratio = None
+    cost = record.cogs_local or record.cogs_usd
+    if record.cogs_local is not None and record.cogs_usd is not None and cost != record.cogs_usd:
+        raise ValueError("cogs_local conflicts with cogs_usd")
+    cost_ratio = (cost.cents, 1) if cost is not None else None
     metadata = None
     stop = None
     notes = []
@@ -72,24 +78,45 @@ def compute_profit_bridge(
         fx = record.fx_rate if record.fx_rate is not None else fallback_fx_rate
         future_fx = fx is not None and fx.fx_date > record.as_of
         try:
-            converted, exact, metadata = convert_cny_cost_to_usd(
-                record.cogs_cny, None if future_fx else fx, converter=converter
-            )
+            if future_fx:
+                raise MissingExchangeRateError("future exchange rate")
+            if net.currency == "USD" and converter is not None:
+                converted, exact, metadata = convert_cny_cost_to_usd(
+                    record.cogs_cny, fx, converter=converter
+                )
+            else:
+                converted, exact = MultiCurrencyConverter().convert_to(
+                    record.cogs_cny, net.currency, fx
+                )
+                if fx is not None and net.currency != "CNY":
+                    metadata = FxMetadata.from_exchange_rate(fx)
         except MissingExchangeRateError:
             stop = StopReason.MISSING_FX
             cost = None
+            cost_ratio = None
             notes.append(
                 "汇率日期 fx_date 晚于观察日 as_of"
                 if future_fx
-                else "缺失历史汇率、来源 fx_source 或日期 fx_date，无法核定美元成本"
+                else "缺失历史汇率、来源 fx_source 或日期 fx_date，无法核定"
+                + ("美元成本" if net.currency == "USD" else "成本")
             )
         else:
             if cost is not None and cost != converted:
-                raise ValueError("cogs_usd conflicts with converted cogs_cny")
+                field = "cogs_local" if record.cogs_local is not None else "cogs_usd"
+                raise ValueError(f"{field} conflicts with converted cogs_cny")
             cost = converted
-            if converter is None or type(converter) is USDToCNYConverter:
+            if metadata is None:
+                cost_ratio = (cost.cents, 1)
+            elif (
+                net.currency != "USD"
+                or converter is None
+                or type(converter) in (USDToCNYConverter, MultiCurrencyConverter)
+            ):
                 fx_num, fx_den = metadata.rate.as_integer_ratio()
-                cost_ratio = (record.cogs_cny.cents * fx_den, fx_num)
+                if metadata.base_currency == "CNY":
+                    cost_ratio = (record.cogs_cny.cents * fx_num, fx_den)
+                else:
+                    cost_ratio = (record.cogs_cny.cents * fx_den, fx_num)
             else:
                 num, den = exact.as_integer_ratio()
                 cost_ratio = (num * 100, den)
@@ -100,7 +127,7 @@ def compute_profit_bridge(
     deductions = (
         ("discount", record.discount),
         ("refund", record.refund),
-        ("cogs_usd", cost),
+        ("cogs_usd" if net.currency == "USD" else "cogs_converted", cost),
         ("platform_fee", platform),
         ("fulfillment_fee", fulfillment),
         ("ad_fee", ads),
@@ -148,7 +175,8 @@ def compute_profit_bridge(
         discount=record.discount,
         refund=record.refund,
         net_sales=net,
-        cogs_usd=cost,
+        cogs_usd=cost if cost is not None and cost.currency == "USD" else None,
+        cogs_converted=cost,
         cogs_cny=record.cogs_cny,
         fx_metadata=metadata,
         platform_fee=platform,
@@ -204,13 +232,15 @@ def _validate_snapshot(record: OrderEconomicRecord, bridge: ProfitBridgeResult) 
     )
     if any(getattr(record, key) != getattr(bridge, key) for key in shared_fields):
         raise ValueError(message)
-    check_usd = record.cogs_cny is None or (
-        record.cogs_usd is not None and bridge.stop_reason is None
-    )
-    if check_usd and record.cogs_usd != bridge.cogs_usd:
+    local = record.cogs_local or record.cogs_usd
+    check_local = record.cogs_cny is None or (local is not None and bridge.stop_reason is None)
+    if check_local and local != (bridge.cogs_converted or bridge.cogs_usd):
+        raise ValueError(message)
+    if bridge.currency == "USD" and check_local and local != bridge.cogs_usd:
         raise ValueError(message)
     if (
         record.cogs_cny is not None
+        and bridge.currency != "CNY"
         and record.fx_rate is not None
         and not (
             record.fx_rate.fx_date > record.as_of
@@ -335,6 +365,7 @@ class ExactMultiSkuSummary(MultiSkuProfitSummary):
     exact_profit_cents_ratio: tuple[int, int] | None = None
     settlement_amount: Money | None = None
     cogs_usd: Money | None = None
+    cogs_converted: Money | None = None
 
 
 def profit_from_cents(numerator: int, denominator: int, currency: str) -> Money:
@@ -397,9 +428,9 @@ def compute_multi_sku_contribution(
             [getattr(b, "settlement_amount", None) for b in bridges], currency
         )
         cost_ratios = [
-            getattr(b, "exact_cost_cents_ratio", None) or (b.cogs_usd.cents, 1)
+            getattr(b, "exact_cost_cents_ratio", None) or (value.cents, 1)
             for b in bridges
-            if b.cogs_usd is not None and b.cogs_usd.currency == currency
+            if (value := b.cogs_converted or b.cogs_usd) is not None and value.currency == currency
         ]
         if len(cost_ratios) == len(bridges):
             num, den = _sum_cents(cost_ratios)
@@ -426,7 +457,8 @@ def compute_multi_sku_contribution(
 
     return ExactMultiSkuSummary(
         settlement_amount=settlement,
-        cogs_usd=cost,
+        cogs_usd=cost if cost is not None and cost.currency == "USD" else None,
+        cogs_converted=cost,
         exact_profit_cents_ratio=exact_ratio,
         sku_keys=tuple(dict.fromkeys(b.sku_key for b in bridges)),
         currency=bridges[0].currency if len(currencies) == 1 else "",
@@ -460,7 +492,7 @@ def analyze_caliber_penetration(
             _validate_snapshot(record, bridge)
         except CurrencyMismatchError as exc:
             raise ValueError("利润桥快照与当前订单经济明细不一致") from exc
-        if bridge.cogs_usd is None:
+        if bridge.cogs_converted is None and bridge.cogs_usd is None:
             has_cost = False
         if record.settlement_amount is None:
             has_settlement = False
@@ -488,7 +520,10 @@ def analyze_caliber_penetration(
         orders_requiring_backfill=backfill,
         deduction_scope=(
             DeductionScopeItem("settlement_amount", included if has_settlement else unknown),
-            DeductionScopeItem("cogs_usd", included if has_cost else unknown),
+            DeductionScopeItem(
+                "cogs_usd" if all(b.currency == "USD" for b in bridges) else "cogs_converted",
+                included if has_cost else unknown,
+            ),
             DeductionScopeItem("ad_fee", unknown, note="净结算可能未扣广告费"),
             DeductionScopeItem("first_leg_freight", unknown, note="净结算可能未扣头程"),
             DeductionScopeItem("management_fee", unknown, note="净结算可能未扣管理费"),
