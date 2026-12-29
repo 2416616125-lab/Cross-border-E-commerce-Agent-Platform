@@ -12,6 +12,22 @@ US = Marketplace.US
 LISTING = '{"organic_results":[{"asin":"B001","title":"Lamp","price":"$12"}]}'
 
 
+@pytest.mark.parametrize(
+    "requested,expected", [(None, 4), (-1, 0), (0, 0), (1, 1), (4, 4), (8, 8), (12, 12), (99, 12)]
+)
+def test_elastic_request_limit(requested, expected):
+    with research_request(requested) as budget:
+        with research_request() as nested:
+            assert budget is nested and nested.limit == expected
+            with research_request(1), research_request(99):
+                assert nested.limit == min(expected, 1)
+            assert budget.limit == expected
+        for _ in range(expected):
+            budget.reserve("supplier")
+        with pytest.raises(http_scrapers._LimitReachedError):
+            budget.reserve("supplier")
+
+
 def provider(transport, key="test-account", retries=0):
     return HttpResearchDataProvider(
         transport=transport,

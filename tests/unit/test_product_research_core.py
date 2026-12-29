@@ -830,6 +830,50 @@ class ProductResearchP1Tests(TestCase):
         self.assertEqual(missing.confidence, Confidence.LOW)
         self.assertEqual(missing.data.keywords, ())
 
+    def test_supplier_fx(self) -> None:
+        from jun_commerce.domain.shared.fx import ExchangeRate
+
+        rows, source, stamp = self.provider.fetch_suppliers(self.seed)
+        cny = replace(rows[0], unit_price=Money(5883, "CNY"))
+        usd_offer = replace(rows[-1], unit_price=usd(820))
+        fx = ExchangeRate.create("7.20", stamp.date(), "fixture")
+        mixed = (usd_offer, cny)
+        result = compute_supplier_sourcing(
+            self.seed, mixed, source=source, updated_at=stamp, fx=fx
+        ).data
+        self.assertEqual((result.min_price, result.max_price), (usd(817), usd(820)))
+        first = result.offers[0]
+        self.assertEqual(first.unit_price, cny.unit_price)
+        self.assertEqual(first.converted_unit_price, usd(817))
+        self.assertEqual(first.fx_rate, Decimal("7.20"))
+        self.assertEqual(first.fx_date, stamp.date().isoformat())
+        self.assertIn("1 USD = 7.20 CNY", result.fx_note or "")
+        filtered = compute_supplier_sourcing(
+            self.seed,
+            mixed,
+            source=source,
+            updated_at=stamp,
+            fx=fx,
+            min_price=Money(5904, "CNY"),
+            max_price=Money(5904, "CNY"),
+        ).data
+        self.assertEqual(len(filtered.offers), 1)
+        self.assertEqual(filtered.min_price, Money(5904, "CNY"))
+        for rate in (None, ExchangeRate.create("0.91", stamp.date(), "other", "USD", "EUR")):
+            with self.assertRaises(CurrencyMismatchError):
+                compute_supplier_sourcing(
+                    self.seed, mixed, source=source, updated_at=stamp, fx=rate
+                )
+            partial = compute_supplier_sourcing(
+                self.seed, mixed, source=source, updated_at=stamp, fx=rate, allow_partial_fx=True
+            )
+            self.assertTrue(partial.partial_failure)
+            self.assertEqual(partial.confidence, Confidence.LOW)
+            self.assertEqual(partial.data.offers, (usd_offer,))
+            self.assertEqual(partial.data.unconverted_offers, (cny,))
+            self.assertIn("缺失汇率", partial.evidence)
+            self.assertIn("CNY", partial.data.fx_note or "")
+
     def test_supplier_filters(self) -> None:
         rows, source, stamp = self.provider.fetch_suppliers(self.seed)
         self.assertEqual([o.unit_price.cents for o in rows], [520, 630, 850])

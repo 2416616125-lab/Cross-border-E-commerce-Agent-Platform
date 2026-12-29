@@ -230,4 +230,16 @@ def parse_google_trends_payload(
 
 
 def is_anti_bot_html(html: str) -> bool:
-    return bool(re.search(r"captcha|robot\s+check", html, re.I))
+    if html.lstrip().startswith(("{", "[")):
+        return False
+    return bool(
+        re.search(
+            r"captcha|(?:robot|amazon bot)\s+check"
+            r"|sorry, we just need to make sure you're not a robot"
+            r"|automated access to amazon data|just a moment|cf-browser-verification"
+            r"|attention required"
+            r"|\bpunish\b|baxia|rgv587_flag|滑动验证|安全验证|访问验证",
+            html,
+            re.I,
+        )
+    )

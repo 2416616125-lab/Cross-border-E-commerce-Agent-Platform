@@ -119,6 +119,70 @@ def test_http_sources():
     assert provider.fetch_category_tree()[0] and provider.get_keyword_fallbacks(US)
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "Amazon Bot Check",
+        "validateCaptcha",
+        "opfcaptcha",
+        "automated access to amazon data",
+        "Sorry, we just need to make sure you're not a robot",
+        "Just a moment",
+        "cf-browser-verification",
+        "Attention Required",
+        "punish",
+        "baxia",
+        "rgv587_flag",
+        "滑动验证",
+        "安全验证",
+        "访问验证",
+    ],
+)
+def test_verification_pages_stop_immediately(marker):
+    from jun_commerce.infrastructure.scrapers.http_scrapers import _CollectionError
+    from jun_commerce.infrastructure.scrapers.parsers import is_anti_bot_html
+
+    assert not is_anti_bot_html(json.dumps({"title": marker}, ensure_ascii=False))
+    assert not is_anti_bot_html("<title>Robot vacuum cleaner</title>")
+    transport = Mock(return_value=(503, f"<html>{marker}</html>"))
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    with pytest.raises(_CollectionError, match="反爬"):
+        provider._get("https://example.org")
+    assert transport.call_count == 1
+
+
+def test_retry_after_and_single_attempt():
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from jun_commerce.infrastructure.scrapers.http_scrapers import _CollectionError
+
+    url = "https://example.org"
+    transport = Mock(
+        side_effect=[
+            HTTPError(url, 429, "", {"Retry-After": value}, None) for value in ("999", "-1", "0")
+        ]
+        + [(200, SEARCH)]
+    )
+    sleeps = []
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, sleep_fn=sleeps.append
+    )
+    assert provider._get(url) == SEARCH
+    assert sleeps == [10, 2, 0]
+    transport.side_effect = [HTTPError(url, 503, "", {}, BytesIO(b"validateCaptcha"))]
+    with pytest.raises(_CollectionError, match="503.*反爬"):
+        provider._get(url)
+    assert sleeps == [10, 2, 0]
+    for option in ("paid", "once"):
+        transport.reset_mock()
+        transport.side_effect = None
+        transport.return_value = (429, "")
+        with pytest.raises(_CollectionError):
+            provider._get(url, **{option: True})
+        assert transport.call_count == 1
+
+
 def test_retry_backoff():
     transport = Mock(side_effect=[(429, ""), (500, ""), (200, SEARCH)])
     sleeps = []
@@ -964,6 +1028,11 @@ def test_searchapi_suppliers():
         parse_qs(urlsplit(c.args[0]).query)["engine"][0] for c in transport.call_args_list[2:]
     ] == ["search_1688", "alibaba_search"]
     assert provider.fetch_suppliers("lamp", max_price=Money(500, "USD"))[0] == offers[1:2]
+    from jun_commerce.domain.shared.fx import ExchangeRate
+
+    provider.fx_resolver = lambda day: ExchangeRate.create("7.20", day, "fixture")
+    converted = provider.fetch_suppliers("lamp", max_price=Money(100, "USD"))[0]
+    assert len(converted) == 1 and converted[0].converted_unit_price == Money(46, "USD")
     transport.side_effect = None
     transport.return_value = (
         200,

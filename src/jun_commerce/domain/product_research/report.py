@@ -225,6 +225,8 @@ def build_report_fallback_payload(
                     if isinstance(value, str):
                         result[key] = _english_evidence(value)
                 data = result.get("data")
+                if stage == "supplier" and isinstance(data, dict) and data.get("fx_note"):
+                    data["fx_note"] = _english_evidence(data["fx_note"])
                 if stage == "keyword" and isinstance(data, dict) and data.get("estimation_note"):
                     data["estimation_note"] = _english_evidence(data["estimation_note"])
                 if stage in {"market_overview", "trend", "profit"} and isinstance(data, dict):
@@ -338,16 +340,29 @@ def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple
         def supplier_label(name: str, index: int) -> str:
             return f"Supplier {index}" if en and re.search("[㐀-鿿]", name) else name
 
-        return (
-            tuple(
+        lines = []
+        if data.fx_note:
+            note = _english_evidence(data.fx_note) if en else data.fx_note
+            if en and data.fx_source and re.search("[㐀-鿿]", data.fx_source):
+                note = note.replace(data.fx_source, "FX provider")
+            lines.append(("Exchange rate · " if en else "汇率依据 · ") + note)
+        elif data.fx_rate is not None:
+            lines.append(f"FX {data.fx_rate} · {data.fx_source} · {data.fx_date}")
+        for index, o in enumerate((*data.offers, *data.unconverted_offers), 1):
+            price = show(o.unit_price)
+            if index > len(data.offers):
+                price += " (unconverted)" if en else "（未折算）"
+            elif o.converted_unit_price:
+                label = "converted" if en else "折算参考价"
+                price += f" · {label} {show(o.converted_unit_price)}"
+            line = (
                 f"{supplier_label(o.supplier_name, index)} ({o.platform}) · "
-                f"{show(o.unit_price)} · {moq} {o.moq:,} · "
+                f"{price} · {moq} {o.moq:,} · "
                 f"★{o.store_rating} · {revenue} {show(o.revenue_estimate)} · "
                 f"{o.contact_info} {o.url}"
-                for index, o in enumerate(data.offers, 1)
             )
-            or "—"
-        )
+            lines.append(re.sub("[㐀-鿿]+", "—", line) if en else line)
+        return tuple(lines) or "—"
     if isinstance(data, CompositeScoreAnalysis):
         factors = " · ".join(
             f"{k if en else _DIMENSIONS[k]} {v:.2f} × {data.weights[k]:.0%}"
@@ -505,6 +520,12 @@ _EN_EVIDENCE = {
 
 
 def _english_evidence(text: str) -> str:
+    if "缺失汇率，已降级" in text and not text.startswith("部分采集失败"):
+        return (
+            text.replace("缺失汇率，已降级：", "Missing exchange rate: ")
+            .replace(" 条 ", " ")
+            .replace(" 报价未折算至 ", " offers not converted to ")
+        )
     if text.endswith("；模型辅助归纳"):
         return _english_evidence(text.removesuffix("；模型辅助归纳")) + ". Model-assisted themes"
     if text.startswith("部分采集失败"):
@@ -681,6 +702,12 @@ def render_research_report(
                 source = "Market, trends, competitors, profit and suppliers"
             if en:
                 source = source.replace("采集失败", "collection failed")
+                if stage == PipelineStage.SUPPLIER:
+                    source = source.replace("缺失营收以 0 占位", "missing revenue shown as 0")
+                    source = source.replace("本地报价表", "local catalog").replace(
+                        "供应商库（缺失平台按 CNY→1688、USD→Alibaba 分组，缺失评分以 0 占位）",
+                        "catalog (platform inferred from currency, missing rating shown as 0)",
+                    )
             lines.append(
                 f"| {_cell(source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
             )

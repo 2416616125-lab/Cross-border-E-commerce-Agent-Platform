@@ -616,6 +616,70 @@ def test_acc_008_competitor_filter(offline: bool) -> None:
     assert isinstance(data, CompetitorAnalysis) and data.asins == ("B0GOLD0000",)
 
 
+@pytest.mark.parametrize("available", [True, False])
+def test_supplier_fx_report_and_archive(available):
+    from uuid import uuid4
+
+    from jun_commerce.application.research_history import Snapshot, validate_archivable
+    from jun_commerce.domain.product_research.report import _plain, render_research_report
+    from jun_commerce.domain.shared.fx import ExchangeRate
+    from jun_commerce.interfaces.api.deps import build_default_container
+
+    container = build_default_container()
+    service = container.product_research_service
+    provider = service.supplier_data
+    assert isinstance(provider, InMemoryResearchDataProvider)
+    key = MOUSE.keyword.casefold()
+    rows, _, _ = provider.fetch_suppliers(key)
+    cny = replace(rows[0], unit_price=Money(5883, "CNY"), supplier_name="工厂")
+    provider.offers[key] = (cny, rows[-1])
+    rates = Mock()
+    container.procurement_v2_service.fx_port = rates
+    if available:
+        rates.get_rate.return_value = ExchangeRate.create(
+            "7.20", provider.updated_at.date(), "fixture"
+        )
+    else:
+        rates.get_rate.side_effect = TimeoutError
+    result = service.run_single_tool(
+        Stage.SUPPLIER, key, Marketplace.US, {"max_price": "9.00"}
+    ).tool_result
+    assert result and isinstance(result.data, SupplierSourcingAnalysis)
+    rates.get_rate.assert_called_once_with("USD", "CNY", provider.updated_at.date())
+    en = render_research_report(key, Marketplace.US, {Stage.SUPPLIER: result}, language="en")
+    zh = render_research_report(key, Marketplace.US, {Stage.SUPPLIER: result})
+    assert not re.search("[㐀-鿿]", en)
+    assert "58.83 CNY" in en and "58.83 CNY" in zh
+    if not available:
+        assert result.partial_failure and result.data.unconverted_offers == (cny,)
+        assert "unconverted" in en and "未折算" in zh
+        return
+    assert "8.17 USD" in en and "折算参考价" in zh
+    assert "fixture" in en and result.data.fx_date in en
+    snapshot = Snapshot(
+        record_id=uuid4().hex,
+        query=key,
+        created=result.updated_at,
+        stream=True,
+        market="US",
+        timeframe="",
+        inputs={},
+        elapsed=1,
+        events=(
+            {
+                "event": "stage",
+                "data": {"stage": "supplier", "status": "completed", "data": _plain(result.data)},
+            },
+            {"event": "complete", "data": {"report_markdown": zh}},
+        ),
+    )
+    saved = validate_archivable(snapshot, "完整调研", "调研完成")
+    archived = saved.events[0]["data"]["data"]
+    assert archived["fx_date"] == result.data.fx_date
+    assert archived["offers"][0]["converted_unit_price"] == {"currency": "USD", "cents": 817}
+    assert "contact_info" not in archived["offers"][0]
+
+
 def test_acc_006_020_023_supplier_score_recovery() -> None:
     p = load_golden_research_provider()
     rows, _, _ = p.fetch_competitors(MOUSE.keyword, MOUSE.marketplace)

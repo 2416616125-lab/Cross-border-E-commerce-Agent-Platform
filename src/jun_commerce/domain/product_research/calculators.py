@@ -12,6 +12,7 @@ from typing import TypeGuard
 
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.evidence import Confidence
+from jun_commerce.domain.shared.fx import ExchangeRate, MultiCurrencyConverter
 from jun_commerce.domain.shared.money import Money, safe_ratio
 
 from .models import (
@@ -725,10 +726,13 @@ def compute_supplier_sourcing(
     max_moq: int | None = None,
     source: str,
     updated_at: datetime,
+    target_currency: str | None = None,
+    fx: ExchangeRate | None = None,
+    allow_partial_fx: bool = False,
 ) -> ToolResult[SupplierSourcingAnalysis]:
     if max_moq is not None:
         check_count(max_moq)
-    currency = None
+    currency = target_currency
     for bound in (min_price, max_price):
         if bound is not None:
             check_money(bound, currency)
@@ -737,30 +741,81 @@ def compute_supplier_sourcing(
     if min_price is not None and max_price is not None and max_price < min_price:
         raise ValueError("invalid price range")
     allowed = tuple(p for p in ("1688", "Alibaba") if p in platforms)
+    eligible = [
+        o for o in offers if o.platform in allowed and (max_moq is None or o.moq <= max_moq)
+    ]
+    currencies = {o.unit_price.currency for o in eligible}
+    if currency is None and currencies:
+        currency = (
+            "USD"
+            if len(currencies) > 1 and "USD" in currencies
+            else eligible[0].unit_price.currency
+        )
+
     matches = []
-    for offer in offers:
-        if offer.platform not in allowed or (max_moq is not None and offer.moq > max_moq):
-            continue
+    missing = []
+    used = None
+    for offer in eligible:
         price = offer.unit_price
-        check_money(price, currency)
-        currency = price.currency
+        if offer.converted_unit_price is not None:
+            offer = replace(
+                offer, converted_unit_price=None, fx_rate=None, fx_source=None, fx_date=None
+            )
+        if currency is not None and price.currency != currency:
+            if fx is None or {price.currency, currency} != {fx.base_currency, fx.quote_currency}:
+                if allow_partial_fx:
+                    missing.append(offer)
+                    continue
+                check_money(price, currency)
+            else:
+                price, _ = MultiCurrencyConverter().convert_to(price, currency, fx)
+                used = fx
+                offer = replace(
+                    offer,
+                    converted_unit_price=price,
+                    fx_rate=fx.rate,
+                    fx_source=fx.fx_source,
+                    fx_date=fx.fx_date.isoformat(),
+                )
         if (min_price is None or price >= min_price) and (max_price is None or price <= max_price):
             matches.append(offer)
-    matches.sort(key=lambda o: o.unit_price.cents)
+
+    def comparable(row: SupplierOffer) -> Money:
+        return row.converted_unit_price or row.unit_price
+
+    matches.sort(key=lambda o: (comparable(o).cents, o.unit_price.cents, o.platform))
+    notes = []
+    if used:
+        notes.append(
+            f"1 {used.base_currency} = {used.rate} {used.quote_currency} · "
+            f"{used.fx_source} · {used.fx_date.isoformat()}"
+        )
+    evidence = "按平台、价格与起订量筛选报价" if matches else "无匹配供应商"
+    if missing:
+        codes = ", ".join(sorted({o.unit_price.currency for o in missing}))
+        evidence = f"缺失汇率，已降级：{len(missing)} 条 {codes} 报价未折算至 {currency}"
+        notes.append(evidence)
     data = SupplierSourcingAnalysis(
         product_name,
         allowed,
         tuple(matches),
-        matches[0].unit_price if matches else None,
-        matches[-1].unit_price if matches else None,
+        comparable(matches[0]) if matches else None,
+        comparable(matches[-1]) if matches else None,
+        target_currency=currency if notes or target_currency else None,
+        fx_rate=used.rate if used else None,
+        fx_source=used.fx_source if used else None,
+        fx_date=used.fx_date.isoformat() if used else None,
+        fx_note=" · ".join(notes) or None,
+        unconverted_offers=tuple(missing),
     )
     return ToolResult(
         "supplier",
         data,
         source,
-        "按平台、价格与起订量筛选报价" if matches else "无匹配供应商",
-        Confidence.MEDIUM if matches else Confidence.LOW,
+        evidence,
+        Confidence.MEDIUM if matches and not missing else Confidence.LOW,
         updated_at,
+        partial_failure=bool(missing),
     )
 
 

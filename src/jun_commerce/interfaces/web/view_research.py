@@ -135,25 +135,43 @@ def _result_table(ui: ModuleType, label: str, rows: list[dict[str, Any]]) -> Non
 def _show_research_data(ui: ModuleType, data: object) -> None:
     if not isinstance(data, Mapping):
         return
-    if data.get("offers"):
-        ui.text(f"可用供应商报价 {len(data['offers'])} 条")
-        _result_table(
-            ui,
-            "供应商",
-            [
+    if data.get("offers") or data.get("unconverted_offers") or data.get("fx_note"):
+        offers = data.get("offers") or ()
+        pending = data.get("unconverted_offers") or ()
+        if data.get("fx_note"):
+            ui.caption(_report_text(data["fx_note"]))
+        elif data.get("fx_rate"):
+            ui.caption(f"汇率 {data['fx_rate']} · {data.get('fx_source')} · {data.get('fx_date')}")
+        if pending:
+            ui.info(f"缺少匹配汇率，另有 {len(pending)} 条报价未折算，未参与比价。")
+        converted = any(o.get("converted_unit_price") for o in offers)
+        if not offers and not pending:
+            return
+        ui.text(f"可用供应商报价 {len(offers)} 条")
+        rows = []
+        for index, offer in enumerate((*offers, *pending)):
+            row = {
+                "平台": offer.get("platform", "—"),
+                "供应商": offer.get("supplier_name") or "—",
+                "报价": _price(offer.get("unit_price")),
+            }
+            if converted or pending:
+                row["折算参考价"] = (
+                    "未折算"
+                    if index >= len(offers)
+                    else _price(offer.get("converted_unit_price") or offer.get("unit_price"))
+                )
+            row.update(
                 {
-                    "平台": offer.get("platform", "—"),
-                    "供应商": offer.get("supplier_name") or "—",
-                    "报价": _price(offer.get("unit_price")),
                     "最小起订量": offer.get("moq", "—"),
                     "店铺评分": offer.get("store_rating"),
                     "预估营收": _price(offer.get("revenue_estimate")),
                     "联系信息": offer.get("contact_info"),
                     "商品链接": offer.get("url"),
                 }
-                for offer in data["offers"]
-            ],
-        )
+            )
+            rows.append(row)
+        _result_table(ui, "供应商", rows)
         return
     if data.get("keywords"):
         label = "预设扩展词" if data.get("used_fallback") else "建议关键词"

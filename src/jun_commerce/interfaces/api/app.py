@@ -133,7 +133,11 @@ from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
     load_service_p2_cases,
 )
-from jun_commerce.infrastructure.scrapers.http_scrapers import ResearchBudget, research_request
+from jun_commerce.infrastructure.scrapers.http_scrapers import (
+    ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
+    ResearchBudget,
+    research_request,
+)
 from jun_commerce.logging import redact_pii
 
 from . import LLM_PATHS
@@ -441,7 +445,14 @@ class _ResearchCall:
     ) -> None:
         self.mode = settings.research_data_mode
         self.limit = (
-            min(options.paid_request_limit, settings.research_max_paid_requests)
+            max(
+                0,
+                min(
+                    options.paid_request_limit,
+                    settings.research_max_paid_requests,
+                    ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
+                ),
+            )
             if self.mode == "http"
             else 0
         )

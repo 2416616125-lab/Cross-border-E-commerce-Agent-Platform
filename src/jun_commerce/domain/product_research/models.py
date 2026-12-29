@@ -938,6 +938,10 @@ class SupplierOffer:
     revenue_estimate: Money
     contact_info: str
     url: str
+    converted_unit_price: Money | None = None
+    fx_rate: Decimal | None = None
+    fx_source: str | None = None
+    fx_date: str | None = None
 
     def __post_init__(self) -> None:
         _required(self.supplier_name, self.platform, self.contact_info, self.url)
@@ -954,16 +958,28 @@ class SupplierSourcingAnalysis:
     offers: tuple[SupplierOffer, ...]
     min_price: Money | None
     max_price: Money | None
+    target_currency: str | None = None
+    fx_rate: Decimal | None = None
+    fx_source: str | None = None
+    fx_date: str | None = None
+    fx_note: str | None = None
+    unconverted_offers: tuple[SupplierOffer, ...] = ()
 
     def __post_init__(self) -> None:
         _required(self.product_name)
         _items_of(self.platforms, str)
         _items_of(self.offers, SupplierOffer)
+        _items_of(self.unconverted_offers, SupplierOffer)
+        currency = self.target_currency
+        for offer in self.offers:
+            price = offer.converted_unit_price or offer.unit_price
+            _price(price, currency)
+            currency = price.currency
         for bound in (self.min_price, self.max_price):
             if (bound is None) != (not self.offers):
                 raise ValueError("inconsistent price bounds")
             if bound is not None:
-                _price(bound, self.offers[0].unit_price.currency)
+                _price(bound, currency)
         if (
             self.min_price is not None
             and self.max_price is not None

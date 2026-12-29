@@ -170,6 +170,21 @@ def test_online_collection_defaults_to_direct_only(collection, path, body):
             assert "Authorization" not in sent
 
 
+@pytest.mark.parametrize("server,expected", [(8, 8), (99, 12)])
+def test_elastic_api_ceiling(server, expected):
+    from jun_commerce.interfaces.api.app import _ResearchCall
+    from jun_commerce.interfaces.api.schemas import ResearchOptions
+
+    settings = Settings.model_construct(
+        research_data_mode="http", research_max_paid_requests=server
+    )
+    options = ResearchOptions(paid_request_limit=99, use_llm=False)
+    call = _ResearchCall(Mock(), settings, options)
+    assert call.limit == expected
+    with http_scrapers.research_request(call.limit), http_scrapers.research_request() as budget:
+        assert budget.limit == expected
+
+
 def test_paid_limit_cannot_be_raised_by_stream_params():
     from concurrent.futures import ThreadPoolExecutor
 

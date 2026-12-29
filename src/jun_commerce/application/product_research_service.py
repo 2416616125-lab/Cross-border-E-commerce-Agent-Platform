@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, cast
 
@@ -83,6 +83,7 @@ from jun_commerce.domain.product_research.report import (
 )
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.evidence import Confidence
+from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
 from jun_commerce.domain.shared.text import unwrap_json_fence
@@ -204,7 +205,9 @@ class ProductResearchService:
         supplier_data: SupplierSourcingPort | None = None,
         cache: ResearchTTLCache | None = None,
         keyword_fallbacks: Mapping[str, Sequence[str]] | None = None,
+        fx_resolver: Callable[[date | None], ExchangeRate | None] | None = None,
     ) -> None:
+        self.fx_resolver = fx_resolver
         self.cache = cache
         self.category_data = category_data or cast(CategoryDataPort, market_data)
         self.review_data = review_data or cast(ReviewDataPort, market_data)
@@ -783,7 +786,7 @@ class ProductResearchService:
             return words if words.data.keywords else replace(words, error=words.evidence)
         if stage is PipelineStage.SUPPLIER:
             platforms = tuple(p.strip() for p in params.get("platforms", "1688,Alibaba").split(","))
-            currency = params.get("currency", "USD")
+            currency = params.get("currency", "USD").strip().upper()
             minimum = (
                 Money.from_str(params["min_price"], currency) if "min_price" in params else None
             )
@@ -792,12 +795,18 @@ class ProductResearchService:
             )
             moq = int(params["max_moq"]) if "max_moq" in params else None
             offers, source, stamp = self.supplier_data.fetch_suppliers(
-                key, platforms, minimum, maximum, moq
+                key, platforms, None, None, moq
             )
-            original_offers = offers
-            if len({o.unit_price.currency for o in offers}) > 1:
-                offers = tuple(o for o in offers if o.unit_price.currency == currency)
-                source += f"（仅列 {currency} 报价，其他币种未折算）"
+            currencies = {o.unit_price.currency for o in offers}
+            explicit = "currency" in params or minimum is not None or maximum is not None
+            target = currency if explicit or len(currencies) > 1 else None
+            fx = None
+            if target and currencies - {target} and self.fx_resolver:
+                try:
+                    fx = self.fx_resolver(stamp.date())
+                except Exception:
+                    # Keep raw offers available when the rate provider is unavailable.
+                    fx = None
             supply = compute_supplier_sourcing(
                 key,
                 offers,
@@ -805,12 +814,19 @@ class ProductResearchService:
                 min_price=minimum,
                 max_price=maximum,
                 max_moq=moq,
+                target_currency=target,
+                fx=fx,
+                allow_partial_fx=True,
                 source=source,
                 updated_at=stamp,
             )
-            if not supply.data.offers:
+            if not supply.data.offers and not supply.data.unconverted_offers:
                 supply = replace(supply, error=supply.evidence)
-            return _collection_result(supply, original_offers, len(supply.data.offers))
+            count = len(supply.data.offers) + len(supply.data.unconverted_offers)
+            collected = _collection_result(supply, offers, count)
+            if collected is not supply and supply.partial_failure:
+                collected = replace(collected, evidence=f"{collected.evidence}；{supply.evidence}")
+            return collected
         if score is None:
             if not all(name in params or name + "_score" in params for name in SCORE_DIMENSIONS):
                 return ToolResult(

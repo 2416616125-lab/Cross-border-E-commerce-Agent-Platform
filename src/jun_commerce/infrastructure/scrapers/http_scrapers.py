@@ -36,6 +36,7 @@ from jun_commerce.domain.product_research.models import (
     SupplierOffer,
     TrendPoint,
 )
+from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.erp import JunCommerceERPAdapter
 
@@ -130,18 +131,23 @@ class _PaidResponse:
 _BUDGET: ContextVar[ResearchBudget | None] = ContextVar("research_budget", default=None)
 
 
+ELASTIC_MAX_PAID_RESEARCH_REQUESTS = 12
+
+
 @contextmanager
-def research_request(limit: int = MAX_PAID_RESEARCH_REQUESTS) -> Iterator[ResearchBudget]:
+def research_request(limit: int | None = None) -> Iterator[ResearchBudget]:
+    if limit is not None:
+        limit = max(0, min(limit, ELASTIC_MAX_PAID_RESEARCH_REQUESTS))
     current = _BUDGET.get()
     if current is not None:
         previous = current.limit
-        current.limit = min(previous, limit)
+        current.limit = previous if limit is None else min(previous, limit)
         try:
             yield current
         finally:
             current.limit = previous
         return
-    budget = ResearchBudget(min(limit, MAX_PAID_RESEARCH_REQUESTS))
+    budget = ResearchBudget(MAX_PAID_RESEARCH_REQUESTS if limit is None else limit)
     token = _BUDGET.set(budget)
     try:
         yield budget
@@ -858,6 +864,7 @@ class HttpResearchDataProvider:
         erp_supplier_fetcher: Callable[[str], Sequence[SupplierOffer]] | None = None,
         trends_proxy: str | None = None,
         product_cache_ttl_seconds: float = 6 * 3600,
+        fx_resolver: Callable[[date | None], ExchangeRate | None] | None = None,
     ) -> None:
         validate_trends_proxy(trends_proxy)
         if not 0 <= product_cache_ttl_seconds < float("inf"):
@@ -872,6 +879,7 @@ class HttpResearchDataProvider:
         # Share cached products only between collectors using the same account.
         self._product_scope = hashlib.sha256((searchapi_api_key or "").encode()).digest()
         self._serpapi_api_key = serpapi_api_key
+        self.fx_resolver = fx_resolver
         self._supplier_catalog_path = supplier_catalog_path
         self._erp_supplier_fetcher = erp_supplier_fetcher
         self._transport = transport or _transport
@@ -905,6 +913,8 @@ class HttpResearchDataProvider:
             headers["Cookie"] = f"i18n-prefs={amazon_currency}"
         retries = 0 if once or paid else self.max_retries
         for attempt in range(retries + 1):
+            retry_after = None
+            body = ""
             try:
                 with self._lock:
                     if self.delay_seconds:
@@ -914,20 +924,23 @@ class HttpResearchDataProvider:
                     status, body = (transport or self._transport)(
                         url, headers, self.timeout_seconds
                     )
-                if status == 200:
-                    # A valid JSON product title or review can mention "captcha".
-                    if (
-                        check_anti_bot
-                        and not body.lstrip().startswith(("{", "["))
-                        and is_anti_bot_html(body)
-                    ):
-                        raise _CollectionError("反爬页面")
-                    return body
             except _CollectionError:
                 raise
             except HTTPError as exc:
                 status = exc.code
-                exc.close()
+                try:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    if (
+                        check_anti_bot
+                        and exc.fp is not None
+                        and (status == 429 or 500 <= status < 600)
+                    ):
+                        body = exc.read(65536).decode("utf-8", errors="replace")
+                except OSError:
+                    body = ""
+                finally:
+                    if exc.fp is not None:
+                        exc.close()
             except (TimeoutError, URLError) as exc:
                 if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
                     _LOG.warning("采集连接失败")
@@ -936,10 +949,18 @@ class HttpResearchDataProvider:
             except Exception:
                 _LOG.warning("采集请求失败")
                 raise _CollectionError("请求失败") from None
+            if check_anti_bot and (status == 403 or is_anti_bot_html(body)):
+                raise _CollectionError(f"HTTP {status} 反爬验证拦截，已停止直连采集并降级")
+            if status == 200:
+                return body
             _LOG.warning("采集失败 HTTP %s", status or "timeout")
             if attempt == retries or (status not in (0, 429) and not 500 <= status < 600):
                 break
-            self._sleep(2.0**attempt)
+            delay = 2.0**attempt
+            if isinstance(retry_after, str) and re.fullmatch("[0-9]+", retry_after.strip()):
+                digits = retry_after.strip().lstrip("0")
+                delay = 10.0 if len(digits) > 1 else int(digits or "0")
+            self._sleep(delay)
         raise _CollectionError(f"HTTP {status}" if status else "请求超时")
 
     def _rows(
@@ -1402,6 +1423,31 @@ class HttpResearchDataProvider:
                 failures = paid_failures
             else:
                 failures.update(paid_failures)
+        bound = min_price or max_price
+        if (
+            bound
+            and self.fx_resolver
+            and any(o.unit_price.currency != bound.currency for o in offers)
+        ):
+            stamp = datetime.now(UTC)
+            try:
+                fx = self.fx_resolver(stamp.date())
+            except Exception:
+                fx = None
+            if fx is not None:
+                result = compute_supplier_sourcing(
+                    product_name,
+                    offers,
+                    platforms=platforms,
+                    min_price=min_price,
+                    max_price=max_price,
+                    max_moq=max_moq,
+                    source=source,
+                    updated_at=stamp,
+                    fx=fx,
+                    allow_partial_fx=True,
+                )
+                return _sample(result.data.offers, source, failures)
         # 无汇率时按币种分别筛选，禁止跨币种比较。
         filtered: list[SupplierOffer] = []
         for currency in dict.fromkeys(o.unit_price.currency for o in offers):
