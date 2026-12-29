@@ -735,15 +735,9 @@ def resolve_pipeline_stages(
         existing = seen.get(name)
         if existing is None:
             row = {**detail, "stage": name}
-            if "status" not in row:
-                if stage_has_failure(row):
-                    row["status"] = "failed"
-                elif (
-                    name in _STAGES
-                    and isinstance(raw_data := row.get("data"), dict)
-                    and _metrics(raw_data, name, row.get("source"))
-                ):
-                    row["status"] = "completed"
+            # Metrics alone cannot establish that a stage finished.
+            if "status" not in row and stage_has_failure(row):
+                row["status"] = "failed"
             rows.append(row)
             continue
         if "status" in detail and detail["status"] != existing.get("status"):

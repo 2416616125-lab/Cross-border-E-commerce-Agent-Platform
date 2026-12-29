@@ -1212,7 +1212,11 @@ def test_archive_rejects_failure_despite_completed_status(tmp_path, path, failur
         ({"error": None}, "未完成"),
         ({"partial_failure": False}, "未完成"),
         ({"data": {"unknown_key": "x"}}, "未完成"),
-        ({"data": {"avg_rating": "4.5"}}, "调研完成"),
+        ({"data": {"rating_stats": {"mean": 99}}}, "未完成"),
+        ({"data": {"competitors": None}}, "未完成"),
+        ({"data": {"price_min": None}}, "未完成"),
+        ({"data": {"avg_rating": "4.5"}}, "未完成"),
+        ({"status": "completed", "data": {"avg_rating": "4.5"}}, "调研完成"),
     ],
 )
 @pytest.mark.parametrize("path", ["task", "direct"])
@@ -1227,7 +1231,8 @@ def test_fallback_only_stage_status(tmp_path, as_json, stage, expected, path):
     elif expected == "调研完成":
         archive.save(item, "完整调研", "调研完成")
     else:
-        with pytest.raises(SessionOnlyError):
+        reason = "未完成" if expected == "未完成" else "失败阶段"
+        with pytest.raises(SessionOnlyError, match=reason):
             archive.save(item, "完整调研", "调研完成")
     with archive._connect() as db:
         assert db.execute("SELECT status FROM research_v1").fetchall() == (
