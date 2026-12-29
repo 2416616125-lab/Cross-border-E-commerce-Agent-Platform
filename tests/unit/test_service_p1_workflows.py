@@ -99,6 +99,7 @@ class ReturnTests(TestCase):
         for item in (missing, absent):
             self.assertIsNone(item.return_rate.fulfilled_qty)
             self.assertEqual(item.return_rate.return_rate_display, "未知")
+            self.assertTrue(item.return_rate.low_sample_warning)
         self.assertFalse(tag.inspection_notes)
         for item in report.slices:
             with self.assertRaises(ValueError):

@@ -102,6 +102,7 @@ def test_real_adapters_are_confined_to_customer_service(provider: str) -> None:
         assert isinstance(container.supply_chain_service.erp_port, ERPStubAdapter)
         assert isinstance(container.llm, StubLLMAdapter)
         assert isinstance(service.refund_evidence, ERPRefundEvidenceAdapter)
+        assert service.order_reader is not None and service.fulfillment_reader is not None
         assert isinstance(service.llm, OpenAICompatibleLLMAdapter)
         assert service.llm.provider == provider
         assert service.query_rewriter.llm is service.llm
@@ -151,3 +152,44 @@ def test_acc_038_pgvector_real_rrf_read_only_per_query_and_transport_fallback() 
             assert "WITH exact AS" in connection.execute.call_args.args[0]
             connection.__exit__.assert_called_once()
         assert connect.call_count == embed.call_count == rerank.call_count == 2
+
+
+def test_pg_rule_management_uses_separate_transactions() -> None:
+    from jun_commerce.domain.shared.control_plane import PermissionDenied
+    from jun_commerce.interfaces.api.service_runtime import knowledge_rules
+
+    settings = Settings.model_construct(
+        service_api_key=KEY,
+        service_knowledge_mode="pgvector",
+        database_url=SecretStr("postgresql://unused.invalid/db"),
+        embedding_api_base_url="https://embedding.invalid",
+    )
+    search = build_configured_service_container(settings).service_compliance_service.knowledge_store
+    assert not hasattr(search, "upsert_rule")
+    rule = load_golden_knowledge_rules()[0]
+    row = (TypeAdapter(KnowledgeRule).dump_python(rule, mode="json"),)
+    with patch("jun_commerce.interfaces.api.service_runtime.open_postgres_connection") as connect:
+        with (
+            pytest.raises(PermissionDenied),
+            knowledge_rules(search, role=Role.CS_AGENT, write=True),
+        ):
+            pytest.fail("write granted")
+        connect.assert_not_called()
+        read = connect.return_value.__enter__.return_value
+        read.execute.return_value.fetchall.return_value = [row]
+        read.execute.return_value.fetchone.return_value = row
+        with knowledge_rules(search, role=Role.CS_AGENT) as store:
+            with pytest.raises(PermissionDenied):
+                store.delete_rule(rule.rule_id)
+            assert store.list_rules() == (rule,)
+            assert store.get_rule(rule.rule_id) == rule
+        read.set_read_only.assert_called_once_with(True)
+        write = MagicMock()
+        connect.return_value.__enter__.return_value = write
+        write.execute.return_value.fetchone.side_effect = [(rule.rule_id,), None]
+        with knowledge_rules(search, role=Role.SAFETY_OFFICER, write=True) as store:
+            assert store.delete_rule(rule.rule_id)
+            assert not store.delete_rule(rule.rule_id)
+        write.set_read_only.assert_not_called()
+        assert write.execute.call_args.args[1] == (rule.rule_id,)
+        assert connect.call_count == 2

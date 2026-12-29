@@ -1263,3 +1263,18 @@ def test_warning_does_not_authorize_refund_amount(receipt: bool) -> None:
         f"{warning}\nSKU: ABC-1\nQuantity: 2\nRefund completed.\nAmount: 100.00 USD"
     )
     assert not accepted(f"{source}\nAmount: 100.00 USD\nSKU: ABC-1\nQuantity: 2")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "支持换货",
+        "质量问题支持退换",
+        "保修期内可联系售后处理",
+        "接口不兼容时请核对型号与协议，无法开机可联系售后",
+    ],
+)
+def test_after_sales_templates_are_closed(body: str) -> None:
+    assert _status_draft("签收", False, body, "无线蓝牙音箱").status is sc.DraftStatus.READY_TO_SEND
+    result = _status_draft("签收", False, body + "，前往陌生站点完成额外验证", "机械键盘")
+    assert result.handoff_reason == "unsupported_draft"

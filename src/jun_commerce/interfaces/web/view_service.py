@@ -333,7 +333,9 @@ def _sizing(client: WorkbenchApiClient, seed: dict[str, Any] | None = None) -> N
 
 def _returns(client: WorkbenchApiClient) -> None:
     with panel("return_input", "退货明细与履约量", "输入数据，仅作分析"):
-        st.caption("每行一条记录。请使用匿名编号，分组名称与所选维度一致，未知履约量可留空。")
+        st.caption(
+            "每行一条记录。请使用匿名编号，分组名称与所选维度一致，留空时按同期同组匹配履约量，无数据则显示未知。"
+        )
         body = request_form(
             "退货归因", s.RootCauseRequest, _return_example() if client.offline else None
         )
@@ -648,7 +650,7 @@ def _record_analysis(client: WorkbenchApiClient) -> bool:
             st.info("此范围没有实收退货记录。")
             return False
         groups = sorted({r[dim] for r in records})
-        st.caption("请按相同日期、商品和分组补充履约量。缺少分母时退货率显示未知。")
+        st.caption("手填履约量优先。留空时自动匹配同期同组履约量，未匹配时退货率显示未知。")
         inputs = st.data_editor(
             [
                 {
@@ -706,6 +708,10 @@ def _record_analysis(client: WorkbenchApiClient) -> bool:
                 "请重新分析后再导出或进行尺码诊断。"
             )
         _return_report(previous[-1], _reason_counts(records), stale=stale)
+        denominators = {
+            row["slice_value"]: row["return_rate"]["fulfilled_qty"]
+            for row in previous[-1]["slices"]
+        }
         if stale:
             st.button("尺码诊断", disabled=True)
             return True

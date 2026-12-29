@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
+from inspect import signature
 from typing import Protocol, runtime_checkable
 
 from jun_commerce.domain.service_compliance import (
@@ -159,6 +160,12 @@ class _AllRecords(Protocol):
 
 
 @dataclass(frozen=True)
+class _DraftState(ServiceWorkflowState):
+    order_status: str = ""
+    has_refund_receipt: bool = False
+
+
+@dataclass(frozen=True)
 class ServiceComplianceService:
     rma_repo: RMARepository
     knowledge_store: KnowledgeSearchPort
@@ -169,7 +176,14 @@ class ServiceComplianceService:
     international_check: InternationalNumberCheck | None = None
 
     refund_evidence: RefundEvidencePort | None = None
-    order_reader: Callable[[str, Role], tuple[str, bool] | None] | None = None
+    order_reader: Callable[..., tuple[str, bool] | None] | None = None
+    fulfillment_reader: (
+        Callable[
+            [Role, str, workflows.ReturnSliceDimension, tuple[workflows.ReturnDetailRecord, ...]],
+            Mapping[str, int | None],
+        ]
+        | None
+    ) = None
 
     def _external_text(self, text: str) -> str:
         decision = analyze_privacy(text, international_check=self.international_check)
@@ -576,7 +590,7 @@ class ServiceComplianceService:
     ) -> workflows.CustomerDraftResult:
         role = self.api_key_resolver.resolve_role(api_key)
         state = self.node_isolate_and_safety(
-            ServiceWorkflowState(
+            _DraftState(
                 "draft",
                 (),
                 raw_message,
@@ -633,9 +647,26 @@ class ServiceComplianceService:
             return _display_draft(
                 workflows.customer_handoff(order_facts, raw_message, state.handoff_reason, path)
             )
-        if self.order_reader and order_facts.order_no and role in (Role.ADMIN, Role.CS_AGENT):
+        if (
+            self.order_reader
+            and order_facts.order_no
+            and role in (Role.ADMIN, Role.CS_AGENT)
+            and state.injection_assessment
+            and not state.injection_assessment.injection_detected
+        ):
             try:
-                verified = self.order_reader(order_facts.order_no, role)
+                args = (order_facts.order_no, role, state.return_no)
+                try:
+                    signature(self.order_reader).bind(*args)
+                except TypeError:
+                    # Legacy readers cannot verify a specific return.
+                    verified = (
+                        self.order_reader(order_facts.order_no, role)
+                        if state.return_no is None
+                        else None
+                    )
+                else:
+                    verified = self.order_reader(*args)
             except Exception:
                 verified = None
             status, receipt = verified or ("", False)
@@ -656,8 +687,39 @@ class ServiceComplianceService:
             limit,
             workflows.CustomerDraftQuery,
         )
+        if not trace.hits and not trace.rule_conflicts and trace.hop_count == 1:
+            from .service_compliance_graph import _subquery
+
+            first = trace
+            cleaned = first.rewritten_query
+            part = _subquery(cleaned.semantic_query)
+            second = self._search(
+                replace(cleaned, raw_query=part, semantic_query=part),
+                role,
+                as_of,
+                region,
+                category,
+                limit,
+                workflows.CustomerDraftQuery,
+            )
+            trace = replace(
+                second,
+                hop_count=2,
+                sub_queries=(cleaned.semantic_query, part),
+                filtered_out_rule_ids=tuple(
+                    dict.fromkeys(first.filtered_out_rule_ids + second.filtered_out_rule_ids)
+                ),
+            )
         if observe:
-            observe(replace(state, retrieval_trace=trace))
+            assert isinstance(state, _DraftState)
+            observe(
+                replace(
+                    state,
+                    retrieval_trace=trace,
+                    order_status=order_facts.order_status,
+                    has_refund_receipt=order_facts.has_refund_receipt,
+                )
+            )
         if trace.rule_conflicts:
             return _display_draft(
                 workflows.customer_handoff(

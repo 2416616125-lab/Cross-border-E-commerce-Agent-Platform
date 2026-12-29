@@ -36,6 +36,7 @@ from jun_commerce.application.service_cases import (
     ChatTurn,
     MissingCaseError,
 )
+from jun_commerce.application.service_compliance_service import _display_rule
 from jun_commerce.config import Settings, get_settings
 from jun_commerce.domain.ads_operations import (
     AdDimension,
@@ -73,6 +74,7 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.commitment_policy import classify_refund_order_status
+from jun_commerce.domain.service_compliance.models import KnowledgeRule
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared import Money
@@ -151,6 +153,7 @@ from .operations import POLICIES as OPERATIONS_POLICIES
 from .operations import bind_operations, journal
 from .purchase_plans import POLICIES as PLAN_POLICIES
 from .purchase_plans import bind_purchase_plans, plan_service
+from .service_runtime import knowledge_rules, with_order_reader
 
 
 class _ServiceIdentity(str):
@@ -254,6 +257,10 @@ _ROUTE_POLICIES = {
     ("POST", "/api/v1/ads/data-quality"): "ads",
     ("POST", "/api/v1/ads/experiments"): "ads",
     ("POST", "/api/v1/ads/experiments/preview"): "ads",
+    ("GET", "/api/v1/service/knowledge/rules"): "knowledge_read",
+    ("POST", "/api/v1/service/knowledge/rules/get"): "knowledge_read",
+    ("POST", "/api/v1/service/knowledge/rules/upsert"): "knowledge_write",
+    ("POST", "/api/v1/service/knowledge/rules/delete"): "knowledge_write",
     ("GET", "/api/v1/service/cases"): "service_cases",
     ("POST", "/api/v1/service/cases/search"): "service_cases",
     ("GET", "/api/v1/service/cases/{case_id}/links"): "service_cases",
@@ -275,6 +282,8 @@ _ROUTE_POLICIES = {
 _LEGACY_ROLES = {
     "procurement_v2_plan": {Role.PLANNER, Role.ADMIN},
     "product-research": {Role.PLANNER, Role.BUYER, Role.ADS_OPERATOR, Role.FINANCE, Role.ADMIN},
+    "knowledge_read": {Role.CS_AGENT, Role.ADMIN, Role.SAFETY_OFFICER},
+    "knowledge_write": {Role.ADMIN, Role.SAFETY_OFFICER},
     "profit": {Role.FINANCE, Role.APPROVER_FINANCE, Role.ADMIN},
     "ads": {Role.ADS_OPERATOR, Role.PLANNER, Role.ADMIN},
 }
@@ -349,6 +358,14 @@ def _authorize_business(
         except KeyError as exc:
             raise HTTPException(404, "Unknown approval") from exc
         return None
+    elif policy in {"knowledge_read", "knowledge_write"}:
+        role = (
+            Role.ADMIN
+            if account.account_type is AccountType.ADMIN
+            else derive_service_role(account)
+        )
+        _authorize_legacy(role, policy)
+        return role
     elif policy in {"service", "compliance", "service_cases"}:
         if policy == "compliance":
             require_feature(account, FeatureCode.SERVICE_SAFETY_COMPLIANCE)
@@ -675,7 +692,7 @@ def create_app(
             raise HTTPException(422, "请移除个人信息后再调研")
 
     def active_customer_service() -> ServiceComplianceService:
-        svc = c.service_compliance_service
+        svc = with_order_reader(c.service_compliance_service)
         if isinstance(svc.api_key_resolver, _ServiceResolver):
             return svc
         return replace(svc, api_key_resolver=_ServiceResolver(svc.api_key_resolver))
@@ -1764,6 +1781,43 @@ def create_app(
                 category=c.category,
             )
 
+    @api.get("/api/v1/service/knowledge/rules")
+    def list_rules(request: Request) -> list[KnowledgeRule]:
+        role = request.state.credential
+        with knowledge_rules(active_customer_service().knowledge_store, role=role) as store:
+            return [_display_rule(rule) for rule in store.list_rules()]
+
+    @api.post("/api/v1/service/knowledge/rules/get")
+    def get_rule(body: s.KnowledgeRuleIdRequest, request: Request) -> KnowledgeRule:
+        role = request.state.credential
+        with knowledge_rules(active_customer_service().knowledge_store, role=role) as store:
+            rule = store.get_rule(body.rule_id)
+        if rule is None:
+            raise HTTPException(404, "Unknown rule")
+        return _display_rule(rule)
+
+    @api.post("/api/v1/service/knowledge/rules/upsert")
+    def put_rule(body: s.KnowledgeRuleRequest, request: Request) -> KnowledgeRule:
+        rule = body.to_rule()
+        with (
+            c.knowledge_limiter.acquire_slot(),
+            knowledge_rules(
+                active_customer_service().knowledge_store, role=request.state.credential, write=True
+            ) as store,
+        ):
+            store.upsert_rule(rule)
+        return rule
+
+    @api.post("/api/v1/service/knowledge/rules/delete")
+    def delete_rule(body: s.KnowledgeRuleIdRequest, request: Request) -> dict[str, bool]:
+        with knowledge_rules(
+            active_customer_service().knowledge_store, role=request.state.credential, write=True
+        ) as store:
+            deleted = store.delete_rule(body.rule_id)
+        if not deleted:
+            raise HTTPException(404, "Unknown rule")
+        return {"deleted": True}
+
     @api.post("/api/v1/service/returns/root-cause")
     def root_cause(
         body: s.ObservedRootCauseRequest, key: KeyHeader = None
@@ -1778,10 +1832,28 @@ def create_app(
                 )
                 for row in body.records
             ]
+            counts = dict(body.fulfilled_by_slice)
+            dimension = body.dimension.value
+            groups = {getattr(row, dimension) for row in records}
+            if any(counts.get(group) is None for group in groups):
+                source = active_customer_service().fulfillment_reader
+                available: Mapping[str, int | None] = {}
+                if source is not None:
+                    try:
+                        role = active_customer_service().api_key_resolver.resolve_role(
+                            service_credential(key)
+                        )
+                        available = source(role, body.window_label, body.dimension, tuple(records))
+                    except (OSError, ValueError):
+                        available = {}
+                for group in groups:
+                    value = available.get(group)
+                    if counts.get(group) is None and type(value) is int and value >= 0:
+                        counts[group] = value
             return active_customer_service().analyze_return_root_cause(
                 records,
                 dimension=body.dimension,
-                fulfilled_by_slice=body.fulfilled_by_slice,
+                fulfilled_by_slice=counts,
                 window_label=body.window_label,
                 min_fulfilled_sample=body.min_fulfilled_sample,
                 observation_mature=body.observation_mature,
