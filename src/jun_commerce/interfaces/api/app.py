@@ -152,7 +152,7 @@ from .deps import (
 )
 from .operations import POLICIES as OPERATIONS_POLICIES
 from .operations import _scope as operations_scope
-from .operations import bind_operations, journal, record_rma_refund_linkage
+from .operations import bind_operations, journal, record_rma_refund_linkage, resolve_rma_order_store
 from .purchase_plans import POLICIES as PLAN_POLICIES
 from .purchase_plans import bind_purchase_plans, plan_service
 from .service_runtime import knowledge_rules, with_order_reader
@@ -1774,14 +1774,43 @@ def create_app(
         def disposed(rma: RMARecord) -> None:
             key = canonical_rma_effect_key(rma.order_no, rma.return_no, rma.rma_id)
             try:
-                purchases.apply_rma_restock(
-                    rma.rma_id, rma.sku, rma.restock_qty, idempotency_key=key
-                )
+                _, shops, all_shops = operations_scope(account)
+            except Exception:
+                logging.getLogger(__name__).warning("RMA store resolution failed")
+                return
+            try:
+                store_id, alias = resolve_rma_order_store(all_shops, rma)
+                if not all_shops:
+                    # Demo catalogs can omit store metadata. Check the persisted snapshot.
+                    store = purchases.store
+                    with purchases.inventory(), store.transaction():
+                        if not hasattr(store, "stock"):
+                            raise ValueError("Inventory scope unavailable")
+                        snapshot = store.stock(require_existing=True)
+                        if len({item.store_name for item in snapshot.products}) == 1:
+                            purchases.apply_rma_restock(
+                                rma.rma_id, rma.sku, rma.restock_qty, idempotency_key=key
+                            )
+                elif store_id is not None and any(shop.store_id == store_id for shop in shops):
+                    result = purchases.apply_rma_restock(
+                        rma.rma_id,
+                        rma.sku,
+                        rma.restock_qty,
+                        store_name=store_id,
+                        idempotency_key=key,
+                    )
+                    if result.get("reason") == "sku_not_found" and alias:
+                        purchases.apply_rma_restock(
+                            rma.rma_id,
+                            rma.sku,
+                            rma.restock_qty,
+                            store_name=alias,
+                            idempotency_key=key,
+                        )
             except Exception:
                 logging.getLogger(__name__).warning("RMA inventory linkage failed")
             if rma.refund_executed:
                 try:
-                    _, shops = operations_scope(account)
                     record_rma_refund_linkage(
                         operations_db, shops, rma, actor=account.username, idempotency_key=key
                     )

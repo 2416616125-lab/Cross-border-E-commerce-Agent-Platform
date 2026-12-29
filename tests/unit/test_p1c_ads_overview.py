@@ -299,12 +299,12 @@ def test_management_authorized_stores_and_read_only_supply(shop, monkeypatch):
     service.draft_repo.get_by_idempotency_key.return_value = SimpleNamespace(sku_key=SKU)
     cases = {
         key: SimpleNamespace(
-            sku=SKU, key=key, as_of=shop.as_of, service=service, store_name="default"
+            sku=SKU, key=key, as_of=shop.as_of, service=service, store_name=visible.store_id
         )
         for key in ("po", "draft")
     }
     container = SimpleNamespace(supply_cases=cases, supply_chain_service=service)
-    live = api._live_inventory(container, visible)
+    live = api._live_inventory(container, visible, [visible, hidden])
     row = ad_report(
         visible, AdScope(shop.default, "USD", 7, SKU), finance=True, live_inventory=live
     )["rows"][0]
@@ -348,7 +348,7 @@ def test_missing_inventory_requires_verifiable_loss_reduction(shop, action, vari
 
 
 def task_endpoint(shop, monkeypatch, plane, db):
-    monkeypatch.setattr(api, "_shop", lambda *args: shop)
+    monkeypatch.setattr(api, "_scoped_shop", lambda *args: (shop, [shop]))
     monkeypatch.setattr(api, "_live_inventory", lambda *args: None)
     monkeypatch.setattr(api, "_owners", lambda *args: OWNERS)
     monkeypatch.setattr(api, "_today", lambda: shop.as_of)
@@ -500,14 +500,39 @@ def test_live_stock_and_summary_are_store_scoped(shop, match):
         sku_key=SKU, status=PurchaseOrderStatus.PENDING_APPROVAL
     )
     container = SimpleNamespace(supply_cases=cases, supply_chain_service=service)
-    read = api._live_inventory(container, shop)
+    read = api._live_inventory(container, shop, [shop])
     plan = read(SKU)
     matched = match in ("store_id", "name")
     if matched:
         assert plan is not None and plan.inventory == 0
     else:
         assert plan is None
-    summary = api._supply_summary(container, shop, read)
+    summary = api._supply_summary(container, shop, read, [shop])
     assert summary["pending_pos"] == int(matched)
     other.service.inventory_repo.get_inventory.assert_not_called()
     service.inventory_repo.get_inventory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("a_name", "b_name", "label", "expected"),
+    [
+        ("B", "ShopB", "B", (None, 1000)),
+        ("Shared", "Shared", "Shared", (None, None)),
+        ("ShopA", "ShopB", "default", (None, None)),
+        ("ShopA", "ShopB", "ShopA", (1000, None)),
+    ],
+)
+def test_global_inventory_ownership(shop, a_name, b_name, label, expected):
+    shops = [replace(shop, store_id="A", name=a_name), replace(shop, store_id="B", name=b_name)]
+    service = Mock()
+    service.inventory_repo.get_inventory.return_value = InventorySnapshot(1000, 0)
+    service.sales_repo.get_sales_windows.return_value = [SalesWindow(7, 70)]
+    service.in_transit_repo.list_in_transit.return_value = []
+    case = SimpleNamespace(store_name=label, sku=SKU, service=service, as_of=shop.as_of)
+    container = SimpleNamespace(supply_cases={"only": case})
+    for target, qty in zip(shops, expected, strict=True):
+        plan = api._live_inventory(container, target, shops)(SKU)
+        assert (plan.inventory if plan else None) == qty
+    if label == "default":
+        service.inventory_repo.get_inventory.assert_not_called()
+        assert api._live_inventory(container, shops[0], shops[:1])(SKU).inventory == 1000

@@ -372,36 +372,70 @@ def _refund_checks(store: OperationsStore, shop: Shop) -> dict[str, list[Row]]:
     return checks
 
 
-def _scope(account: Account) -> tuple[bool, list[Shop]]:
+def _scope(account: Account) -> tuple[bool, list[Shop], list[Shop]]:
     try:
         sample, shops = read_stores()
     except (ValueError, OSError, TypeError, ArithmeticError) as exc:
         raise HTTPException(503, "Operations source unavailable") from exc
-    return sample, [shop for shop in shops if sample or account.username in shop.access]
+    visible = [shop for shop in shops if sample or account.username in shop.access]
+    return sample, visible, shops
 
 
 def _shop(account: Account, store_id: str, feature: FeatureCode) -> Shop:
+    return _scoped_shop(account, store_id, feature)[0]
+
+
+def _scoped_shop(account: Account, store_id: str, feature: FeatureCode) -> tuple[Shop, list[Shop]]:
     require_feature(account, feature)
-    _, shops = _scope(account)
-    for shop in shops:
+    _, visible, shops = _scope(account)
+    for shop in visible:
         if shop.store_id == store_id:
-            return shop
+            return shop, shops
     raise PermissionDenied("store")
 
 
-def _shop_cases(c: AppContainer, shop: Shop) -> list[SupplyScenario]:
+def _store_keys(shop: Shop, shops: Sequence[Shop]) -> tuple[str | None, str | None]:
+    """Reserve IDs across the entire source, including stores hidden from this account."""
+    if shop.store_id == "default" and len(shops) != 1:
+        return None, None
+    alias = shop.name
+    if (
+        alias == "default"
+        or any(other.store_id == alias for other in shops)
+        or sum(other.name == alias for other in shops) != 1
+    ):
+        return shop.store_id, None
+    return shop.store_id, alias
+
+
+def resolve_rma_order_store(shops: Sequence[Shop], rma: RMARecord) -> tuple[str | None, str | None]:
+    owners = [
+        shop
+        for shop in shops
+        if any(line.record.order_no == rma.order_no and line.sku == rma.sku for line in shop.lines)
+    ]
+    return _store_keys(owners[0], shops) if len(owners) == 1 else (None, None)
+
+
+def _shop_cases(c: AppContainer, shop: Shop, shops: Sequence[Shop]) -> list[SupplyScenario]:
     cases = list(c.supply_cases.values())
     if all(case.store_name == "default" for case in cases):
-        return cases
+        return cases if len(shops) == 1 and shops[0].store_id == shop.store_id else []
+    keys = _store_keys(shop, shops)
     matches: dict[str, set[str]] = {}
     for case in cases:
-        if case.store_name != "default" and case.store_name in (shop.store_id, shop.name):
+        if case.store_name != "default" and case.store_name in keys:
             matches.setdefault(case.sku, set()).add(case.store_name)
+    # Two distinct procurement records for one owner and SKU are still ambiguous.
     return [case for case in cases if matches.get(case.sku) == {case.store_name}]
 
 
-def _live_inventory(c: AppContainer, shop: Shop) -> Callable[[str], ProductPlan | None]:
-    cases = {case.sku: case for case in sorted(_shop_cases(c, shop), key=lambda case: case.as_of)}
+def _live_inventory(
+    c: AppContainer, shop: Shop, shops: Sequence[Shop]
+) -> Callable[[str], ProductPlan | None]:
+    cases = {
+        case.sku: case for case in sorted(_shop_cases(c, shop, shops), key=lambda case: case.as_of)
+    }
 
     @cache
     def read(sku: str) -> ProductPlan | None:
@@ -435,13 +469,15 @@ def _live_inventory(c: AppContainer, shop: Shop) -> Callable[[str], ProductPlan 
     return read
 
 
-def _supply_summary(c: AppContainer, shop: Shop, read: Callable[[str], ProductPlan | None]) -> Row:
+def _supply_summary(
+    c: AppContainer, shop: Shop, read: Callable[[str], ProductPlan | None], shops: Sequence[Shop]
+) -> Row:
     skus = set(shop.products)
     if shop.ads:
         skus.update(shop.ads.plans)
         skus.update(f.sku for f in shop.ads.facts if f.store_id == shop.store_id)
     svc = c.supply_chain_service
-    scoped = _shop_cases(c, shop)
+    scoped = _shop_cases(c, shop, shops)
     keys = {case.key for case in scoped if case.sku in skus}
     # Standalone checkpoints carry a SKU but no store identity.
     if scoped and scoped[0].store_name == "default" and svc.checkpoint_repo:
@@ -631,7 +667,7 @@ def bind_operations(
     @api.post(BASE + "catalog")
     def catalog(request: Request) -> dict[str, Any]:
         account: Account = request.state.account
-        sample, stores = _scope(account)
+        sample, stores, _ = _scope(account)
         management = has_feature(account, FeatureCode.MANAGEMENT_VIEW)
         can_ads = has_feature(account, FeatureCode.ADS_OPERATE) or management
         finance = has_feature(account, FeatureCode.PROFIT_RECONCILE) or management
@@ -843,13 +879,13 @@ def bind_operations(
     @api.post(BASE + "ads")
     def advertising(request: Request, body: AdQuery) -> Row:
         actor = request.state.account
-        shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
         report = ad_report(
             shop,
             body.scope(shop),
             finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE),
             group=body.group,
-            live_inventory=_live_inventory(current(), shop),
+            live_inventory=_live_inventory(current(), shop, shops),
         )
         report["owners"] = _owners(current(), actor, shop, FeatureCode.ADS_OPERATE)
         return report
@@ -857,8 +893,8 @@ def bind_operations(
     @api.post(BASE + "create-task")
     def create_task(request: Request, body: NewTask) -> Row:
         actor = request.state.account
-        shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
-        live = _live_inventory(current(), shop)
+        shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        live = _live_inventory(current(), shop, shops)
         owners = _owners(current(), actor, shop, FeatureCode.ADS_OPERATE)
         task = make_task(
             shop,
@@ -886,8 +922,8 @@ def bind_operations(
     @api.post(BASE + "tasks")
     def tasks(request: Request, body: StoreQuery) -> Row:
         actor = request.state.account
-        shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
-        live = _live_inventory(current(), shop)
+        shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        live = _live_inventory(current(), shop, shops)
         history = database().history(shop.store_id, "task")
         items = [
             visible(
@@ -909,8 +945,8 @@ def bind_operations(
     @api.post(BASE + "task-action")
     def task_action(request: Request, body: TaskAction) -> Row:
         actor = request.state.account
-        shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
-        live = _live_inventory(current(), shop)
+        shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        live = _live_inventory(current(), shop, shops)
         db = database()
         plane = current().control_plane
         with task_action_lock, plane._ad_task_transition():
@@ -942,13 +978,13 @@ def bind_operations(
     def overview(request: Request, body: OverviewQuery) -> Row:
         account: Account = request.state.account
         require_feature(account, FeatureCode.MANAGEMENT_VIEW)
-        _, stores = _scope(account)
+        _, stores, shops = _scope(account)
         shop = next((store for store in stores if store.store_id == body.store_id), None)
         if shop is None:
             raise PermissionDenied("store")
         period = body.period(shop)
         c = current()
-        readers = {store.store_id: _live_inventory(c, store) for store in stores}
+        readers = {store.store_id: _live_inventory(c, store, shops) for store in stores}
         live = readers[shop.store_id]
         db = database()
         histories = {store.store_id: db.history(store.store_id, "issue") for store in stores}
@@ -975,7 +1011,7 @@ def bind_operations(
             histories=histories,
             tasks={key: [events[-1] for events in rows.values()] for key, rows in work.items()},
             supply={
-                store.store_id: _supply_summary(c, store, readers[store.store_id])
+                store.store_id: _supply_summary(c, store, readers[store.store_id], shops)
                 for store in stores
             },
         )
@@ -986,13 +1022,13 @@ def bind_operations(
         account: Account = request.state.account
         finance = has_feature(account, FeatureCode.PROFIT_RECONCILE)
         advertising = has_feature(account, FeatureCode.ADS_OPERATE)
-        sample, stores = _scope(account)
+        sample, stores, shops = _scope(account)
         db = database()
         items = []
         for shop in stores:
             if sample and shop.store_id != "US-DEMO":
                 continue
-            live = _live_inventory(current(), shop)
+            live = _live_inventory(current(), shop, shops)
             tasks = (
                 [
                     visible(shop, events, account, finance=finance, live_inventory=live)

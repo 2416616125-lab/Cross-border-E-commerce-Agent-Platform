@@ -32,15 +32,15 @@ def login(client, user):
     return {"Authorization": "Bearer " + response.json()["access_token"]}
 
 
-def dispose(client, qty, *, user="cs_demo", case=None, return_no="RET-1"):
+def dispose(client, qty, *, user="cs_demo", case=None, return_no="RET-1", order=ORDER, sku=SKU):
     headers = login(client, user)
     case = case or uuid4().hex
     commands = [
         dict(
             action="return",
             request_id=case,
-            sku=SKU,
-            order_no=ORDER,
+            sku=sku,
+            order_no=order,
             return_no=return_no,
             requested_qty=3,
             reason="退货",
@@ -91,7 +91,7 @@ def test_disposal_linkage(tmp_path, monkeypatch, mode, caplog):
     original = PurchasePlans.apply_rma_restock
 
     def track(self, rma_id, sku, qty, **kwargs):
-        calls.append((rma_id, sku, qty))
+        calls.append((rma_id, sku, qty, kwargs["store_name"]))
         if mode == "failure":
             raise RuntimeError(PRIVATE)
         return original(self, rma_id, sku, qty, **kwargs)
@@ -108,7 +108,10 @@ def test_disposal_linkage(tmp_path, monkeypatch, mode, caplog):
     with closing(SQLitePlanStore(path)) as stock:
         snapshot = stock.stock()
         first = snapshot.products[0].model_copy(
-            update={"sku": "OTHER" if mode == "unknown" else SKU}
+            update={
+                "sku": "OTHER" if mode == "unknown" else SKU,
+                "store_name": "first" if mode == "ambiguous" else "US-DEMO",
+            }
         )
         snapshot.products[:] = [first]
         if mode == "ambiguous":
@@ -118,7 +121,10 @@ def test_disposal_linkage(tmp_path, monkeypatch, mode, caplog):
         qty = 0 if mode == "zero" else 3
         with TestClient(create_app()) as client:
             rma_id = dispose(client, qty)
-            assert calls == [(rma_id, SKU, qty)]
+            targets = ["US-DEMO"]
+            if mode in {"unknown", "ambiguous"}:
+                targets.append(next(s.name for s in read_stores()[1] if s.store_id == "US-DEMO"))
+            assert calls == [(rma_id, SKU, qty, target) for target in targets]
             assert PRIVATE not in caplog.text
             after = stock.stock()
             if mode in {"normal", "finance_failure"}:
@@ -284,7 +290,7 @@ def test_physical_return_effects(tmp_path, monkeypatch, user, number, count):
     monkeypatch.setenv("JUN_COMMERCE_SERVICE_DIR", str(tmp_path / "cases"))
     with closing(SQLitePlanStore(path)) as stock:
         snapshot = stock.stock()
-        item = snapshot.products[0].model_copy(update={"sku": SKU})
+        item = snapshot.products[0].model_copy(update={"sku": SKU, "store_name": "US-DEMO"})
         snapshot.products[:] = [item]
         stock.import_stock(snapshot)
         first = "a" * 31 + "1"
@@ -298,3 +304,59 @@ def test_physical_return_effects(tmp_path, monkeypatch, user, number, count):
                 checks = db.history("US-DEMO", "refund_check")
                 ids = [row["rma_id"] for events in checks.values() for row in events]
                 assert sorted(ids) == [one, two][:count]
+
+
+@pytest.mark.parametrize(
+    ("name", "destination", "expected"),
+    [("B", "B", 0), ("ShopA", "B", 0), ("ShopA", "A", 3), ("ShopA", "ShopA", 3)],
+)
+def test_disposal_targets_only_order_store(tmp_path, monkeypatch, name, destination, expected):
+    path = str(tmp_path / "stock.db")
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", path)
+    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_DB", str(tmp_path / "finance.db"))
+    monkeypatch.setenv("JUN_COMMERCE_SERVICE_DIR", str(tmp_path / "cases"))
+    shop = next(s for s in read_stores()[1] if s.store_id == "US-DEMO")
+    line = next(row for row in shop.lines if row.record.order_no == ORDER and row.sku == SKU)
+    line = replace(line, record=replace(line.record, sku_key="S", order_no="ORD-A", store_id="A"))
+    a = replace(shop, store_id="A", name=name, lines=(line,), access=("cs_demo",))
+    b = replace(shop, store_id="B", name="ShopB", lines=(), access=("other",))
+    monkeypatch.setattr(
+        "jun_commerce.interfaces.api.operations.read_stores", lambda: (False, [a, b])
+    )
+    with closing(SQLitePlanStore(path)) as stock:
+        snapshot = stock.stock()
+        snapshot.products[:] = [
+            snapshot.products[0].model_copy(
+                update={
+                    "sku": "S",
+                    "store_name": destination,
+                    "local_available": 0,
+                    "fba_available": 0,
+                }
+            )
+        ]
+        stock.import_stock(snapshot)
+        with TestClient(create_app()) as client:
+            dispose(client, 3, order="ORD-A", sku="S")
+        assert stock.stock().products[0].local_available == expected
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_empty_operations_requires_single_procurement_store(tmp_path, monkeypatch, multiple):
+    path = str(tmp_path / "stock.db")
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", path)
+    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_DB", str(tmp_path / "finance.db"))
+    monkeypatch.setenv("JUN_COMMERCE_SERVICE_DIR", str(tmp_path / "cases"))
+    monkeypatch.setattr("jun_commerce.interfaces.api.operations.read_stores", lambda: (False, []))
+    with closing(SQLitePlanStore(path)) as stock:
+        snapshot = stock.stock()
+        item = snapshot.products[0].model_copy(update={"sku": SKU, "store_name": "A"})
+        snapshot.products[:] = [item]
+        if multiple:
+            snapshot.products.append(item.model_copy(update={"sku": "OTHER", "store_name": "B"}))
+        stock.import_stock(snapshot)
+        with TestClient(create_app()) as client:
+            dispose(client, 3)
+        assert stock.stock().products[0].local_available == item.local_available + (
+            0 if multiple else 3
+        )
