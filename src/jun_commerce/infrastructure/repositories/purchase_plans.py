@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -92,6 +93,74 @@ class _SupplierStore:
         def _db(self) -> sqlite3.Connection | psycopg.Connection[Row]: ...
 
         def transaction(self) -> AbstractContextManager[None]: ...
+
+    def apply_rma_restock(
+        self, rma_id: str, sku: str, restock_qty: int, *, store_name: str | None = None
+    ) -> dict[str, object]:
+        if not rma_id.strip() or type(restock_qty) is not int or restock_qty <= 0:
+            return {"applied": False, "reason": "zero_or_invalid_qty"}
+        with self.transaction():
+            db = self._db
+            db.execute("""CREATE TABLE IF NOT EXISTS rma_restock_events (
+                rma_id TEXT PRIMARY KEY, sku TEXT NOT NULL, store_name TEXT NOT NULL,
+                restock_qty BIGINT NOT NULL, created_at TEXT NOT NULL)""")
+            if isinstance(db, sqlite3.Connection):
+                seen = db.execute(
+                    "SELECT 1 FROM rma_restock_events WHERE rma_id=?", (rma_id,)
+                ).fetchone()
+            else:
+                seen = db.execute(
+                    "SELECT 1 FROM rma_restock_events WHERE rma_id=%s", (rma_id,)
+                ).fetchone()
+            if seen:
+                return {"applied": False, "reason": "already_applied"}
+            if isinstance(db, sqlite3.Connection):
+                rows = db.execute(
+                    "SELECT sku,payload FROM procurement_stock "
+                    "WHERE json_extract(payload,'$.sku')=?",
+                    (sku,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT sku,payload::text FROM procurement_stock WHERE payload->>'sku'=%s",
+                    (sku,),
+                ).fetchall()
+            matches = []
+            for key, payload in rows:
+                item = Product.model_validate_json(payload)
+                if store_name is None or item.store_name == store_name:
+                    matches.append((key, item))
+            if not matches:
+                return {"applied": False, "reason": "sku_not_found"}
+            if len(matches) != 1:
+                return {"applied": False, "reason": "ambiguous_store"}
+            key, item = matches[0]
+            # A local return does not establish a receipt at FBA.
+            item = Product.model_validate(
+                item.model_dump() | {"local_available": item.local_available + restock_qty}
+            )
+            event = (rma_id, sku, item.store_name, restock_qty, datetime.now(UTC).isoformat())
+            if isinstance(db, sqlite3.Connection):
+                db.execute(
+                    "UPDATE procurement_stock "
+                    "SET payload=json_set(payload,'$.local_available',?) WHERE sku=?",
+                    (item.local_available, key),
+                )
+                db.execute("INSERT INTO rma_restock_events VALUES (?,?,?,?,?)", event)
+            else:
+                db.execute(
+                    "UPDATE procurement_stock SET payload="
+                    "jsonb_set(payload,'{local_available}',to_jsonb(%s::bigint)) WHERE sku=%s",
+                    (item.local_available, key),
+                )
+                db.execute("INSERT INTO rma_restock_events VALUES (%s,%s,%s,%s,%s)", event)
+            return dict(
+                applied=True,
+                sku=sku,
+                store_name=item.store_name,
+                restock_qty=restock_qty,
+                available_stock=item.local_available + item.fba_available,
+            )
 
     def supplier_overrides(self) -> dict[str, SupplierRecord]:
         with self.transaction():

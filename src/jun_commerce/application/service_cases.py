@@ -5,6 +5,7 @@ agent's handling notes are distinct facts. None authorizes changes to money or s
 """
 
 import re
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from unicodedata import normalize
@@ -62,6 +63,7 @@ def _redact(text: str) -> str:
     return redact_outbound_text(text)[0]
 
 
+DisposalCallback = Callable[[RMARecord], None]
 RecordKind = Literal["chat", "complaint", "return"]
 RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 Code = Annotated[

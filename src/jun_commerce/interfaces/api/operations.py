@@ -1,7 +1,8 @@
 """Authenticated workbench projections and workflow commands."""
 
 import os
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
@@ -59,9 +60,11 @@ from jun_commerce.domain.profit_reconciliation import (
     verify_financial_explanation_grounding,
 )
 from jun_commerce.domain.profit_reconciliation.p1_analysis import (
+    CostReversalDecision,
     SensitivityFactor,
     run_single_factor_sensitivity,
 )
+from jun_commerce.domain.service_compliance.models import RMARecord, RMAStage
 from jun_commerce.domain.shared import LLMMessage, LLMPort, Money
 from jun_commerce.domain.shared.accounts import Account, FeatureCode, has_feature, require_feature
 from jun_commerce.domain.shared.control_plane import PermissionDenied
@@ -247,6 +250,103 @@ def journal(*, workbench: bool = False, configured: bool = True) -> OperationsSt
     if configured and (url := AccountSettings().database_url):
         return PostgresOperationsJournal(url.get_secret_value(), namespace)
     return OperationsJournal(":memory:", namespace)
+
+
+def record_rma_refund_linkage(
+    store: OperationsStore, shops: Sequence[Shop], rma: RMARecord, *, actor: str
+) -> dict[str, object]:
+    matches = [
+        (shop, line)
+        for shop in shops
+        for line in shop.lines
+        if line.record.order_no == rma.order_no and line.sku == rma.sku
+    ]
+    if not matches:
+        return {"recorded": False, "reason": "order_line_not_found"}
+    if len(matches) != 1:
+        return {"recorded": False, "reason": "ambiguous_order_line"}
+    shop, line = matches[0]
+    receipt = rma.refund_amount
+    if rma.stage is not RMAStage.DISPOSED or not rma.refund_executed or not receipt:
+        return {"recorded": False, "reason": "no_refund_receipt"}
+
+    def history() -> list[Row]:
+        return store.history(shop.store_id, "refund_check").get(line.key, [])
+
+    previous = history()
+    duplicate: dict[str, object] = {"recorded": False, "reason": "already_recorded"}
+    if any(row.get("rma_id") == rma.rma_id for row in previous):
+        return duplicate
+    _, rows = profit_report(shop, shop.coverage, [rma.sku], [rma.order_no])
+    bridge = rows[0].bridge if rows else None
+    cost = (bridge.cogs_converted or bridge.cogs_usd) if bridge else None
+    # Never borrow evidence from another return on the same order line.
+    proof = line.refund_evidence or {}
+    if not (
+        proof.get("return_id") in (rma.rma_id, rma.return_no)
+        and proof.get("inspection_record_id") == rma.inspection_record
+        and line.record.refund == receipt
+    ):
+        proof = {}
+    disposition: RefundDisposalType | None
+    if rma.restock_qty:
+        disposition = RefundDisposalType.RETURN_TO_SELLABLE
+    elif not rma.received_qty:
+        disposition = RefundDisposalType.REFUND_ONLY
+    elif proof.get("refund_type") == RefundDisposalType.DAMAGED.value:
+        disposition = RefundDisposalType.DAMAGED
+    else:
+        # Zero restock alone does not prove a write-off.
+        disposition = None
+    decision = CostReversalDecision.EVIDENCE_REQUIRED
+    if cost is None:
+        note = "原始成本缺失，待核验"
+    elif disposition is None:
+        note = "库存处置凭证缺失，待核验"
+    else:
+        if proof.get("refund_type") != disposition.value:
+            proof = {}
+        result = evaluate_refund_cost_reversal(
+            RefundCostReversalInput(
+                rma.order_no,
+                rma.sku,
+                disposition,
+                cost,
+                rma.inspection_record,
+                proof.get("inventory_disposal_record_id"),
+                proof.get("cost_reversal_evidence"),
+            )
+        )
+        decision = result.decision
+        # The positive basis may interpolate private inspection or disposal text.
+        note = (
+            "凭证支持回转，须经财务人工核定"
+            if decision is CostReversalDecision.REVERSAL_SUPPORTED
+            else result.basis
+        )
+    event = dict(
+        rma_id=rma.rma_id,
+        return_no=rma.return_no,
+        disposition=disposition.value if disposition else "unknown",
+        restock_qty=rma.restock_qty,
+        refund_cents=receipt.cents,
+        currency=receipt.currency,
+        status=decision.value,
+        reversal_allowed=decision is CostReversalDecision.REVERSAL_SUPPORTED,
+        note=note,
+        source="rma_linkage",
+    )
+    while True:
+        try:
+            store.append(shop.store_id, "refund_check", line.key, len(previous), actor, event)
+            return {"recorded": True, **event}
+        except ChangedError:
+            updated = history()
+            if any(row.get("rma_id") == rma.rma_id for row in updated):
+                return duplicate
+            if len(updated) <= len(previous):
+                raise
+            previous = updated
 
 
 def _scope(account: Account) -> tuple[bool, list[Shop]]:
@@ -768,6 +868,8 @@ def bind_operations(
             owners=_owners(current(), actor, shop, FeatureCode.ADS_OPERATE),
         )
 
+    task_action_lock = threading.RLock()
+
     @api.post(BASE + "task-action")
     def task_action(request: Request, body: TaskAction) -> Row:
         actor = request.state.account
@@ -775,7 +877,7 @@ def bind_operations(
         live = _live_inventory(current(), shop)
         db = database()
         plane = current().control_plane
-        with plane._ad_task_transition():
+        with task_action_lock, plane._ad_task_transition():
             history = db.history(shop.store_id, "task").get(body.key)
             if not history or history[-1]["version"] != body.version:
                 raise ChangedError

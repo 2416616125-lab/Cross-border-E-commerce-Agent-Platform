@@ -74,7 +74,7 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.commitment_policy import classify_refund_order_status
-from jun_commerce.domain.service_compliance.models import KnowledgeRule
+from jun_commerce.domain.service_compliance.models import KnowledgeRule, RMARecord
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared import Money
@@ -150,7 +150,8 @@ from .deps import (
     validate_workbench_erp_settings,
 )
 from .operations import POLICIES as OPERATIONS_POLICIES
-from .operations import bind_operations, journal
+from .operations import _scope as operations_scope
+from .operations import bind_operations, journal, record_rma_refund_linkage
 from .purchase_plans import POLICIES as PLAN_POLICIES
 from .purchase_plans import bind_purchase_plans, plan_service
 from .service_runtime import knowledge_rules, with_order_reader
@@ -1767,7 +1768,21 @@ def create_app(
 
     @api.post("/api/v1/service/cases")
     def record_case(request: Request, body: CaseAction) -> Case:
-        return service_journal(_actor(request).account_id).record(body)
+        account = _actor(request)
+
+        def disposed(rma: RMARecord) -> None:
+            try:
+                purchases.apply_rma_restock(rma.rma_id, rma.sku, rma.restock_qty)
+            except Exception:
+                logging.getLogger(__name__).warning("RMA inventory linkage failed")
+            if rma.refund_executed:
+                try:
+                    _, shops = operations_scope(account)
+                    record_rma_refund_linkage(operations_db, shops, rma, actor=account.username)
+                except Exception:
+                    logging.getLogger(__name__).warning("RMA refund linkage failed")
+
+        return service_journal(account.account_id).record(body, on_rma_disposed=disposed)
 
     @api.post("/api/v1/service/conversations/turn")
     def reply_to_buyer(request: Request, body: ChatTurn, key: KeyHeader = None) -> Case:
