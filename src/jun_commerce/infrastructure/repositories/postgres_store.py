@@ -37,7 +37,7 @@ def open_postgres_connection(database_url: str) -> psycopg.Connection[Row]:
         import psycopg
 
         if database_url.strip():
-            return psycopg.connect(database_url)
+            return psycopg.connect(database_url, connect_timeout=5)
     except Exception:
         pass
     raise RuntimeError("PostgreSQL connection unavailable")

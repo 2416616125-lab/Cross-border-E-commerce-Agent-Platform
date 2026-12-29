@@ -1,7 +1,8 @@
 import hashlib
 import hmac
 import secrets
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Lock
 
@@ -11,6 +12,8 @@ from jun_commerce.domain.shared.accounts import (
     AccountAuditEntry,
     AccountNotFoundError,
     AccountSession,
+    AccountWork,
+    LoginAttempts,
 )
 
 
@@ -90,8 +93,44 @@ class InMemorySessionRepository:
             if session := self._sessions.get(token_hash):
                 self._sessions[token_hash] = replace(session, revoked=True)
 
-    def revoke_all(self, account_id: str) -> None:
+    def revoke_all(self, account_id: str, *, keep: str | None = None) -> None:
         with self._lock:
             for key, session in self._sessions.items():
-                if session.account_id == account_id:
+                if session.account_id == account_id and key != keep:
                     self._sessions[key] = replace(session, revoked=True)
+
+
+class InMemoryAccountWork:
+    def __init__(self, accounts: InMemoryAccountRepository, sessions: InMemorySessionRepository):
+        self.accounts = accounts
+        self.sessions = sessions
+        self._lock = Lock()
+        self._attempts: dict[str, LoginAttempts] = {}
+
+    def load(self, key: str) -> LoginAttempts:
+        return self._attempts.get(key, LoginAttempts())
+
+    def record(self, key: str, state: LoginAttempts) -> None:
+        self._attempts[key] = state
+
+    def clear(self, key: str) -> None:
+        self._attempts.pop(key, None)
+
+    @contextmanager
+    def transaction(self, *, write: bool = True) -> Iterator[AccountWork]:
+        with self._lock:
+            a, s = self.accounts, self.sessions
+            if write:
+                snapshot = (
+                    a._accounts.copy(),
+                    a._names.copy(),
+                    a._entries.copy(),
+                    s._sessions.copy(),
+                    self._attempts.copy(),
+                )
+            try:
+                yield AccountWork(a, s, self)
+            except BaseException:
+                if write:
+                    a._accounts, a._names, a._entries, s._sessions, self._attempts = snapshot
+                raise

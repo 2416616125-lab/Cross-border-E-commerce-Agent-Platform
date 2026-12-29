@@ -236,6 +236,13 @@ def _docker_includes(rules: list[str], path: str) -> bool:
     return included
 
 
+REQUIRED_POSTGRES_FILES = (
+    "migrations/001_init_schema.sql",
+    "migrations/002_accounts_persistence.sql",
+    "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
+)
+
+
 def test_recursive_docker_exclusions() -> None:
     lines = (ROOT / ".dockerignore").read_text().splitlines()
     rules = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
@@ -248,7 +255,7 @@ def test_recursive_docker_exclusions() -> None:
         "src/jun_commerce/py.typed",
         "data/golden/accounts.json",
         "data/golden/service_compliance/knowledge.json",
-        "migrations/001_init_schema.sql",
+        *REQUIRED_POSTGRES_FILES,
     ):
         assert _docker_includes(rules, path), path
 
@@ -339,7 +346,7 @@ APPROVED = {
     "data/golden/accounts.json",
     "data/golden/nested/catalog.json",
     "data/golden/2a-B_c/sample.json",
-    "migrations/001_init_schema.sql",
+    *REQUIRED_POSTGRES_FILES,
 }
 PROBES = (
     "src/jun_commerce/interfaces/web/private.jpg",
@@ -499,6 +506,33 @@ def test_context_preflight(
     with pytest.raises(ValueError if failure in {"untracked", "missing"} else RuntimeError):
         context.stage_docker_context(checkout, output)
     assert not output.parent.exists()
+
+
+@pytest.mark.parametrize("name", REQUIRED_POSTGRES_FILES)
+def test_build_requires_postgres_files(
+    context: ModuleType, checkout: Path, tmp_path: Path, name: str
+) -> None:
+    (checkout / name).rename(tmp_path / "missing")
+    output = tmp_path / "context"
+    with pytest.raises(ValueError, match="Missing build metadata"):
+        context.stage_docker_context(checkout, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("name", REQUIRED_POSTGRES_FILES)
+def test_verify_requires_postgres_files(
+    context: ModuleType, checkout: Path, tmp_path: Path, name: str
+) -> None:
+    output = tmp_path / "context"
+    files = context.stage_docker_context(checkout, output)
+    del files[name]
+    (output / context.MANIFEST).write_text(json.dumps({"files": files}))
+    with pytest.raises(ValueError, match="Build manifest mismatch"):
+        context.verify_staged_context(output)
+
+    (output / name).rename(tmp_path / "missing")
+    with pytest.raises(ValueError, match="Missing build metadata"):
+        context.verify_staged_context(output)
 
 
 def test_repository_context(context: ModuleType) -> None:

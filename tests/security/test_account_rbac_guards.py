@@ -7,6 +7,8 @@ from fastapi.testclient import TestClient
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 
+pytestmark = pytest.mark.usefixtures("account_database")
+
 ADMIN = "/api/v1/admin/accounts"
 OVERVIEW = "/api/v1/maintainer/overview"
 ME = "/api/v1/auth/me"

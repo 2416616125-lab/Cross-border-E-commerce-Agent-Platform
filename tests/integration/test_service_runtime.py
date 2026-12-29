@@ -28,6 +28,29 @@ KEY = SecretStr("test-configured-service")
 DAY = date(2026, 6, 1)
 
 
+@pytest.mark.parametrize("args", [["serve"], ["serve", "--service-from-env"], ["init-db"]])
+@pytest.mark.parametrize("url", [None, " ", "postgresql://user:private-marker@127.0.0.1:1/db"])
+def test_database_required_before_startup(monkeypatch, tmp_path, args, url):
+    monkeypatch.chdir(tmp_path)
+    if url is None:
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("DATABASE_URL", url)
+    with patch("jun_commerce.interfaces.cli.main.uvicorn.run") as server:
+        result = CliRunner().invoke(app, args)
+    assert result.exit_code != 0 and "DATABASE_URL" in result.output
+    assert "private-marker" not in result.output
+    server.assert_not_called()
+
+
+def test_repeated_init_db_is_safe(account_database, caplog):
+    for _ in range(2):
+        result = CliRunner().invoke(app, ["init-db"])
+        assert result.exit_code == 0 and "初始化完成" in result.output
+        assert "postgresql://" not in result.output + caplog.text
+        assert "admin-demo" not in result.output + caplog.text
+
+
 def test_serve_opts_in_deliberately() -> None:
     runner = CliRunner()
     with patch("jun_commerce.interfaces.cli.main.uvicorn.run") as run:

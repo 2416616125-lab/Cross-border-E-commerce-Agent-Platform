@@ -1225,6 +1225,14 @@ class LoginRequest(RequestModel):
     password: SecretStr = Field(min_length=1, max_length=1024)
 
 
+class ResetPassword(RequestModel):
+    new_password: SecretStr = Field(min_length=8, max_length=1024)
+
+
+class ChangePassword(ResetPassword):
+    current_password: SecretStr = Field(min_length=1, max_length=1024)
+
+
 class AccountSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     account_id: str
