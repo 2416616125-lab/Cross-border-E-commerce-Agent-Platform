@@ -442,8 +442,6 @@ def test_whole_query_coverage_before_planning():
         "30天 采购预算10万元，尚未确定 单位贡献利润",
         "30天 采购预算10万元左右 单位贡献利润",
         "30天 预算10万左右 单位贡献利润",
-        f"附注；{QUERY}",
-        f"{QUERY}\n附注",
     ):
         for model in (None, Empty(), Recorder(priority="balanced"), Unavailable()):
             goal = parse_procurement_goal(
@@ -466,11 +464,22 @@ def test_whole_query_coverage_before_planning():
             assert result.executed_orders == 0
 
 
+def test_free_form_notes_allow_extraction():
+    for query in (f"附注；{QUERY}", f"{QUERY}\n附注"):
+        model = Recorder()
+        assert parse_procurement_goal(query, llm=model).budget_limit == Money(10000000, "CNY")
+        assert len(model.calls) == 1
+
+
 def test_sales_quantity_is_not_a_budget_and_unverified_context_blocks_the_cap():
-    query = "30天 销量10万件 预算100000元 单位贡献利润"
-    assert _budget_evidence(query) == (Decimal("100000"), {"CNY"}, False)
-    goal = parse_procurement_goal(query)
-    assert goal.clarification_needed and goal.budget_limit is None
+    query = "最近销量10万件，未来30天采购预算50000元，按单位贡献利润"
+    assert _budget_evidence(query) == (Decimal("50000"), {"CNY"}, False)
+    assert parse_procurement_goal(query).budget_limit == Money(5000000, "CNY")
+    model = Recorder(priority=None, budget_limit=50000)
+    assert parse_procurement_goal(query, llm=model).budget_limit == Money(5000000, "CNY")
+    for text in (query, query.replace("采购预算50000元", "")):
+        goal = parse_procurement_goal(text, llm=Recorder(priority=None))
+        assert goal.clarification_needed and goal.budget_limit is None
 
 
 def test_verified_goal_clauses_preserve_decimal_and_contact():
