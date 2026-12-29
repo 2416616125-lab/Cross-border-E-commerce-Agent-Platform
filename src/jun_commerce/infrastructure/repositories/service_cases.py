@@ -16,6 +16,7 @@ from typing import Generic, Protocol, TypeVar
 import psycopg
 
 from jun_commerce.application.service_cases import (
+    AdvanceReturn,
     Case,
     CaseAction,
     CaseConflictError,
@@ -26,6 +27,7 @@ from jun_commerce.application.service_cases import (
     CaseSummary,
     CaseTotals,
     ChatTurn,
+    DisposalCallback,
     Event,
     MissingCaseError,
     OpenComplaint,
@@ -35,6 +37,7 @@ from jun_commerce.application.service_cases import (
 )
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.config import AccountSettings
+from jun_commerce.domain.service_compliance.models import RMAStage
 from jun_commerce.infrastructure.repositories.postgres_store import (
     Row,
     open_postgres_connection,
@@ -50,7 +53,9 @@ class ServiceStore(Protocol):
     def search(self, query: CaseQuery) -> CasePage: ...
     def links(self, case_id: str) -> list[CaseLink]: ...
     def read(self, case_id: str) -> Case: ...
-    def record(self, command: CaseAction) -> Case: ...
+    def record(
+        self, command: CaseAction, *, on_rma_disposed: DisposalCallback | None = None
+    ) -> Case: ...
     def respond(
         self,
         command: ChatTurn,
@@ -90,7 +95,9 @@ class _Workflow(ABC, Generic[_DB]):
     def _fingerprint(command: CaseAction | ChatTurn) -> str:
         return sha256(command.model_dump_json(exclude_unset=True).encode()).hexdigest()
 
-    def record(self, command: CaseAction) -> Case:
+    def record(
+        self, command: CaseAction, *, on_rma_disposed: DisposalCallback | None = None
+    ) -> Case:
         with self._transaction(write=True) as db:
             if saved := self._replay(db, command):
                 return saved
@@ -105,7 +112,15 @@ class _Workflow(ABC, Generic[_DB]):
                 current = self._read(db, command.case_id)
                 if current.summary.revision != command.revision:
                     raise CaseConflictError
-            return self._append(db, log_action(command, current), command)
+            saved = self._append(db, log_action(command, current), command)
+        if (
+            on_rma_disposed
+            and isinstance(command, AdvanceReturn)
+            and command.stage is RMAStage.DISPOSED
+            and saved.summary.rma
+        ):
+            on_rma_disposed(saved.summary.rma)
+        return saved
 
     def respond(
         self,

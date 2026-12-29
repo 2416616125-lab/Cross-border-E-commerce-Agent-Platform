@@ -5,7 +5,7 @@ from enum import Enum
 from math import ceil
 from typing import Protocol
 
-from .control_plane import _APPROVERS, ApprovalSnapshot, PermissionDenied, Role
+from .control_plane import _APPROVERS, ApprovalSnapshot, PermissionDenied, Role, _chain_approver
 
 
 class AccountType(str, Enum):  # noqa: UP042
@@ -187,7 +187,8 @@ def derive_supply_chain_role(
 ) -> Role:
     if for_approval:
         require_feature(account, FeatureCode.APPROVAL_DECIDE)
-        for role, name in _APPROVERS.items():
+        for role in _APPROVERS:
+            name = _chain_approver(role, approval.required_approvers if approval else ())
             if (
                 not for_resume
                 and role in account.approver_roles

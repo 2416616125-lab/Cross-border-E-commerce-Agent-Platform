@@ -29,6 +29,7 @@ from .fx import (
     ExchangeRate,
     InvalidExchangeRateError,
     MissingExchangeRateError,
+    MultiCurrencyConverter,
     RateConverter,
     USDToCNYConverter,
 )
@@ -85,6 +86,7 @@ __all__ = [
     "MissingExchangeRateError",
     "InvalidExchangeRateError",
     "ExchangeRate",
+    "MultiCurrencyConverter",
     "RateConverter",
     "USDToCNYConverter",
     "LLMMessage",

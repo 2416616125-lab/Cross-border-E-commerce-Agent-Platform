@@ -109,7 +109,7 @@ def test_erp_pages_authenticate_only_for_read_and_reject_incomplete_responses():
     [
         {"enabled": False},
         {"status": "future"},
-        {"currency": "USD"},
+        {"currency": "XXX"},
         {"valid_to": "2025-12-31"},
         {"valid_from": "2027-01-01"},
         {"unit_price": "-1"},
@@ -232,9 +232,10 @@ def test_old_erp_snapshot_without_evidence_keeps_stock_but_stops_purchase(monkey
 
 
 def test_missing_or_ambiguous_stock_does_not_turn_into_zero():
+    stores = imported(DATA | {"replenishment": [STOCK, STOCK | {"store_name": "另一店"}]})
+    assert {p.store_name for p in stores.products} == {"主店", "另一店"}
     for rows in [
         [STOCK | {"fba_available": None}],
-        [STOCK, STOCK | {"store_name": "另一店"}],
         [STOCK, STOCK | {"daily_sales": "28"}],
         [STOCK | {"generated_at": "2030-01-05"}],
     ]:

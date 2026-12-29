@@ -2,11 +2,12 @@ import json
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 from pydantic import SecretStr
 
+from jun_commerce.application.profit_reconciliation_service import ProfitReconciliationService
 from jun_commerce.application.supply_chain_service import SupplyChainService
 from jun_commerce.config import Settings
 from jun_commerce.domain.shared.control_plane import (
@@ -25,6 +26,7 @@ from jun_commerce.domain.supply_chain.purchase_order import (
 from jun_commerce.infrastructure.erp import (
     ERP_ENDPOINTS,
     ERPAdapterError,
+    ERPFinanceSnapshotAdapter,
     ERPStubAdapter,
     JunCommerceERPAdapter,
     build_erp_adapter,
@@ -252,8 +254,60 @@ def test_exact_values() -> None:
     for key in payload:
         with pytest.raises(ValueError):
             parse_exchange_rate({k: v for k, v in payload.items() if k != key})
+    reverse = parse_exchange_rate({**payload, "base_currency": "CNY", "quote_currency": "USD"})
+    assert (reverse.base_currency, reverse.quote_currency) == ("CNY", "USD")
     with pytest.raises(ValueError):
-        parse_exchange_rate({**payload, "base_currency": "CNY", "quote_currency": "USD"})
+        parse_exchange_rate({**payload, "base_currency": "CNY", "quote_currency": "CNY"})
+
+
+def test_read_only_finance_snapshot() -> None:
+    reader = Mock(spec_set=JunCommerceERPAdapter)
+    common = {"order_no": "O", "store_id": "S", "currency": "EUR"}
+    order = {
+        **common,
+        "business_date": HISTORY["date"],
+        "as_of": HISTORY["date"],
+        "sku_key": "K",
+        "gross_sales": "10",
+        "discount": "0",
+        "refund": "0",
+        "cogs_cny": {"amount": "7", "currency": "CNY"},
+    }
+    line = {**common, "period": "2026-01", "transaction_type": "sale", "record_id": "R"}
+    reader.list_sales_orders.return_value = {"items": [order, common]}
+    reader.list_accounts_receivable.return_value = {
+        "items": [{**line, "expected_amount": "10", "actual_amount": "9"}]
+    }
+    reader.list_accounts_payable.return_value = {
+        "items": [{**line, "record_id": "P", "transaction_type": "fee", "amount": "2"}]
+    }
+    reader.list_exchange_rate_history.return_value = {
+        "items": [{**HISTORY, "base_currency": "EUR"}]
+    }
+    snapshot = ERPFinanceSnapshotAdapter(reader).load()
+    (record,) = snapshot.by_order_no("O")
+    assert snapshot.skipped_rows == 1
+    assert snapshot.by_period("2026-01", "S") == (record,)
+    assert record.ad_fee is record.cogs_local is None
+    assert record.discount == Money(0, "EUR")
+    assert record.cogs_cny == Money(700, "CNY")
+    assert snapshot.by_pair(record.business_date, "EUR", "CNY").rate == 7
+    assert snapshot.by_date(record.business_date) is None
+    service = ProfitReconciliationService(snapshot, snapshot, snapshot)
+    (bridge,) = service.compute_order_profit_bridge("O")
+    assert bridge.cogs_converted == Money(100, "EUR")
+    assert bridge.contribution_profit is None
+    assert snapshot.expected_lines("2026-01", "S")[0].amount == Money(1000, "EUR")
+    assert snapshot.actual_lines("2026-01", "other") == ()
+    received, paid = snapshot.actual_lines("2026-01", "S")
+    assert received.amount == Money(900, "EUR")
+    assert paid.sign_semantics.value == "deduction"
+    assert reader.mock_calls == [
+        call.list_sales_orders(),
+        call.list_accounts_receivable(),
+        call.list_accounts_payable(),
+        call.list_exchange_rate_history(),
+    ]
 
 
 def pending_order(

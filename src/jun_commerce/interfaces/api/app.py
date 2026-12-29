@@ -10,7 +10,7 @@ from dataclasses import fields, is_dataclass, replace
 from datetime import date
 from decimal import Decimal
 from enum import Enum
-from threading import Lock
+from threading import Lock, RLock
 from typing import Annotated
 from uuid import uuid4
 
@@ -35,7 +35,9 @@ from jun_commerce.application.service_cases import (
     CaseSummary,
     ChatTurn,
     MissingCaseError,
+    canonical_rma_effect_key,
 )
+from jun_commerce.application.service_compliance_service import _display_rule
 from jun_commerce.config import Settings, get_settings
 from jun_commerce.domain.ads_operations import (
     AdDimension,
@@ -73,6 +75,7 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.commitment_policy import classify_refund_order_status
+from jun_commerce.domain.service_compliance.models import KnowledgeRule, RMARecord
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared import Money
@@ -110,7 +113,7 @@ from jun_commerce.domain.supply_chain import (
     DecisionExplanation,
     PurchaseOrderStateError,
 )
-from jun_commerce.domain.supply_chain.models import ApprovalRoute
+from jun_commerce.domain.supply_chain.models import ApprovalRoute, OpenPurchase
 from jun_commerce.infrastructure.knowledge import (
     InMemoryApiKeyRoleResolver,
     LocalHybridKnowledgeStore,
@@ -148,9 +151,11 @@ from .deps import (
     validate_workbench_erp_settings,
 )
 from .operations import POLICIES as OPERATIONS_POLICIES
-from .operations import bind_operations, journal
+from .operations import _scope as operations_scope
+from .operations import bind_operations, journal, record_rma_refund_linkage, resolve_rma_order_store
 from .purchase_plans import POLICIES as PLAN_POLICIES
 from .purchase_plans import bind_purchase_plans, plan_service
+from .service_runtime import knowledge_rules, with_order_reader
 
 
 class _ServiceIdentity(str):
@@ -254,6 +259,10 @@ _ROUTE_POLICIES = {
     ("POST", "/api/v1/ads/data-quality"): "ads",
     ("POST", "/api/v1/ads/experiments"): "ads",
     ("POST", "/api/v1/ads/experiments/preview"): "ads",
+    ("GET", "/api/v1/service/knowledge/rules"): "knowledge_read",
+    ("POST", "/api/v1/service/knowledge/rules/get"): "knowledge_read",
+    ("POST", "/api/v1/service/knowledge/rules/upsert"): "knowledge_write",
+    ("POST", "/api/v1/service/knowledge/rules/delete"): "knowledge_write",
     ("GET", "/api/v1/service/cases"): "service_cases",
     ("POST", "/api/v1/service/cases/search"): "service_cases",
     ("GET", "/api/v1/service/cases/{case_id}/links"): "service_cases",
@@ -275,6 +284,8 @@ _ROUTE_POLICIES = {
 _LEGACY_ROLES = {
     "procurement_v2_plan": {Role.PLANNER, Role.ADMIN},
     "product-research": {Role.PLANNER, Role.BUYER, Role.ADS_OPERATOR, Role.FINANCE, Role.ADMIN},
+    "knowledge_read": {Role.CS_AGENT, Role.ADMIN, Role.SAFETY_OFFICER},
+    "knowledge_write": {Role.ADMIN, Role.SAFETY_OFFICER},
     "profit": {Role.FINANCE, Role.APPROVER_FINANCE, Role.ADMIN},
     "ads": {Role.ADS_OPERATOR, Role.PLANNER, Role.ADMIN},
 }
@@ -317,6 +328,14 @@ def _authorize_business(
     elif policy == "procurement_v2_plan":
         require_feature(account, FeatureCode.SUPPLY_CHAIN_PLAN)
         return Role.PLANNER
+    elif policy in {"erp_reload", "supplier_read", "supplier_write"}:
+        if account.account_type in {AccountType.ADMIN, AccountType.MAINTAINER}:
+            return Role.ADMIN
+        if policy == "erp_reload":
+            raise PermissionDenied("ERP maintenance")
+        return derive_supply_chain_role(
+            account, for_approval=policy == "supplier_write" or bool(account.approver_roles)
+        )
     elif policy == "ledger":
         require_account_type(account, AccountType.MAINTAINER)
     elif policy in {"plan_read", "plan_write"}:
@@ -341,6 +360,14 @@ def _authorize_business(
         except KeyError as exc:
             raise HTTPException(404, "Unknown approval") from exc
         return None
+    elif policy in {"knowledge_read", "knowledge_write"}:
+        role = (
+            Role.ADMIN
+            if account.account_type is AccountType.ADMIN
+            else derive_service_role(account)
+        )
+        _authorize_legacy(role, policy)
+        return role
     elif policy in {"service", "compliance", "service_cases"}:
         if policy == "compliance":
             require_feature(account, FeatureCode.SERVICE_SAFETY_COMPLIANCE)
@@ -553,6 +580,10 @@ async def _stream(
         task.cancel()
 
 
+class _StorePlanRequest(s.ProcurementV2PlanRequest):
+    store_name: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class _SaveHistory(s.RequestModel):
     snapshot: Snapshot
     kind: str
@@ -578,6 +609,7 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
+    c.control_plane._bind_shared_lock(RLock())
     configured_service = bool(c.settings.service_api_key) or (
         container is not None
         and (
@@ -663,7 +695,7 @@ def create_app(
             raise HTTPException(422, "请移除个人信息后再调研")
 
     def active_customer_service() -> ServiceComplianceService:
-        svc = c.service_compliance_service
+        svc = with_order_reader(c.service_compliance_service)
         if isinstance(svc.api_key_resolver, _ServiceResolver):
             return svc
         return replace(svc, api_key_resolver=_ServiceResolver(svc.api_key_resolver))
@@ -1006,11 +1038,13 @@ def create_app(
     def supply_scenario(
         body: s.SupplyChainReplenishRequest | s.ExplainScenarioRequest,
     ) -> SupplyScenario:
-        case = (
-            c.supply_cases.get(body.case_id)
-            if body.case_id
-            else next((v for v in c.supply_cases.values() if body.sku in (None, v.sku)), None)
-        )
+        if body.case_id:
+            case = c.supply_cases.get(body.case_id)
+        else:
+            matches = [v for v in c.supply_cases.values() if body.sku in (None, v.sku)]
+            if len({v.store_name for v in matches}) > 1:
+                raise HTTPException(422, "Specify a store case_id")
+            case = matches[0] if matches else None
         if case is None or body.sku not in (None, case.sku):
             raise ValueError("Unknown scenario")
         return case
@@ -1088,64 +1122,75 @@ def create_app(
     def explain_supply(
         body: s.ExplainRunRequest | s.ExplainScenarioRequest, key: KeyHeader = None
     ) -> DecisionExplanation:
-        role = governance_role(key)
-        RBACGuard.require(role, "supply_chain_read")
-        service = c.supply_chain_service
-        if isinstance(body, s.ExplainRunRequest):
-            checkpoint = service.get_checkpoint(body.run_id)
-            if checkpoint is None:
-                raise HTTPException(404, "Unknown run")
-            return service.explain_decision(checkpoint, actor_role=role)
-        case = supply_scenario(body)
-        draft_key = body.idempotency_key or case.key
-        decision = case.service._preview_replenishment(
-            case.sku,
-            body.as_of or case.as_of,
-            draft_key,
-            service.policy_registry.active,
-            open_purchases=purchases.open_purchases().get(case.sku, ()),
-            existing_draft=case.service.draft_repo.get_by_idempotency_key(draft_key)
-            if body.idempotency_key
-            else case.initial_draft,
-        )
-        return service.explain_decision(decision, actor_role=role)
+        with purchases.inventory():
+            role = governance_role(key)
+            RBACGuard.require(role, "supply_chain_read")
+            service = c.supply_chain_service
+            if isinstance(body, s.ExplainRunRequest):
+                checkpoint = service.get_checkpoint(body.run_id)
+                if checkpoint is None:
+                    raise HTTPException(404, "Unknown run")
+                return service.explain_decision(checkpoint, actor_role=role)
+            case = supply_scenario(body)
+            draft_key = body.idempotency_key or case.key
+            decision = case.service._preview_replenishment(
+                case.sku,
+                body.as_of or case.as_of,
+                draft_key,
+                service.policy_registry.active,
+                open_purchases=purchases.open_purchases(case.store_name).get(case.sku, ()),
+                existing_draft=case.service.draft_repo.get_by_idempotency_key(draft_key)
+                if body.idempotency_key
+                else case.initial_draft,
+            )
+            return service.explain_decision(decision, actor_role=role)
 
     @api.post("/api/v1/procurement/v2/plan")
-    def procurement_v2_plan(request: Request, body: s.ProcurementV2PlanRequest) -> object:
-        try:
-            result = c.procurement_v2_service.plan(
-                **body.model_dump(), open_purchases=purchases.open_purchases()
-            )
-        except UnknownProcurementScenarioError as exc:
-            raise HTTPException(404, "Unknown procurement scenario") from exc
-        if any(
-            issue.code == "currency_mismatch"
-            for plan in result.plans
-            for issue in plan.validation_issues
-        ):
-            raise HTTPException(422, "Budget currency requires a matching exchange rate")
-        payload = _json_value(result)
-        account = getattr(request.state, "account", None)
-        if account and result.status == "planned" and isinstance(payload, dict):
-            payload["preview_id"] = purchases.remember(account, result)
-        return payload
+    def procurement_v2_plan(request: Request, body: _StorePlanRequest) -> object:
+        with purchases.inventory():
+            try:
+                scope = (
+                    "default"
+                    if body.scenario_id is not None
+                    else purchases.resolve_store(body.store_name)
+                )
+                result = c.procurement_v2_service.plan(
+                    **body.model_dump(), open_purchases=purchases.open_purchases(scope)
+                )
+            except UnknownProcurementScenarioError as exc:
+                raise HTTPException(404, "Unknown procurement scenario") from exc
+            if any(
+                issue.code == "currency_mismatch"
+                for plan in result.plans
+                for issue in plan.validation_issues
+            ):
+                raise HTTPException(422, "Budget currency requires a matching exchange rate")
+            payload = _json_value(result)
+            account = getattr(request.state, "account", None)
+            if account and result.status == "planned" and isinstance(payload, dict):
+                payload["preview_id"] = purchases.remember(account, result, scope)
+            return payload
 
     @api.post("/api/v1/supply-chain/runs")
     def start_run(
         body: s.SupplyChainReplenishRequest, key: KeyHeader = None
     ) -> s.SupplyChainRunResponse:
-        role = authenticated_role(key)
-        case = supply_scenario(body)
-        request_key = body.idempotency_key or uuid4().hex
-        with purchases.replenishing(case.sku, request_key, actor_role=role) as orders:
-            checkpoint = case.service.run_end_to_end(
-                case.sku,
-                body.as_of or case.as_of,
-                actor_role=role,
-                idempotency_key=request_key,
-                open_purchases=orders,
-            )
-        return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
+        with purchases.inventory():
+            role = authenticated_role(key)
+            case = supply_scenario(body)
+            request_key = body.idempotency_key or uuid4().hex
+            with purchases.replenishing(
+                case.sku, request_key, store_name=case.store_name, actor_role=role
+            ) as orders:
+                case = supply_scenario(body)
+                checkpoint = case.service.run_end_to_end(
+                    case.sku,
+                    body.as_of or case.as_of,
+                    actor_role=role,
+                    idempotency_key=request_key,
+                    open_purchases=orders,
+                )
+            return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
 
     @api.post("/api/v1/supply-chain/runs/{run_id}/resume")
     def resume_run(
@@ -1204,6 +1249,7 @@ def create_app(
                 account,
                 approval_id=approval_id,
                 detail=body.reason,
+                approving=body.decision == "approve",
                 action="批准" if body.decision == "approve" else "驳回",
             ):
                 try:
@@ -1245,136 +1291,150 @@ def create_app(
     def replenish(
         body: s.SupplyChainReplenishRequest, key: KeyHeader = None
     ) -> s.SupplyChainReplenishResponse:
-        actor_role = authenticated_role(key)
-        case = supply_scenario(body)
-        service = (
-            c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
-        )
-        with purchases.replenishing(
-            case.sku, body.idempotency_key, actor_role=actor_role
-        ) as orders:
-            # Implicit retries are scoped to the current demand. Explicit keys
-            # still conflict if the caller changes quantities under the same key.
-            default_key = case.key
-            if orders and not case.initial_draft:
-                default_key += f":open:{sum(order.qty for order in orders)}"
-            run = service.run_replenishment(
-                sku_key=case.sku,
-                as_of=body.as_of or case.as_of,
-                idempotency_key=body.idempotency_key or default_key,
-                actor_role=actor_role,
-                open_purchases=orders,
-            )
-        logging.getLogger(__name__).info("Replenishment actor_role=%s", actor_role.value)
-        d = run.decision
-        calc = d.calculation
-        policy = run.control_plane_decision
-        approval = (
-            policy.outcome in (PolicyOutcome.APPROVAL, PolicyOutcome.MULTI_APPROVAL)
-            if policy
-            else d.approval_route in (ApprovalRoute.APPROVAL, ApprovalRoute.MULTI_APPROVAL)
-        )
-        return s.SupplyChainReplenishResponse(
-            sku=d.sku_key,
-            as_of=d.as_of,
-            status=d.status.value,
-            net_gap=calc.net_gap if calc else None,
-            open_purchase_qty=calc.open_purchase_qty if calc else 0,
-            pending_approval_qty=calc.pending_approval_qty if calc else 0,
-            remaining_gap=calc.remaining_gap if calc else None,
-            suggested_qty=calc.suggested_qty if calc else None,
-            stop_reason=d.stop_reason.value if d.stop_reason else None,
-            requires_approval=approval,
-        )
+        with purchases.inventory():
+            actor_role = authenticated_role(key)
+            case = supply_scenario(body)
 
-    @api.get("/api/v1/supply-chain/overview")
-    def stock_overview(
-        request: Request, key: KeyHeader = None, case_id: str | None = None
-    ) -> list[s.StockPreview]:
-        """Use the same first matching scenario as replenish, without running a draft."""
-        role = governance_role(key)
-        RBACGuard.require(role, "supply_chain_read")
-        account = getattr(request.state, "account", None)
-        if account is not None:
-            role = derive_supply_chain_role(account)
-        cases = c.supply_cases
-        if case_id is not None:
-            if case_id not in cases:
-                raise HTTPException(404, "Unknown supply scenario")
-            cases = {case_id: cases[case_id]}
-        policy = c.control_plane.policy_registry.active
-        items: dict[str, s.StockPreview] = {}
-        purchases_by_sku = purchases.open_purchases()
-        for case in cases.values():
-            if case.sku in items:
-                continue
-            decision = case.service._preview_replenishment(
+            def implicit_key(orders: Sequence[OpenPurchase]) -> str:
+                # Implicit retries follow current demand. Explicit keys retain quantity checks.
+                if orders and not case.initial_draft:
+                    return f"{case.key}:open:{sum(order.qty for order in orders)}"
+                return case.key
+
+            with purchases.replenishing(
                 case.sku,
-                case.as_of,
-                case.key,
-                policy,
-                open_purchases=purchases_by_sku.get(case.sku, ()),
-                existing_draft=case.initial_draft,
+                body.idempotency_key,
+                implicit_key=implicit_key,
+                store_name=case.store_name,
+                actor_role=actor_role,
+            ) as orders:
+                case = supply_scenario(body)
+                service = (
+                    c.supply_chain_service
+                    if not purchases.stores and case is next(iter(c.supply_cases.values()))
+                    else case.service
+                )
+                run = service.run_replenishment(
+                    sku_key=case.sku,
+                    as_of=body.as_of or case.as_of,
+                    idempotency_key=body.idempotency_key or implicit_key(orders),
+                    actor_role=actor_role,
+                    open_purchases=orders,
+                )
+            logging.getLogger(__name__).info("Replenishment actor_role=%s", actor_role.value)
+            d = run.decision
+            calc = d.calculation
+            policy = run.control_plane_decision
+            approval = (
+                policy.outcome in (PolicyOutcome.APPROVAL, PolicyOutcome.MULTI_APPROVAL)
+                if policy
+                else d.approval_route in (ApprovalRoute.APPROVAL, ApprovalRoute.MULTI_APPROVAL)
             )
-            stock, calc = decision.inventory, decision.calculation
-            rule = case.service.rule_repo.get_rule(case.sku)
-            draft_policy = None
-            suppliers = None
-            review = None
-            if calc and calc.suggested_qty and not decision.stop_reason:
-                # Replay never creates an approval, persists a draft or appends to the ledger.
-                if role in (Role.PLANNER, Role.BUYER, Role.ADMIN):
-                    draft_policy = c.control_plane.replay(
-                        ActionIntent(
-                            "preview",
-                            ActionType.DRAFT,
-                            case.sku,
-                            calc.cargo_value,
-                            True,
-                            case.key,
-                            role,
-                        ),
-                        policy.version,
-                    )
-                suppliers = case.screen_suppliers()
-                if suppliers.selected and rule and rule.carton > 0:
-                    review = case.service.preview_purchase(
-                        case.sku, suppliers.selected, calc.suggested_qty, rule.carton, role
-                    )
-            items[case.sku] = s.StockPreview(
-                sku=case.sku,
-                product_name=case.product_name,
-                stock_source=case.stock_source,
-                unverified_inbound=case.unverified_inbound,
-                as_of=case.as_of,
-                status=decision.status.value,
-                stop_reason=decision.stop_reason.value if decision.stop_reason else None,
-                on_hand=stock.on_hand if stock else None,
-                fba=stock.fba if stock else None,
-                reserved=stock.reserved if stock else None,
-                unavailable=stock.unavailable if stock else None,
-                daily_avg=calc.daily_avg if calc else None,
-                in_transit=calc.effective_in_transit if calc else None,
-                target_qty=calc.target_qty if calc else None,
+            return s.SupplyChainReplenishResponse(
+                sku=d.sku_key,
+                as_of=d.as_of,
+                status=d.status.value,
                 net_gap=calc.net_gap if calc else None,
                 open_purchase_qty=calc.open_purchase_qty if calc else 0,
                 pending_approval_qty=calc.pending_approval_qty if calc else 0,
                 remaining_gap=calc.remaining_gap if calc else None,
                 suggested_qty=calc.suggested_qty if calc else None,
-                arrival=calc.target_arrival_date if calc else None,
-                carton=rule.carton if rule else None,
-                moq=rule.moq if rule else None,
-                cargo_amount=calc.cargo_value.to_display_str() if calc else None,
-                currency=calc.cargo_value.currency if calc else None,
-                lead_time_days=rule.lead_time_days if rule else None,
-                safety_days=rule.safety_days if rule else None,
-                rule_budget=rule.budget if rule else None,
-                deducted_shipment_ids=decision.deducted_shipment_ids,
-                draft_policy=draft_policy,
-                suppliers=suppliers,
-                purchase_review=review,
+                stop_reason=d.stop_reason.value if d.stop_reason else None,
+                requires_approval=approval,
             )
-        return list(items.values())
+
+    @api.get("/api/v1/supply-chain/overview")
+    def stock_overview(
+        request: Request, key: KeyHeader = None, case_id: str | None = None
+    ) -> list[s.StockPreview]:
+        with purchases.inventory():
+            """Use the same first matching scenario as replenish, without running a draft."""
+            role = governance_role(key)
+            RBACGuard.require(role, "supply_chain_read")
+            account = getattr(request.state, "account", None)
+            if account is not None:
+                role = derive_supply_chain_role(account)
+            cases = c.supply_cases
+            if case_id is not None:
+                if case_id not in cases:
+                    raise HTTPException(404, "Unknown supply scenario")
+                cases = {case_id: cases[case_id]}
+            policy = c.control_plane.policy_registry.active
+            items: dict[tuple[str, str], s.StockPreview] = {}
+            by_store = {
+                name: purchases.open_purchases(name)
+                for name in {case.store_name for case in cases.values()}
+            }
+            for case in cases.values():
+                if (case.store_name, case.sku) in items:
+                    continue
+                decision = case.service._preview_replenishment(
+                    case.sku,
+                    case.as_of,
+                    case.key,
+                    policy,
+                    open_purchases=by_store[case.store_name].get(case.sku, ()),
+                    existing_draft=case.initial_draft,
+                )
+                stock, calc = decision.inventory, decision.calculation
+                rule = case.service.rule_repo.get_rule(case.sku)
+                draft_policy = None
+                suppliers = None
+                review = None
+                if calc and calc.suggested_qty and not decision.stop_reason:
+                    # Replay never creates an approval, persists a draft or appends to the ledger.
+                    if role in (Role.PLANNER, Role.BUYER, Role.ADMIN):
+                        draft_policy = c.control_plane.replay(
+                            ActionIntent(
+                                "preview",
+                                ActionType.DRAFT,
+                                case.sku,
+                                calc.cargo_value,
+                                True,
+                                case.key,
+                                role,
+                            ),
+                            policy.version,
+                        )
+                    suppliers = case.screen_suppliers(c.procurement_v2_service.resolve_fx)
+                    if suppliers.selected and rule and rule.carton > 0:
+                        review = case.service.preview_purchase(
+                            case.sku, suppliers.selected, calc.suggested_qty, rule.carton, role
+                        )
+                items[case.store_name, case.sku] = s.StockPreview(
+                    sku=case.sku,
+                    product_name=case.product_name,
+                    stock_source=case.stock_source,
+                    unverified_inbound=case.unverified_inbound,
+                    as_of=case.as_of,
+                    status=decision.status.value,
+                    stop_reason=decision.stop_reason.value if decision.stop_reason else None,
+                    on_hand=stock.on_hand if stock else None,
+                    fba=stock.fba if stock else None,
+                    reserved=stock.reserved if stock else None,
+                    unavailable=stock.unavailable if stock else None,
+                    daily_avg=calc.daily_avg if calc else None,
+                    in_transit=calc.effective_in_transit if calc else None,
+                    target_qty=calc.target_qty if calc else None,
+                    net_gap=calc.net_gap if calc else None,
+                    open_purchase_qty=calc.open_purchase_qty if calc else 0,
+                    pending_approval_qty=calc.pending_approval_qty if calc else 0,
+                    remaining_gap=calc.remaining_gap if calc else None,
+                    suggested_qty=calc.suggested_qty if calc else None,
+                    arrival=calc.target_arrival_date if calc else None,
+                    carton=rule.carton if rule else None,
+                    moq=rule.moq if rule else None,
+                    cargo_amount=calc.cargo_value.to_display_str() if calc else None,
+                    currency=calc.cargo_value.currency if calc else None,
+                    lead_time_days=rule.lead_time_days if rule else None,
+                    safety_days=rule.safety_days if rule else None,
+                    rule_budget=rule.budget if rule else None,
+                    deducted_shipment_ids=decision.deducted_shipment_ids,
+                    draft_policy=draft_policy,
+                    suppliers=suppliers,
+                    purchase_review=review,
+                )
+            return list(items.values())
 
     @api.get("/api/v1/audit/ledger")
     def ledger() -> list[s.LedgerEntry]:
@@ -1709,7 +1769,55 @@ def create_app(
 
     @api.post("/api/v1/service/cases")
     def record_case(request: Request, body: CaseAction) -> Case:
-        return service_journal(_actor(request).account_id).record(body)
+        account = _actor(request)
+
+        def disposed(rma: RMARecord) -> None:
+            key = canonical_rma_effect_key(rma.order_no, rma.return_no, rma.rma_id)
+            try:
+                _, shops, all_shops = operations_scope(account)
+            except Exception:
+                logging.getLogger(__name__).warning("RMA store resolution failed")
+                return
+            try:
+                store_id, alias = resolve_rma_order_store(all_shops, rma)
+                if not all_shops:
+                    # Demo catalogs can omit store metadata. Check the persisted snapshot.
+                    store = purchases.store
+                    with purchases.inventory(), store.transaction():
+                        if not hasattr(store, "stock"):
+                            raise ValueError("Inventory scope unavailable")
+                        snapshot = store.stock(require_existing=True)
+                        if len({item.store_name for item in snapshot.products}) == 1:
+                            purchases.apply_rma_restock(
+                                rma.rma_id, rma.sku, rma.restock_qty, idempotency_key=key
+                            )
+                elif store_id is not None and any(shop.store_id == store_id for shop in shops):
+                    result = purchases.apply_rma_restock(
+                        rma.rma_id,
+                        rma.sku,
+                        rma.restock_qty,
+                        store_name=store_id,
+                        idempotency_key=key,
+                    )
+                    if result.get("reason") == "sku_not_found" and alias:
+                        purchases.apply_rma_restock(
+                            rma.rma_id,
+                            rma.sku,
+                            rma.restock_qty,
+                            store_name=alias,
+                            idempotency_key=key,
+                        )
+            except Exception:
+                logging.getLogger(__name__).warning("RMA inventory linkage failed")
+            if rma.refund_executed:
+                try:
+                    record_rma_refund_linkage(
+                        operations_db, shops, rma, actor=account.username, idempotency_key=key
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning("RMA refund linkage failed")
+
+        return service_journal(account.account_id).record(body, on_rma_disposed=disposed)
 
     @api.post("/api/v1/service/conversations/turn")
     def reply_to_buyer(request: Request, body: ChatTurn, key: KeyHeader = None) -> Case:
@@ -1723,6 +1831,43 @@ def create_app(
                 region=c.region,
                 category=c.category,
             )
+
+    @api.get("/api/v1/service/knowledge/rules")
+    def list_rules(request: Request) -> list[KnowledgeRule]:
+        role = request.state.credential
+        with knowledge_rules(active_customer_service().knowledge_store, role=role) as store:
+            return [_display_rule(rule) for rule in store.list_rules()]
+
+    @api.post("/api/v1/service/knowledge/rules/get")
+    def get_rule(body: s.KnowledgeRuleIdRequest, request: Request) -> KnowledgeRule:
+        role = request.state.credential
+        with knowledge_rules(active_customer_service().knowledge_store, role=role) as store:
+            rule = store.get_rule(body.rule_id)
+        if rule is None:
+            raise HTTPException(404, "Unknown rule")
+        return _display_rule(rule)
+
+    @api.post("/api/v1/service/knowledge/rules/upsert")
+    def put_rule(body: s.KnowledgeRuleRequest, request: Request) -> KnowledgeRule:
+        rule = body.to_rule()
+        with (
+            c.knowledge_limiter.acquire_slot(),
+            knowledge_rules(
+                active_customer_service().knowledge_store, role=request.state.credential, write=True
+            ) as store,
+        ):
+            store.upsert_rule(rule)
+        return rule
+
+    @api.post("/api/v1/service/knowledge/rules/delete")
+    def delete_rule(body: s.KnowledgeRuleIdRequest, request: Request) -> dict[str, bool]:
+        with knowledge_rules(
+            active_customer_service().knowledge_store, role=request.state.credential, write=True
+        ) as store:
+            deleted = store.delete_rule(body.rule_id)
+        if not deleted:
+            raise HTTPException(404, "Unknown rule")
+        return {"deleted": True}
 
     @api.post("/api/v1/service/returns/root-cause")
     def root_cause(
@@ -1738,10 +1883,28 @@ def create_app(
                 )
                 for row in body.records
             ]
+            counts = dict(body.fulfilled_by_slice)
+            dimension = body.dimension.value
+            groups = {getattr(row, dimension) for row in records}
+            if any(counts.get(group) is None for group in groups):
+                source = active_customer_service().fulfillment_reader
+                available: Mapping[str, int | None] = {}
+                if source is not None:
+                    try:
+                        role = active_customer_service().api_key_resolver.resolve_role(
+                            service_credential(key)
+                        )
+                        available = source(role, body.window_label, body.dimension, tuple(records))
+                    except (OSError, ValueError):
+                        available = {}
+                for group in groups:
+                    value = available.get(group)
+                    if counts.get(group) is None and type(value) is int and value >= 0:
+                        counts[group] = value
             return active_customer_service().analyze_return_root_cause(
                 records,
                 dimension=body.dimension,
-                fulfilled_by_slice=body.fulfilled_by_slice,
+                fulfilled_by_slice=counts,
                 window_label=body.window_label,
                 min_fulfilled_sample=body.min_fulfilled_sample,
                 observation_mature=body.observation_mature,

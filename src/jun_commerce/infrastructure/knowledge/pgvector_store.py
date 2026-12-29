@@ -73,7 +73,35 @@ class PgVectorHybridKnowledgeStore:
         self.embedding = embedding
         self.reranker: RerankerPort = reranker or DeterministicReranker()
 
-    def upsert_rule(self, rule: KnowledgeRule, vector: Sequence[Decimal]) -> None:
+    def list_rules(self) -> tuple[KnowledgeRule, ...]:
+        rows = self.connection.execute(
+            "SELECT to_jsonb(r) - 'embedding' - 'exact_identifiers' "
+            "FROM knowledge_rules r ORDER BY rule_id",
+            (),
+        ).fetchall()
+        return tuple(_RULE.validate_python(row[0]) for row in rows)
+
+    def get_rule(self, rule_id: str) -> KnowledgeRule | None:
+        row = self.connection.execute(
+            "SELECT to_jsonb(r) - 'embedding' - 'exact_identifiers' "
+            "FROM knowledge_rules r WHERE rule_id=%s",
+            (rule_id,),
+        ).fetchone()
+        return _RULE.validate_python(row[0]) if row else None
+
+    def delete_rule(self, rule_id: str) -> bool:
+        return (
+            self.connection.execute(
+                "DELETE FROM knowledge_rules WHERE rule_id=%s RETURNING rule_id", (rule_id,)
+            ).fetchone()
+            is not None
+        )
+
+    def upsert_rule(self, rule: KnowledgeRule, vector: Sequence[Decimal] | None = None) -> None:
+        if vector is None:
+            if self.embedding is None:
+                raise ValueError("Knowledge embedding required")
+            vector = embed_safe(self.embedding.embed_dense, _document(rule, for_model=True))
         self.connection.execute(
             """INSERT INTO knowledge_rules
             (rule_id,source,section,title,text,version,status,effective_from,effective_to,

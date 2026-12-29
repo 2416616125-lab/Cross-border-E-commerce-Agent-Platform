@@ -56,6 +56,57 @@ ORDER = OrderEconomicRecord(
 
 
 class TestProfitBridge(TestCase):
+    def test_local_cost_is_scoped_to_sales_currency(self):
+        for invalid in (Money(1, "EUR"), usd(-1)):
+            with self.assertRaises(ValueError):
+                replace(ORDER, cogs_local=invalid)
+        local = replace(ORDER, cogs_local=ORDER.cogs_usd, cogs_usd=None)
+        bridge = compute_profit_bridge(local)
+        self.assertEqual(bridge.cogs_converted, ORDER.cogs_usd)
+        self.assertEqual(bridge.cogs_usd, ORDER.cogs_usd)
+        summarize_four_calibers(local, bridge=bridge)
+
+    def test_eur_exact_cost(self):
+        zero = Money(0, "EUR")
+        fx = ExchangeRate.create(3, DAY, "bank", "EUR", "CNY")
+        order = OrderEconomicRecord(
+            "O",
+            "S",
+            "A",
+            DAY,
+            DAY,
+            Money(100, "EUR"),
+            zero,
+            zero,
+            platform_fee=zero,
+            fulfillment_fee=zero,
+            ad_fee=zero,
+            cogs_cny=Money(226, "CNY"),
+            fx_rate=fx,
+        )
+        bridge = compute_profit_bridge(order)
+        self.assertEqual(bridge.fx_metadata.direction, "1 EUR = 3 CNY")
+        self.assertEqual(bridge.exact_cost_cents_ratio, (226, 3))
+        self.assertEqual(bridge.cogs_converted, Money(75, "EUR"))
+        self.assertIsNone(bridge.cogs_usd)
+        self.assertFalse(meets_contribution_rate_threshold(bridge, Decimal("0.25")))
+        other = compute_profit_bridge(replace(order, sku_key="B"))
+        summary = compute_multi_sku_contribution([bridge, other])
+        self.assertEqual(summary.cogs_converted, Money(151, "EUR"))
+        self.assertIsNone(summary.cogs_usd)
+        mixed = compute_multi_sku_contribution([bridge, compute_profit_bridge(ORDER)])
+        self.assertIn("跨币种不可合并", mixed.missing_or_blocked_reason)
+        with self.assertRaises(ValueError):
+            compute_profit_bridge(replace(order, cogs_local=Money(76, "EUR")))
+        future = replace(fx, fx_date=date(2026, 1, 2))
+        stopped = compute_profit_bridge(replace(order, fx_rate=future))
+        self.assertIs(stopped.stop_reason, StopReason.MISSING_FX)
+        direct = ExchangeRate.create("0.25", DAY, "bank", "CNY", "EUR")
+        self.assertEqual(
+            compute_profit_bridge(replace(order, fx_rate=direct)).exact_cost_cents_ratio,
+            (226, 4),
+        )
+
     def test_penetration_rejects_stale_bridge(self):
         bridge = compute_profit_bridge(ORDER)
         for changed in (

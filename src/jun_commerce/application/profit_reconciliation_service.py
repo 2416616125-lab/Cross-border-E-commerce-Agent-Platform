@@ -44,7 +44,11 @@ from jun_commerce.domain.profit_reconciliation import (
     summarize_four_calibers,
     verify_financial_explanation_grounding,
 )
-from jun_commerce.domain.profit_reconciliation.p2_governance import discrepancy_question
+from jun_commerce.domain.profit_reconciliation.p2_governance import (
+    allowed_hypothesis_templates,
+    apply_hypothesis_template_selection,
+    discrepancy_question,
+)
 from jun_commerce.domain.profit_reconciliation.ports import DisputeScopePort
 from jun_commerce.domain.shared import (
     ExchangeRate,
@@ -68,6 +72,7 @@ class ReconciliationReport:
     pending_verification_count: int
     missing_fee_rate_count: int
     fx_rate: ExchangeRate | None = None
+    fx_rates: tuple[ExchangeRate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -79,11 +84,22 @@ class ProfitReconciliationService:
     converter: RateConverter | None = None
     llm: LLMPort | None = None
 
+    def _rate(self, day: date, base: str, quote: str) -> ExchangeRate | None:
+        lookup = getattr(self.fx_repo, "by_pair", None)
+        rate: ExchangeRate | None
+        if callable(lookup):
+            rate = lookup(day, base, quote) or lookup(day, quote, base)
+        else:
+            rate = self.fx_repo.by_date(day)
+        if rate is not None and {rate.base_currency, rate.quote_currency} == {base, quote}:
+            return rate
+        return None
+
     def _bridge(self, record: OrderEconomicRecord) -> ProfitBridgeResult:
         fallback = None
-        if record.cogs_cny is not None and record.fx_rate is None:
-            fallback = self.fx_repo.by_date(record.business_date)
-            # 由利润桥统一校验保存和查询所得汇率的观察日，保留停止原因。
+        currency = record.gross_sales.currency
+        if record.cogs_cny is not None and record.fx_rate is None and currency != "CNY":
+            fallback = self._rate(record.business_date, currency, "CNY")
         return compute_profit_bridge(record, fallback_fx_rate=fallback, converter=self.converter)
 
     def compute_order_profit_bridge(self, order_no: str) -> tuple[ProfitBridgeResult, ...]:
@@ -132,16 +148,21 @@ class ProfitReconciliationService:
             resolution_deadlines=resolution_deadlines,
         )
         currencies = {i.impact_amount.currency for i in items if i.impact_amount is not None}
-        fx = self.fx_repo.by_date(as_of) if currencies == {"USD", "CNY"} else None
-        if fx is not None and fx.fx_date > as_of:
-            fx = None
+        rates = tuple(
+            rate
+            for currency in sorted(currencies - {"USD"})
+            if len(currencies) > 1
+            and (rate := self._rate(as_of, "USD", currency)) is not None
+            and rate.fx_date <= as_of
+        )
         return ReconciliationReport(
             period=period,
             store_id=store_id,
             as_of=as_of,
             matches=matches,
-            discrepancies=rank_discrepancies(items, fx_rate=fx),
-            fx_rate=fx,
+            discrepancies=rank_discrepancies(items, fx_rates=rates),
+            fx_rate=rates[0] if len(rates) == 1 else None,
+            fx_rates=rates,
             row_expansion_count=sum(m.row_expansion_flag for m in matches),
             pending_verification_count=sum(
                 i.status is DiscrepancyStatus.PENDING_VERIFICATION for i in items
@@ -230,7 +251,7 @@ class ProfitReconciliationService:
     ) -> GroundedFinancialExplanation:
         records = self._order_records(order_nos)
         discrepancies: tuple[DiscrepancyItem, ...] = ()
-        fx_rate = None
+        fx_rates: tuple[ExchangeRate, ...] = ()
         if period is not None and store_id is not None and as_of is not None:
             if any(record.store_id != store_id for record in records):
                 raise ValueError("所选订单与对账店铺不一致")
@@ -239,11 +260,14 @@ class ProfitReconciliationService:
             discrepancies = tuple(
                 item for item in report.discrepancies if item.source_order_no in selected
             )
-            fx_rate = report.fx_rate
+            fx_rates = report.fx_rates
         bridges = tuple(self._bridge(r) for r in records)
         bridge = bridges[0] if len(bridges) == 1 else compute_multi_sku_contribution(bridges)
         det = render_deterministic_financial_explanation(
-            bridge=bridge, discrepancies=discrepancies, evidence_refs=evidence_refs, fx_rate=fx_rate
+            bridge=bridge,
+            discrepancies=discrepancies,
+            evidence_refs=evidence_refs,
+            fx_rates=fx_rates,
         )
         from_llm = candidate_text is None
         if candidate_text is None:
@@ -286,57 +310,57 @@ class ProfitReconciliationService:
             subject_id=f"{store_id}:{period}",
             as_of=as_of,
             discrepancies=report.discrepancies,
-            fx_rate=report.fx_rate,
+            fx_rates=report.fx_rates,
             finance_owner=finance_owner,
         )
-        if self.llm is None or not pack.hypotheses:
-            return pack
+        return select_hypotheses(pack, report.discrepancies, self.llm)
 
-        evidence = [
-            {
-                "discrepancy_id": h.discrepancy_id,
-                "impact_amount": asdict(h.impact_amount) if h.impact_amount is not None else None,
-                "difference": asdict(item.difference) if item.difference is not None else None,
-                "evidence_sources": item.evidence_sources,
-                "fee_rate_version": item.fee_rate_version,
-                "discrepancy_status": h.discrepancy_status.value,
-                "next_evidence": h.evidence_checklist,
-                # The display text includes the caller's finance contact. Keep it local.
-                "question": discrepancy_question(item),
-            }
-            for h, item in zip(pack.hypotheses, report.discrepancies, strict=True)
-        ]
-        messages = (
-            LLMMessage(
-                "system",
-                "仅依据所给差异证据按原顺序提出待财务确认的可检验假设和补证据清单，"
-                "禁止推断确定原因、修改数字或执行操作。仅返回 JSON 数组，格式为"
-                '[{"discrepancy_id":"原编号","hypothesis":"待验证假设","evidence_checklist":["证据"]}]',
-            ),
-            LLMMessage("user", json.dumps(evidence, ensure_ascii=False)),
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate selection field")
+    return fields
+
+
+def select_hypotheses(
+    pack: EvidenceBackedHypothesisPack, items: Sequence[DiscrepancyItem], llm: LLMPort | None
+) -> EvidenceBackedHypothesisPack:
+    if llm is None or not pack.hypotheses:
+        return pack
+    evidence = [
+        dict(
+            discrepancy_id=h.discrepancy_id,
+            impact_amount=asdict(h.impact_amount) if h.impact_amount is not None else None,
+            difference=asdict(item.difference) if item.difference is not None else None,
+            evidence_sources=item.evidence_sources,
+            fee_rate_version=item.fee_rate_version,
+            discrepancy_status=h.discrepancy_status.value,
+            next_evidence=h.evidence_checklist,
+            question=discrepancy_question(item),
+            options=[
+                template.selection(h.discrepancy_id)
+                for template in allowed_hypothesis_templates(item)
+            ],
         )
-        try:
-            content = self.llm.complete(messages, temperature=0.0).content
-            rows = json.loads(unwrap_json_fence(content))
-        except Exception:
-            return pack
-        if not isinstance(rows, list) or len(rows) != len(pack.hypotheses):
-            return pack
-
-        proposals = []
-        for row, baseline in zip(rows, pack.hypotheses, strict=True):
-            if not isinstance(row, dict) or row.get("discrepancy_id") != baseline.discrepancy_id:
-                return pack
-            hypothesis = row.get("hypothesis")
-            checklist = row.get("evidence_checklist")
-            if not isinstance(hypothesis, str) or not isinstance(checklist, list) or not checklist:
-                return pack
-            for field in (hypothesis, *checklist):
-                if not isinstance(field, str) or not field.strip():
-                    return pack
-                if sanitize_unverified_causal_claims(field)[1]:
-                    return pack
-            proposals.append(
-                replace(baseline, hypothesis=hypothesis, evidence_checklist=tuple(checklist))
-            )
-        return replace(pack, hypotheses=tuple(proposals))
+        for h, item in zip(pack.hypotheses, items, strict=True)
+    ]
+    messages = (
+        LLMMessage(
+            "system",
+            "按原顺序为每条差异从 options 中原样选择一个对象。"
+            "standard 为常规核对，source 增加原始凭证对应关系核对。仅返回 JSON 数组。",
+        ),
+        LLMMessage("user", json.dumps(evidence, ensure_ascii=False)),
+    )
+    try:
+        content = llm.complete(messages, temperature=0.0).content
+    except Exception:
+        return pack
+    if not isinstance(content, str):
+        return pack
+    try:
+        rows = json.loads(unwrap_json_fence(content), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return pack
+    return apply_hypothesis_template_selection(pack, items, rows)

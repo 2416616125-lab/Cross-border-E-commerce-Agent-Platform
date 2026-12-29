@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from threading import RLock
 
 from jun_commerce.domain.service_compliance import (
     EmbeddingPort,
@@ -195,28 +196,50 @@ class LocalHybridKnowledgeStore:
     ) -> None:
         self.embedding = embedding or LexicalBgeM3StubEmbedding()
         self.reranker = reranker or DeterministicReranker()
+        self._lock = RLock()
         self._rules: dict[str, KnowledgeRule] = {}
         self._vectors: dict[str, Mapping[str, Decimal]] = {}
         for rule in rules:
             self.add(rule)
 
     def add(self, rule: KnowledgeRule) -> None:
-        if rule.rule_id in self._rules:
-            raise ValueError("重复 rule_id")
-        self._vectors[rule.rule_id] = embed_safe(
-            self.embedding.embed, _document(rule, for_model=True)
-        )
-        self._rules[rule.rule_id] = rule
+        with self._lock:
+            if rule.rule_id in self._rules:
+                raise ValueError("重复 rule_id")
+            self.upsert_rule(rule)
+
+    def list_rules(self) -> tuple[KnowledgeRule, ...]:
+        with self._lock:
+            return tuple(self._rules[key] for key in sorted(self._rules))
+
+    def get_rule(self, rule_id: str) -> KnowledgeRule | None:
+        with self._lock:
+            return self._rules.get(rule_id)
+
+    def upsert_rule(self, rule: KnowledgeRule, vector: Mapping[str, Decimal] | None = None) -> None:
+        if vector is None:
+            vector = embed_safe(self.embedding.embed, _document(rule, for_model=True))
+        with self._lock:
+            self._vectors[rule.rule_id] = dict(vector)
+            self._rules[rule.rule_id] = rule
+
+    def delete_rule(self, rule_id: str) -> bool:
+        with self._lock:
+            self._vectors.pop(rule_id, None)
+            return self._rules.pop(rule_id, None) is not None
 
     def search(self, query: SearchQuery, *, actor_role: Role) -> RetrievalTrace:
+        with self._lock:
+            rules = self._rules.copy()
+            vectors = self._vectors.copy()
         query = sanitize_search_query(query)
-        exact = _rank({key: _exact_count(query, rule) for key, rule in self._rules.items()})
+        exact = _rank({key: _exact_count(query, rule) for key, rule in rules.items()})
         vector = embed_safe(self.embedding.embed, query.semantic_query)
         zero = Decimal(0)
         semantic = _rank(
             {
                 key: sum((weight * doc.get(word, zero) for word, weight in vector.items()), zero)
-                for key, doc in self._vectors.items()
+                for key, doc in vectors.items()
             }
         )
         scores: dict[str, Decimal] = {}
@@ -224,7 +247,7 @@ class LocalHybridKnowledgeStore:
             for rank, key in enumerate(channel, 1):
                 scores[key] = scores.get(key, zero) + Decimal(1) / Decimal(60 + rank)
         accepted, rejected = filter_applicable_rules(
-            [self._rules[key] for key in _rank(scores)],
+            [rules[key] for key in _rank(scores)],
             as_of=query.as_of,
             actor_role=actor_role,
             region=query.region,
@@ -235,7 +258,7 @@ class LocalHybridKnowledgeStore:
         related, _ = filter_applicable_rules(
             [
                 r
-                for key, r in self._rules.items()
+                for key, r in rules.items()
                 if key not in scores and r.title.strip().casefold() in topics
             ],
             as_of=query.as_of,

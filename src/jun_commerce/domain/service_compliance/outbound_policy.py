@@ -21,6 +21,18 @@ _STATUS = frozenset(term for action in REFUND_PHRASES for term in refund_terms(a
 # 仅允许完整的申请条件、限制及字段释义。数值槽使用已核验条款中的原值和单位。
 _RETURN_TERMS = {
     "允许退货",
+    "支持退货",
+    "支持换货",
+    "支持退换货",
+    "质量问题支持退换",
+    "质量问题支持退换货",
+    "保修期内可联系售后处理",
+    "质保期内可联系售后处理",
+    "物流信息以承运商更新为准",
+    "配送时间以物流信息为准",
+    "接口不兼容时请核对型号与协议",
+    "无法开机可联系售后",
+    "接口不兼容时请核对型号与协议，无法开机可联系售后",
     "禁止退货",
     "退货需审核",
     "退货无需审核",
@@ -32,7 +44,7 @@ _RETURN_TERMS = {
 _APPLICATION = {
     f"{permission}申请{action}，{condition}"
     for permission in ("允许", "可")
-    for action in ("退货", "退款", "退货退款")
+    for action in ("退货", "退款", "退货退款", "换货", "退换货", "保修", "质保")
     for condition in ("需审核", "需审核后处理", "需人工审核", "仅限未拆封商品")
 }
 _PAYMENT = UNSUPPORTED_PAYMENT_POLICIES | {
@@ -41,12 +53,16 @@ _PAYMENT = UNSUPPORTED_PAYMENT_POLICIES | {
 }
 _CODE = re.compile(r"[A-Z0-9][A-Z0-9._-]{0,63}")
 _PRODUCT = re.compile(
-    r"(?:无线|蓝牙|有线|快充|USB-C )?(?:耳机|充电器|手机|数据线|电源|适配器|衣服|衬衫|连衣裙|T恤)"
+    r"(?:无线|蓝牙|有线|快充|USB-C |智能|便携|机械|运动|防水|男士|女士|双肩|手机){0,3}"
+    r"(?:耳机|充电器|手机|数据线|电源|适配器|衣服|衬衫|连衣裙|T恤|音箱|键盘|鼠标|手表|"
+    r"灯具|台灯|包包|背包|鞋|外套|裤子|支架|保护壳|配件|充电宝|平板电脑|笔记本电脑)"
 )
+_TOPIC = "支付|交易|退货|退款|换货|保修|质保|物流|配送|尺码|售后|合规|隐私|兼容性"
 _SOURCE = re.compile(
-    r"(?:(?:平台|售后|客服|退货|退款|支付)?(?:手册|细则|政策|规则|指南)|manual|policy|[A-Z]\d+)"
+    rf"(?:平台|客服|商品|产品|跨境电商)?(?:{_TOPIC})?"
+    r"(?:手册|细则|政策|规则|指南|规范|标准|条款|公告|说明|FAQ|SOP)|manual|policy|[A-Z]\d+"
 )
-_SECTION = re.compile(r"§?\d+(?:\.\d+)*|支付|交易|退货|退款")
+_SECTION = re.compile(rf"§?\d+(?:\.\d+)*|第[一二三四五六七八九十\d]+[章节条款]|{_TOPIC}")
 
 
 def order_field_allowed(key: str, value: str) -> bool:

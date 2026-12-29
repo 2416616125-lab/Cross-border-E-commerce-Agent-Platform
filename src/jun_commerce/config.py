@@ -95,6 +95,7 @@ class Settings(AccountSettings):
     data_lab_api_key: SecretStr | None = None
 
     service_api_key: SecretStr | None = None
+    service_admin_api_key: SecretStr | None = None
     service_store_name: str | None = None
     service_knowledge_mode: Literal["golden", "pgvector"] = "golden"
     embedding_api_base_url: str | None = None

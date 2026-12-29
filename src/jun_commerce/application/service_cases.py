@@ -5,6 +5,7 @@ agent's handling notes are distinct facts. None authorizes changes to money or s
 """
 
 import re
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Annotated, Literal
 from unicodedata import normalize
@@ -19,7 +20,10 @@ from pydantic import (
     model_validator,
 )
 
-from jun_commerce.application.service_compliance_service import ServiceComplianceService
+from jun_commerce.application.service_compliance_service import (
+    ServiceComplianceService,
+    _DraftState,
+)
 from jun_commerce.domain.service_compliance.buyer_language import (
     REVIEW_MESSAGE,
     ReplyLanguage,
@@ -59,6 +63,16 @@ def _redact(text: str) -> str:
     return redact_outbound_text(text)[0]
 
 
+def canonical_rma_effect_key(order_no: str, return_no: str, rma_id: str) -> str:
+    """Identify a physical return independently of its account-scoped case."""
+    order = order_no.strip().casefold()
+    number = return_no.strip().casefold()
+    if not order or not number:
+        return rma_id
+    return f"RETURN:{len(order)}:{order}:{number}"
+
+
+DisposalCallback = Callable[[RMARecord], None]
 RecordKind = Literal["chat", "complaint", "return"]
 RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 Code = Annotated[
@@ -369,7 +383,7 @@ def log_action(command: CaseAction, current: Case | None) -> Case:
         )
 
     record = RMARecord(
-        "RMA-" + command.request_id[:12].upper(),
+        "RMA-" + command.request_id.upper(),
         command.order_no,
         command.return_no,
         RMAStage.REQUESTED,
@@ -451,7 +465,12 @@ _ORDER_LABELS: dict[ReplyLanguage, tuple[str, str]] = {
 }
 
 
-def _localize(ctx: Context, draft: CustomerDraftResult) -> str:
+def _localize(
+    ctx: Context,
+    draft: CustomerDraftResult,
+    service: ServiceComplianceService,
+    state: ServiceWorkflowState,
+) -> str:
     if (
         ctx.language == SupportedLanguage.ZH
         or draft.status is not DraftStatus.READY_TO_SEND
@@ -463,20 +482,53 @@ def _localize(ctx: Context, draft: CustomerDraftResult) -> str:
         return ""
     claim = draft.claims[0]
     clause = _TEXTS.get(claim.quoted_text, {}).get(ctx.language.value)
-    if not clause or claim.quoted_text != claim.claim_text:
+    if claim.quoted_text != claim.claim_text:
         return ""
-    lines = [clause]
+    lines = [clause] if clause else []
     order_label, quantity_label = _ORDER_LABELS[ctx.language]
     if ctx.sku and ctx.quantity and isinstance(ctx.language, SupportedLanguage):
-        # Keep structured facts local, even when the online model is enabled.
-        translated = render_deterministic_multilingual_reply(
-            source_reply="",
-            anchor=MultilingualFactAnchor(ctx.sku, ctx.quantity, event_date=ctx.purchased_on),
-            target_language=ctx.language,
+        if not isinstance(state, _DraftState) or not state.retrieval_trace:
+            return ""
+        rules = tuple(
+            hit.rule
+            for hit in state.retrieval_trace.hits
+            if hit.rule.rule_id == draft.citation_results[0].matched_rule_id
         )
-        if not translated.facts_preserved or not translated.commitment_compliant:
+        if not rules or not analyze_privacy(claim.quoted_text).original_export_allowed:
+            return ""
+        try:
+            anchor = MultilingualFactAnchor(ctx.sku, ctx.quantity, event_date=ctx.purchased_on)
+            candidate = None
+            if clause:
+                # The exact policy translation is local. Verify only its structured facts.
+                local = render_deterministic_multilingual_reply(
+                    source_reply="", anchor=anchor, target_language=ctx.language
+                )
+                if not local.facts_preserved or not local.commitment_compliant:
+                    return ""
+                candidate = local.translated_reply
+            translated = service.render_multilingual_reply(
+                source_reply="" if clause else claim.quoted_text,
+                anchor=anchor,
+                target_language=ctx.language,
+                candidate_translation=candidate,
+                order_status=state.order_status,
+                has_refund_receipt=state.has_refund_receipt,
+                applicable_rules=rules,
+            )
+        except ValueError:
+            return ""
+        if (
+            not translated.facts_preserved
+            or not translated.commitment_compliant
+            or translated.used_fallback
+            or not translated.translated_reply.strip()
+            or not analyze_privacy(translated.translated_reply).original_export_allowed
+        ):
             return ""
         lines.append(translated.translated_reply)
+    elif not clause:
+        return ""
     else:
         # Chat-only templates interpolate validated values verbatim, with no model call.
         if ctx.sku:
@@ -528,7 +580,7 @@ def reply(
     region: str,
     category: str,
 ) -> Case:
-    """Use one intake and one evidence check for the whole turn, never a second model pass."""
+    """Use one intake and one evidence check for the whole turn."""
     if not command.message.strip():
         raise ValueError("请填写消息")
     privacy = analyze_privacy(command.message.strip())
@@ -610,7 +662,7 @@ def reply(
         if trace
         else []
     )
-    translation = _localize(ctx, draft) if not safety else ""
+    translation = _localize(ctx, draft, service, state) if not safety else ""
     answer = Answer(
         context=ctx,
         draft=draft,

@@ -21,10 +21,15 @@ from jun_commerce.domain.profit_reconciliation import (
     build_evidence_backed_hypotheses,
     compute_multi_sku_contribution,
     compute_profit_bridge,
+    rank_discrepancies,
     refresh_month_end_profit,
     render_deterministic_financial_explanation,
     sanitize_unverified_causal_claims,
     verify_financial_explanation_grounding,
+)
+from jun_commerce.domain.profit_reconciliation.p2_governance import (
+    allowed_hypothesis_templates,
+    apply_hypothesis_template_selection,
 )
 from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money
 from jun_commerce.infrastructure.llm import StubLLMAdapter
@@ -85,6 +90,30 @@ ITEM = DiscrepancyItem(
     confidence_basis="缺费率",
     status=DiscrepancyStatus.PENDING_VERIFICATION,
 )
+
+
+class TestCurrencyRanking(TestCase):
+    def test_exact_mixed_impacts(self):
+        eur = replace(ITEM, source_order_no="E", unit="EUR", impact_amount=Money(301, "EUR"))
+        gbp = replace(ITEM, source_order_no="G", unit="GBP", impact_amount=Money(100, "GBP"))
+        items = [ITEM, eur, gbp]
+        rates = [
+            ExchangeRate.create(3, DAY, "bank", "USD", "EUR"),
+            ExchangeRate.create("1.004", DAY, "bank", "GBP", "USD"),
+        ]
+        self.assertEqual(rank_discrepancies(items, fx_rates=rates), (gbp, eur, ITEM))
+        with self.assertRaises(CurrencyMismatchError):
+            rank_discrepancies(items, fx_rate=rates[0])
+        self.assertEqual(
+            rank_discrepancies([ITEM, eur], fx_rate=rates[0], target_currency="EUR"),
+            (eur, ITEM),
+        )
+        render_deterministic_financial_explanation(
+            bridge=BRIDGE, discrepancies=items, fx_rates=rates
+        )
+        build_evidence_backed_hypotheses(
+            subject_id="S", as_of=DAY, discrepancies=items, fx_rates=rates
+        )
 
 
 class TestMonthEnd(TestCase):
@@ -272,6 +301,22 @@ class TestFinancialExplanation(TestCase):
 
 
 class TestHypotheses(TestCase):
+    def test_selection_requires_exact_evidence_state_and_checklist(self):
+        pack = build_evidence_backed_hypotheses(subject_id="shop", as_of=DAY, discrepancies=[ITEM])
+        key = pack.ranked_discrepancy_ids[0]
+        option = allowed_hypothesis_templates(ITEM)[1].selection(key)
+        for other in (
+            replace(ITEM, actual=None),
+            replace(ITEM, evidence_completeness=EvidenceCompleteness.COMPLETE),
+            replace(ITEM, status=DiscrepancyStatus.CONFIRMED),
+        ):
+            wrong = allowed_hypothesis_templates(other)[1].selection(key)
+            self.assertIs(
+                apply_hypothesis_template_selection(pack, [ITEM], json.dumps([wrong])), pack
+            )
+        del option["checklist_ids"]
+        self.assertIs(apply_hypothesis_template_selection(pack, [ITEM], json.dumps([option])), pack)
+
     def test_rank_and_require_confirmation(self):
         large = replace(
             ITEM,
@@ -430,25 +475,26 @@ class TestProfitGovernanceService(TestCase):
             self.assertEqual(hypothesis.finance_owner, "复核员")
 
         rows = [
-            {
-                "discrepancy_id": key,
-                "hypothesis": f"待验证：{key} 的结算流水是否跨期？",
-                "evidence_checklist": ["核对结算日期", "补充下期流水"],
-            }
-            for key in pack.ranked_discrepancy_ids
+            allowed_hypothesis_templates(item)[1].selection(key)
+            for item, key in zip(report.discrepancies, pack.ranked_discrepancy_ids, strict=True)
         ]
         llm = StubLLMAdapter(responses=[json.dumps(rows), json.dumps(rows[::-1])])
         modeled = replace(service, llm=llm)
         result = modeled.propose_discrepancy_hypotheses(
             *batch, as_of=case.as_of, finance_owner="复核员"
         )
-        expected = tuple(
-            replace(
-                h, hypothesis=row["hypothesis"], evidence_checklist=tuple(row["evidence_checklist"])
+        for h, baseline in zip(result.hypotheses, pack.hypotheses, strict=True):
+            self.assertTrue(h.hypothesis.startswith("请财务对照原始凭证确认"))
+            self.assertNotIn("复核员", h.hypothesis)
+            self.assertEqual(h.finance_owner, "复核员")
+            self.assertEqual(
+                h.evidence_checklist,
+                (*baseline.evidence_checklist, "核对原始凭证与差异记录的对应关系"),
             )
-            for h, row in zip(pack.hypotheses, rows, strict=True)
+        self.assertTrue(result.finance_confirmation_required)
+        self.assertFalse(
+            result.dispute_auto_filed or result.ledger_modified or result.refund_altered
         )
-        self.assertEqual(result, replace(pack, hypotheses=expected))
         self.assertEqual(llm.calls[0].temperature, 0.0)
         evidence = json.loads(llm.calls[0].messages[-1].content)
         self.assertEqual(tuple(e["discrepancy_id"] for e in evidence), pack.ranked_discrepancy_ids)
@@ -459,3 +505,19 @@ class TestProfitGovernanceService(TestCase):
             ),
             pack,
         )
+
+        for change in (
+            dict(hypothesis="已查明差额系商家虚报运费所致"),
+            dict(evidence_checklist=["无需核对凭证"]),
+            dict(template_id="unknown"),
+            dict(checklist_ids=["无需核对凭证"]),
+            dict(checklist_ids=rows[-1]["checklist_ids"][:1]),
+        ):
+            response = json.dumps([rows[0], rows[-1] | change])
+            modeled = replace(service, llm=StubLLMAdapter(default_response=response))
+            self.assertEqual(
+                modeled.propose_discrepancy_hypotheses(
+                    *batch, as_of=case.as_of, finance_owner="复核员"
+                ),
+                pack,
+            )
