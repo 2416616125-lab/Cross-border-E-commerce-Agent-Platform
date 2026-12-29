@@ -29,6 +29,7 @@ from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.service_compliance.prompts import build_query_rewrite_system_prompt
 from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
+from jun_commerce.domain.shared.text import unwrap_json_fence
 
 from .redaction import clean, embed_safe, rerank_safe, sanitize_search_query
 
@@ -151,8 +152,8 @@ class LLMQueryRewriter:
         )
         try:
             content = self.llm.complete(messages, temperature=0.0).content.strip()
-            if content.startswith(("{", "[", '"')):
-                payload = json.loads(content)
+            if content.startswith(("{", "[", '"', "```")):
+                payload = json.loads(unwrap_json_fence(content))
                 content = (
                     payload.get("semantic_query", "") if isinstance(payload, dict) else payload
                 )

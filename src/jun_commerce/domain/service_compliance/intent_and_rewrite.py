@@ -63,34 +63,52 @@ def parse_service_intent_rule_based(raw_text: str) -> ParsedServiceIntent:
         if separator and key in ("order_no", "model", "region", "category"):
             fields[key] = value
     text = raw_text.casefold()
+    # ASCII boundaries allow adjacent Chinese text without matching "rma" in "information".
     options = (
-        (ServiceIntent.SAFETY_TRIAGE, ("安全", "safety")),
-        (ServiceIntent.RMA_RETURN_RATE, ("退货率", "退货", "rma", "return rate")),
-        (ServiceIntent.DRAFT_VERIFICATION, ("草稿", "引用", "承诺", "draft")),
-        (ServiceIntent.POLICY_SEARCH, ("规则", "政策", "条款", "policy", "br-")),
-        (ServiceIntent.COMPLAINT, ("投诉", "赔偿", "compensation")),
-        (ServiceIntent.AFTER_SALES, ("退款", "refund", "返金", "erstattung")),
-        (ServiceIntent.LOGISTICS, ("物流", "发货", "shipping")),
-        (ServiceIntent.ORDER, ("订单", "order")),
+        (ServiceIntent.SAFETY_TRIAGE, r"安全|safety"),
+        (ServiceIntent.RMA_RETURN_RATE, r"退货率|\brma(?![a-z])|\breturn\s+rates?\b"),
+        (ServiceIntent.DRAFT_VERIFICATION, r"草稿|引用|承诺|\bdrafts?\b"),
+        (ServiceIntent.POLICY_SEARCH, r"规则|政策|条款|\bpolic(?:y|ies)\b|\bbr-"),
+        (ServiceIntent.RMA_RETURN_RATE, r"退货"),
+        (ServiceIntent.COMPLAINT, r"投诉|赔偿|\bcompensation\b"),
+        (ServiceIntent.AFTER_SALES, r"退款|返金|erstattung|\brefund(?:s|ed|ing)?\b"),
+        (ServiceIntent.LOGISTICS, r"物流|发货|\bshipping\b"),
+        (ServiceIntent.ORDER, r"订单|\border(?:s|_no)?\b"),
     )
     fields["intent"] = next(
-        (i.value for i, keys in options if any(k in text for k in keys)),
+        (i.value for i, pattern in options if re.search(pattern, text, re.ASCII)),
         ServiceIntent.GENERAL_SERVICE.value,
     )
     hints = (
         (
             ServiceTopic.REFUND_PROGRESS,
-            ("退款进度", "退款到账", "refund status", "返金状況", "erstattungsstatus"),
+            r"退款进度|退款到账|退款到哪|退款什么时候|什么时候.*退款|\brefund\s+status\b"
+            r"|\b(?:when|where|not received|haven['’]t received|waiting for)\b.{0,50}\brefund\b"
+            r"|\brefund\b.{0,40}\b(?:pending|progress|arrive|issued|received|processed|when)\b"
+            r"|退款.{0,12}(?:没到|未到|还没|处理中|处理到|还要多久)"
+            r"|返金(?:状況|はいつ|の進捗|されていない)|いつ.{0,16}返金|erstattungsstatus"
+            r"|(?:wann|wo|status).{0,48}erstattung|erstattung.{0,24}(?:erhalten|status)"
+            r"|(?:cuándo|dónde|estado|quando|onde|status).{0,48}reembolso"
+            r"|(?:quand|où|statut).{0,48}remboursement|(?:quando|stato).{0,48}rimborso"
+            r"|환불.{0,20}(?:언제|상태|진행)|언제.{0,20}환불",
         ),
         (
             ServiceTopic.REFUND_AMOUNT,
-            ("退款金额", "退了多少", "refund amount", "返金額", "erstattungsbetrag"),
+            r"退款金额|退了多少|\brefund\s+amount\b|how much.{0,40}refund|返金額"
+            r"|erstattungsbetrag|wie viel.{0,40}erstatt|montant.{0,20}remboursement"
+            r"|(?:importe|valor).{0,20}reembolso|importo.{0,20}rimborso|환불 금액",
         ),
-        (ServiceTopic.COMPENSATION_REQUEST, ("赔偿", "赔付", "compensation")),
-        (ServiceTopic.REFUND_APPLICATION, ("申请退款", "request a refund")),
-        (ServiceTopic.RETURN_POLICY, ("退货政策", "return policy")),
+        (
+            ServiceTopic.COMPENSATION_REQUEST,
+            r"赔偿|赔付|\bcompensation\b|entschädigung|賠償|補償"
+            r"|compensación|indemnisation|risarcimento|compensação|보상",
+        ),
+        (ServiceTopic.REFUND_APPLICATION, r"申请退款|\brequest\s+a\s+refund\b"),
+        (ServiceTopic.RETURN_POLICY, r"退货政策|\breturn\s+polic(?:y|ies)\b"),
     )
-    fields["secondary_intents"] = [t.value for t, keys in hints if any(k in text for k in keys)]
+    fields["secondary_intents"] = [
+        t.value for t, pattern in hints if re.search(pattern, text, re.ASCII)
+    ]
     return replace(coerce_service_intent(fields, raw_text), used_fallback=True)
 
 

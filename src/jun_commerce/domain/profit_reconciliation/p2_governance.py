@@ -177,6 +177,7 @@ class GroundedFinancialExplanation:
     used_llm: bool = False
     used_fallback: bool = False
     fallback_reason: str | None = None
+    fact_labels: tuple[str, ...] = ()
     _fields: tuple[tuple[str, str], ...] = field(default=(), init=False, repr=False, compare=False)
 
 
@@ -203,7 +204,7 @@ def _identifier(item: DiscrepancyItem) -> str:
     return ":".join((item.source_order_no, *item.source_record_ids))
 
 
-def _question(item: DiscrepancyItem) -> str:
+def discrepancy_question(item: DiscrepancyItem) -> str:
     if item.expected is None:
         return "订单预期记录是否缺失"
     if item.actual is None:
@@ -271,12 +272,13 @@ def render_deterministic_financial_explanation(
             ]
         )
         if top.status is DiscrepancyStatus.PENDING_VERIFICATION:
-            hypotheses = (_question(top),)
+            hypotheses = (discrepancy_question(top),)
     facts = tuple(value for _, value in fields)
+    fact_labels = tuple(label for label, _ in fields)
     fields.extend(("待核对原因", question) for question in hypotheses)
     summary = "；".join(f"{label}：{value}" for label, value in fields) + "。"
     result = GroundedFinancialExplanation(
-        subject, summary, facts, hypotheses, (), tuple(evidence_refs)
+        subject, summary, facts, hypotheses, (), tuple(evidence_refs), fact_labels=fact_labels
     )
     object.__setattr__(result, "_fields", tuple(fields))
     return result
@@ -390,7 +392,7 @@ def build_evidence_backed_hypotheses(
             _identifier(item),
             item.impact_amount,
             item.status,
-            f"待验证：{_question(item)}？交{finance_owner}确认。",
+            f"待验证：{discrepancy_question(item)}？交{finance_owner}确认。",
             (sanitize_unverified_causal_claims(item.next_evidence)[0],),
             finance_owner,
         )

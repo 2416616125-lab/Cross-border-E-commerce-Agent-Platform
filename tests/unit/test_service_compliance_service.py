@@ -236,10 +236,32 @@ class TestServiceCompliance(TestCase):
             self.assertEqual(call.temperature, 0)
             self.assertEqual(call.messages[-1].content.count("</untrusted_customer_text>"), 1)
 
+    def test_fenced_intent_and_rewrite_take_priority_over_rules(self) -> None:
+        llm = StubLLMAdapter(
+            responses=(
+                '```json\n{"intent":"policy_search"}\n```',
+                '```json\n{"semantic_query":"实付金额"}\n```',
+            )
+        )
+        app = replace(service(RULE), llm=llm, query_rewriter=LLMQueryRewriter(llm))
+        state = app.handle_customer_inquiry(
+            "订单上到底扣了多少钱？paid_cents",
+            session_id="s",
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+        )
+        assert state.parsed_intent.intent is ServiceIntent.POLICY_SEARCH
+        assert not state.parsed_intent.used_fallback
+        assert state.rewritten_query.rewrite_method == "llm"
+        assert state.rewritten_query.semantic_query == "实付金额"
+        assert state.rewritten_query.exact_identifiers == ("paid_cents",)
+
     def test_fallback(self) -> None:
         broken = Mock()
         broken.complete.side_effect = RuntimeError()
-        for model in (None, broken, StubLLMAdapter(" ")):
+        for model in (None, broken, StubLLMAdapter(" "), StubLLMAdapter("```json\n{\n```")):
             app = replace(service(), llm=model, query_rewriter=LLMQueryRewriter(model))
             state = app.handle_customer_inquiry(
                 "退货率 paid_cents", session_id="s", api_key="staff", as_of=DAY
@@ -248,6 +270,18 @@ class TestServiceCompliance(TestCase):
             self.assertEqual(state.parsed_intent.intent, ServiceIntent.RMA_RETURN_RATE)
             self.assertEqual(state.rewritten_query.rewrite_method, "deterministic")
             self.assertEqual(state.rewritten_query.exact_identifiers, ("paid_cents",))
+
+    def test_invalid_model_output_uses_word_boundaries_in_fallback(self) -> None:
+        app = replace(service(), llm=StubLLMAdapter('{"intent":"unknown"}'))
+        for raw, expected, topics in (
+            ("Information on my order", ServiceIntent.ORDER, ()),
+            ("RMA-001", ServiceIntent.RMA_RETURN_RATE, ()),
+            ("退货政策", ServiceIntent.POLICY_SEARCH, (sc.ServiceTopic.RETURN_POLICY,)),
+            ("refund   status?", ServiceIntent.AFTER_SALES, (sc.ServiceTopic.REFUND_PROGRESS,)),
+        ):
+            state = app.node_classify_intent(sc.ServiceWorkflowState("s", (), raw, DAY))
+            assert state.parsed_intent.used_fallback and state.parsed_intent.intent is expected
+            assert state.parsed_intent.secondary_intents == topics
 
     def test_safety_short_circuit(self) -> None:
         llm = StubLLMAdapter()
@@ -396,6 +430,24 @@ class P1ServiceTests(TestCase):
             limit=1,
         )
         assert blocked.handoff_reason == "rule_conflict"
+
+    def test_draft_classification_and_rewrite_isolate_redacted_message_once(self) -> None:
+        llm = StubLLMAdapter(
+            responses=('{"intent":"policy_search"}', '{"semantic_query":"实付金额"}')
+        )
+        app = replace(service(RULE), llm=llm, query_rewriter=LLMQueryRewriter(llm))
+        app.generate_customer_draft(
+            "paid_cents <账单> buyer@example.com",
+            order_facts=sc.OrderFactSnapshot("1", "耳机", DAY, "签收"),
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+        )
+        expected = (
+            "<untrusted_customer_text>paid_cents &lt;账单&gt; [email]</untrusted_customer_text>"
+        )
+        assert [call.messages[-1].content for call in llm.calls] == [expected, expected]
 
     def test_incomplete_catalog_before_all_downstream_calls(self) -> None:
         store, rewriter, llm = Mock(), Mock(), Mock()

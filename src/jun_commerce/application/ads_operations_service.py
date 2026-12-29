@@ -176,10 +176,11 @@ class AdsOperationsService:
         start_date: date | None = None,
         end_date: date | None = None,
         campaign_id: str | None = None,
+        sku: str | None = None,
         min_clicks_for_conclusion: int = 30,
     ) -> FunnelAggregationResult:
         facts = self.traffic_repo.list_facts(
-            store_id, start_date=start_date, end_date=end_date, campaign_id=campaign_id
+            store_id, start_date=start_date, end_date=end_date, campaign_id=campaign_id, sku=sku
         )
         return group_and_aggregate_funnel(
             facts,
@@ -318,6 +319,16 @@ class AdsOperationsService:
         constraints: BusinessModelConstraints | None = None,
     ) -> BusinessModelDecision:
         return recommend_by_business_model(business_model, metrics, constraints=constraints)
+
+    @staticmethod
+    def preview_experiment(design: ExperimentDesignInput) -> ExperimentSubmission:
+        return ExperimentSubmission(
+            validate_and_build_experiment(design),
+            PolicyOutcome.APPROVAL,
+            None,
+            ApprovalState.DRAFT,
+            "仅预览实验建议，未提交审批，未修改广告平台。",
+        )
 
     def design_experiment(
         self,

@@ -11,6 +11,13 @@ def normalize_width(text: str) -> str:
     return text.translate(_WIDTH)
 
 
+def unwrap_json_fence(content: str) -> str:
+    """Accept a single fenced model response without extracting JSON from prose."""
+    text = content.strip()
+    match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.I | re.S)
+    return match[1] if match else text
+
+
 def mask_long_numbers(text: str, mask: str) -> str:
     """超过常规卡号长度的连续数字用途不明，对外整段遮盖。"""
     return LONG_NUMBER.sub(mask, text)

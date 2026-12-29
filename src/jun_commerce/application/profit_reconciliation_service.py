@@ -44,6 +44,7 @@ from jun_commerce.domain.profit_reconciliation import (
     summarize_four_calibers,
     verify_financial_explanation_grounding,
 )
+from jun_commerce.domain.profit_reconciliation.p2_governance import discrepancy_question
 from jun_commerce.domain.profit_reconciliation.ports import DisputeScopePort
 from jun_commerce.domain.shared import (
     ExchangeRate,
@@ -53,6 +54,7 @@ from jun_commerce.domain.shared import (
     RateConverter,
     StopReason,
 )
+from jun_commerce.domain.shared.text import unwrap_json_fence
 
 
 @dataclass(frozen=True)
@@ -86,6 +88,24 @@ class ProfitReconciliationService:
 
     def compute_order_profit_bridge(self, order_no: str) -> tuple[ProfitBridgeResult, ...]:
         return tuple(self._bridge(r) for r in self.order_repo.by_order_no(order_no))
+
+    def sku_profit_bridges(
+        self, *, store_id: str, period: str, sku_key: str
+    ) -> tuple[tuple[ProfitBridgeResult, tuple[CaliberSummary, ...]], ...]:
+        rows = []
+        for record in self.order_repo.by_period(period, store_id):
+            if record.sku_key != sku_key:
+                continue
+            bridge = self._bridge(record)
+            rows.append((bridge, summarize_four_calibers(record, bridge=bridge)))
+        return tuple(rows)
+
+    def preview_profit_bridge(
+        self, record: OrderEconomicRecord
+    ) -> tuple[ProfitBridgeResult, tuple[CaliberSummary, ...]]:
+        # Do not substitute a repository rate or another order with the same ID.
+        bridge = compute_profit_bridge(record, converter=self.converter)
+        return bridge, summarize_four_calibers(record, bridge=bridge)
 
     def summarize_order_calibers(self, order_no: str) -> tuple[tuple[CaliberSummary, ...], ...]:
         return tuple(
@@ -281,7 +301,8 @@ class ProfitReconciliationService:
                 "fee_rate_version": item.fee_rate_version,
                 "discrepancy_status": h.discrepancy_status.value,
                 "next_evidence": h.evidence_checklist,
-                "question": h.hypothesis,
+                # The display text includes the caller's finance contact. Keep it local.
+                "question": discrepancy_question(item),
             }
             for h, item in zip(pack.hypotheses, report.discrepancies, strict=True)
         ]
@@ -296,11 +317,8 @@ class ProfitReconciliationService:
         )
         try:
             content = self.llm.complete(messages, temperature=0.0).content
+            rows = json.loads(unwrap_json_fence(content))
         except Exception:
-            return pack
-        try:
-            rows = json.loads(content)
-        except (ValueError, TypeError, RecursionError):
             return pack
         if not isinstance(rows, list) or len(rows) != len(pack.hypotheses):
             return pack

@@ -22,14 +22,28 @@ services:
       context: ${DOCKER_BUILD_CONTEXT:-/tmp/jun-commerce-docker-context}
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
+      - "127.0.0.1:${WEB_PORT:-8501}:8501"
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       DATABASE_URL: "postgresql://${POSTGRES_USER:-jun_commerce}:${POSTGRES_PASSWORD:-jun_commerce_dev}@postgres:5432/${POSTGRES_DB:-jun_commerce}"
-      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+      LLM_PROVIDER: ${LLM_PROVIDER:-deepseek}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      DEEPSEEK_BASE_URL: ${DEEPSEEK_BASE_URL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       ERP_MODE: ${ERP_MODE:-stub}
+      RESEARCH_DATA_MODE: http
+      RESEARCH_MAX_PAID_REQUESTS: ${RESEARCH_MAX_PAID_REQUESTS:-}
+      JUN_COMMERCE_PROCUREMENT_DB: /home/juncommerce/operations/procurement/plans.sqlite3
+      JUN_COMMERCE_SERVICE_DIR: /home/juncommerce/operations/service
+      JUN_COMMERCE_OPERATIONS_DB: /home/juncommerce/operations/reporting/work.sqlite3
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - operations:/home/juncommerce/operations
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
       interval: 5s
@@ -41,11 +55,23 @@ services:
     build:
       context: ${DOCKER_BUILD_CONTEXT:-/tmp/jun-commerce-docker-context}
     command: streamlit run src/jun_commerce/interfaces/web/app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
-    ports:
-      - "127.0.0.1:${WEB_PORT:-8501}:8501"
+    # Match the native widgets to .streamlit/config.toml without copying local dotfiles.
+    environment:
+      JUN_COMMERCE_HISTORY_DIR: /home/juncommerce/research
+      STREAMLIT_THEME_BASE: light
+      STREAMLIT_THEME_PRIMARY_COLOR: "#1677ff"
+      STREAMLIT_THEME_SECONDARY_BACKGROUND_COLOR: "#f4f6fa"
+      STREAMLIT_THEME_TEXT_COLOR: "#343d4b"
+      STREAMLIT_THEME_BORDER_COLOR: "#e3e7ee"
+    volumes:
+      - research_history:/home/juncommerce/research
+    # Share loopback so credentials and online research stay on the local API transport.
+    network_mode: "service:api"
     depends_on:
       api:
         condition: service_healthy
 
 volumes:
   postgres_data:
+  research_history:
+  operations:

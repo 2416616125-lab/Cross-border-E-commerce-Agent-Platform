@@ -623,7 +623,8 @@
         "category": "3C",
         "allowed_roles": [
           "cs_agent",
-          "admin"
+          "admin",
+          "safety_officer"
         ],
         "sha256": "bdf1cb7da744fef09c09de2d59ca1bd8dd3736c6f1c5915bb68ae2ef9f0cd26b"
       },
@@ -641,7 +642,8 @@
         "category": "纺织",
         "allowed_roles": [
           "cs_agent",
-          "admin"
+          "admin",
+          "safety_officer"
         ],
         "sha256": "8fa0830d75c8e265b1b7915dd6dfa596e2adca6ec4469c54fd52d6b0c8c5baa6"
       },
@@ -659,7 +661,8 @@
         "category": "3C",
         "allowed_roles": [
           "cs_agent",
-          "admin"
+          "admin",
+          "safety_officer"
         ],
         "sha256": "8b6dec234e4ccc3d2024d92717749a9e3df57d1505a4ca058ee52434df408d67"
       },
@@ -677,7 +680,8 @@
         "category": "*",
         "allowed_roles": [
           "cs_agent",
-          "admin"
+          "admin",
+          "safety_officer"
         ],
         "sha256": "82c53ed47da61b4a72978d8774013af6af522c9ac2adf50a6f724f76ce433597"
       },
@@ -695,7 +699,8 @@
         "category": "*",
         "allowed_roles": [
           "cs_agent",
-          "admin"
+          "admin",
+          "safety_officer"
         ],
         "sha256": "82c53ed47da61b4a72978d8774013af6af522c9ac2adf50a6f724f76ce433597"
       }

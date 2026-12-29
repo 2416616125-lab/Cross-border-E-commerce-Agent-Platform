@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from threading import Lock
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 from uuid import uuid4
 from weakref import WeakKeyDictionary, WeakValueDictionary
 
@@ -61,6 +61,8 @@ from jun_commerce.domain.supply_chain import (
 )
 from jun_commerce.domain.supply_chain.models import (
     ApprovalRoute,
+    OpenPurchase,
+    PurchaseReview,
     ReplenishmentDecision,
     ReplenishmentDraft,
     ReplenishmentStatus,
@@ -172,6 +174,17 @@ class PurchaseOrderResult:
     control_plane_decision: ControlPlaneDecision | None = None
 
 
+class PurchaseQuote(Protocol):
+    """Comparable terms shared by a supplier ranking and a selected plan quote."""
+
+    @property
+    def supplier_id(self) -> str: ...
+    @property
+    def unit_price(self) -> Money: ...
+    @property
+    def moq(self) -> int: ...
+
+
 @dataclass
 class SupplyChainService:
     """Use the same active policy registry as the injected control plane."""
@@ -188,6 +201,8 @@ class SupplyChainService:
     supplier_catalog: SupplierCatalogRepository | None = None
     checkpoint_repo: CheckpointRepository | None = None
     llm: LLMPort | None = None
+    # Hold the policy steady across a whole plan, in addition to per-PO ledger locks.
+    purchase_policy_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.checkpoint_repo is None:
@@ -209,17 +224,17 @@ class SupplyChainService:
             yield plane
 
     def set_autonomy_level(self, level: AutonomyLevel, *, actor_role: Role) -> AutonomyLevel:
-        with self._locked_plane() as plane:
+        with self.purchase_policy_lock, self._locked_plane() as plane:
             return plane.set_autonomy_level(level, actor_role=actor_role)
 
     def register_policy_version(
         self, policy: PolicyVersion, *, actor_role: Role, activate: bool = False
     ) -> PolicyVersion:
-        with self._locked_plane() as plane:
+        with self.purchase_policy_lock, self._locked_plane() as plane:
             return plane.register_policy(policy, actor_role=actor_role, activate=activate)
 
     def rollback_policy_version(self, version: str, *, actor_role: Role) -> PolicyVersion:
-        with self._locked_plane() as plane:
+        with self.purchase_policy_lock, self._locked_plane() as plane:
             return plane.rollback_policy(version, actor_role=actor_role)
 
     def replay_policy_versions(
@@ -301,10 +316,62 @@ class SupplyChainService:
         assert self.checkpoint_repo is not None
         return self.checkpoint_repo.list_all()
 
+    def sync_approval_sequence(self, last_used: int) -> None:
+        """Keep locally issued tickets above persisted purchase approvals."""
+        with self._locked_plane() as plane:
+            plane.ledger.next_sequence = max(plane.ledger.next_sequence, last_used + 1)
+
     def _save_checkpoint(self, checkpoint: WorkflowCheckpoint) -> WorkflowCheckpoint:
         assert self.checkpoint_repo is not None
         self.checkpoint_repo.save(checkpoint)
         return checkpoint
+
+    def submit_plan_line(
+        self,
+        *,
+        key: str,
+        actor_role: Role,
+        sku_key: str,
+        supplier_id: str,
+        qty: int,
+        unit_price: Money,
+        order_date: date,
+        eta: date,
+        rationale: str,
+        purchase_review: PurchaseReview,
+    ) -> WorkflowCheckpoint:
+        """Issue the exact validated batch without rerunning stock or supplier selection."""
+        RBACGuard.require_supply_chain_run(actor_role)
+        assert self.checkpoint_repo is not None
+        with _key_lock(self.checkpoint_repo, key):
+            existing = self.checkpoint_repo.get_by_idempotency_key(key)
+            if existing:
+                if (
+                    existing.sku_key != sku_key
+                    or existing.suggested_qty != qty
+                    or existing.selected_supplier_id != supplier_id
+                    or existing.supplier_unit_price != unit_price
+                    or existing.as_of != order_date
+                    or existing.supplier_lead_time_days != (eta - order_date).days
+                    or not existing.po_id
+                ):
+                    raise ValueError("Conflicting plan line")
+                return existing
+            checkpoint = WorkflowCheckpoint(
+                uuid4().hex,
+                sku_key,
+                order_date,
+                key,
+                CheckpointStatus.STOPPED,
+                actor_role,
+                suggested_qty=qty,
+                selected_supplier_id=supplier_id,
+                supplier_unit_price=unit_price,
+                supplier_lead_time_days=(eta - order_date).days,
+                supplier_rationale=rationale,
+                purchase_review=purchase_review,
+            )
+            return self._submit_po(checkpoint, actor_role)
 
     def run_end_to_end(
         self,
@@ -315,6 +382,7 @@ class SupplyChainService:
         idempotency_key: str,
         budget_limit: Money | None = None,
         candidates: Sequence[SupplierCandidate] | None = None,
+        open_purchases: Sequence[OpenPurchase] = (),
     ) -> WorkflowCheckpoint:
         if actor_role is not Role.PLANNER and actor_role is not Role.BUYER:
             raise PermissionDenied("Planner or buyer required")
@@ -329,6 +397,7 @@ class SupplyChainService:
                     as_of,
                     idempotency_key,
                     policy,
+                    open_purchases=open_purchases,
                     existing_draft=self.draft_repo.get_by_idempotency_key(idempotency_key)
                     if stopped
                     else None,
@@ -364,6 +433,7 @@ class SupplyChainService:
                 as_of=as_of,
                 actor_role=actor_role,
                 idempotency_key=idempotency_key,
+                open_purchases=open_purchases,
             )
             checkpoint = self._plan_checkpoint(
                 outcome.decision, actor_role, budget_limit, candidates
@@ -384,6 +454,7 @@ class SupplyChainService:
                         checkpoint,
                         status=CheckpointStatus.PENDING_APPROVAL,
                         approval_id=routing.approval_id,
+                        approval_policy=routing,
                     )
                 )
             if routing.outcome is not PolicyOutcome.AUTO:
@@ -391,6 +462,40 @@ class SupplyChainService:
                     replace(checkpoint, stop_reason=StopReason.PERMISSION_DENIED)
                 )
             return self._submit_po(checkpoint, actor_role)
+
+    def preview_purchase(
+        self,
+        sku: str,
+        winner: PurchaseQuote,
+        quantity: int,
+        carton: int,
+        actor_role: Role,
+    ) -> PurchaseReview:
+        """Price the unmodified order. The full-carton alternative never enters routing."""
+        total = winner.unit_price.multiply(quantity)
+        reference = max(quantity, winner.moq)
+        reference += -reference % carton
+        full = winner.unit_price.multiply(reference)
+        policy = self.policy_registry.active
+        projected = None
+        if (
+            actor_role in (Role.PLANNER, Role.BUYER, Role.ADMIN)
+            and total.currency == policy.currency
+        ):
+            intent = build_purchase_order_intent(
+                intent_id="preview",
+                po_id="preview",
+                sku_key=sku,
+                supplier_id=winner.supplier_id,
+                qty=quantity,
+                unit_price=winner.unit_price,
+                idempotency_key="preview",
+                actor_role=actor_role,
+            )
+            projected = self.control_plane.replay(intent, policy.version)
+        return PurchaseReview(
+            quantity, winner.moq, carton, total, reference, full, full - total, projected
+        )
 
     def _plan_checkpoint(
         self,
@@ -447,12 +552,18 @@ class SupplyChainService:
             supplier_rationale=selection.rationale,
         )
         rule = self.rule_repo.get_rule(sku_key)
-        if rule is None:
+        if rule is None or rule.carton <= 0:
             return stop(StopReason.RULE_CONFLICT)
         reason = calc.budget_stop_reason(rule.budget, budget_limit, unit_price=winner.unit_price)
         if reason is not None:
             return stop(reason)
-        return checkpoint
+        return replace(
+            checkpoint,
+            draft_amount=calc.cargo_value,
+            purchase_review=self.preview_purchase(
+                sku_key, winner, calc.suggested_qty, rule.carton, actor_role
+            ),
+        )
 
     def _submit_po(self, checkpoint: WorkflowCheckpoint, actor_role: Role) -> WorkflowCheckpoint:
         if (
@@ -480,6 +591,7 @@ class SupplyChainService:
                         status=CheckpointStatus.PENDING_APPROVAL,
                         po_id=po.po_id,
                         approval_id=po.approval_id,
+                        approval_policy=po.control_plane_decision,
                     )
                 )
             reason = StopReason.PERMISSION_DENIED
@@ -607,7 +719,7 @@ class SupplyChainService:
     def _evaluate(
         self, intent: ActionIntent, *, now: datetime | None, fx: ExchangeRate | None = None
     ) -> ControlPlaneDecision:
-        # Approval IDs derive from ledger length, including across unrelated business keys.
+        # Approval IDs share a ledger sequence across unrelated business keys.
         with _key_lock(self.control_plane, "ledger"):
             return self.control_plane.evaluate(intent, fx=fx, now=now)
 
@@ -635,7 +747,7 @@ class SupplyChainService:
             ledger = self.control_plane.ledger
             ledger.append(
                 ActionLedgerRecord(
-                    record_id=f"record-{len(ledger) + 1}",
+                    record_id=f"record-{ledger.next_sequence}",
                     action_type=action,
                     object_ref=ref,
                     risk_level=risk,
@@ -687,6 +799,7 @@ class SupplyChainService:
         idempotency_key: str,
         policy: PolicyVersion,
         *,
+        open_purchases: Sequence[OpenPurchase] = (),
         existing_draft: ReplenishmentDraft | None = None,
         fx: ExchangeRate | None = None,
     ) -> ReplenishmentDecision:
@@ -698,6 +811,7 @@ class SupplyChainService:
             inventory=self.inventory_repo.get_inventory(sku_key, as_of),
             rule=self.rule_repo.get_rule(sku_key),
             shipments=self.in_transit_repo.list_in_transit(sku_key, as_of),
+            open_purchases=open_purchases,
             existing_draft=existing_draft,
             low_threshold=policy.low_threshold,
             high_threshold=policy.high_threshold,
@@ -712,6 +826,7 @@ class SupplyChainService:
         as_of: date,
         idempotency_key: str,
         actor_role: Role,
+        open_purchases: Sequence[OpenPurchase] = (),
         fx: ExchangeRate | None = None,
         now: datetime | None = None,
     ) -> ReplenishmentRunOutcome:
@@ -724,6 +839,7 @@ class SupplyChainService:
                 as_of=as_of,
                 actor_role=actor_role,
                 idempotency_key=idempotency_key,
+                open_purchases=open_purchases,
                 fx=fx,
                 now=now,
                 checkpoint=self.checkpoint_repo.get_by_idempotency_key(idempotency_key),
@@ -736,6 +852,7 @@ class SupplyChainService:
         as_of: date,
         idempotency_key: str,
         actor_role: Role,
+        open_purchases: Sequence[OpenPurchase] = (),
         checkpoint: WorkflowCheckpoint | None = None,
         fx: ExchangeRate | None = None,
         now: datetime | None = None,
@@ -762,7 +879,13 @@ class SupplyChainService:
             existing = pending or self.draft_repo.get_by_idempotency_key(idempotency_key)
             policy, mode = self.control_plane.policy_snapshot()
             decision = self._preview_replenishment(
-                sku_key, as_of, idempotency_key, policy, existing_draft=existing, fx=fx
+                sku_key,
+                as_of,
+                idempotency_key,
+                policy,
+                open_purchases=open_purchases,
+                existing_draft=existing,
+                fx=fx,
             )
             calc = decision.calculation
             if checkpoint is not None:
@@ -838,6 +961,9 @@ class SupplyChainService:
                     replace(decision, approval_route=existing.approval_route),
                     existing.control_plane_decision,
                 )
+            if calc.open_purchase_qty and not calc.suggested_qty:
+                # No new demand: never route a zero-quantity request for approval.
+                return ReplenishmentRunOutcome(decision)
             intent = ActionIntent(
                 uuid4().hex,
                 ActionType.DRAFT,

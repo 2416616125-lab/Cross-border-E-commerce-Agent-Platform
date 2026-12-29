@@ -15,6 +15,7 @@ from jun_commerce.application.product_research_service import ProductResearchSer
 from jun_commerce.config import get_settings
 from jun_commerce.domain.product_research.models import ProfitBreakdown
 from jun_commerce.domain.shared.tools import build_default_tool_registry
+from jun_commerce.infrastructure.scrapers.http_scrapers import research_request
 from jun_commerce.interfaces.api.deps import build_default_container
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, golden_service_key
 
@@ -74,6 +75,7 @@ def research(
     query: Annotated[str | None, typer.Argument()] = None,
     repl: bool = False,
     use_env_llm: bool = False,
+    paid_request_limit: Annotated[int, typer.Option(min=0)] = 0,
 ) -> None:
     try:
         container = (
@@ -83,9 +85,16 @@ def research(
         console.print("调研配置无效，请检查模型配置。")
         raise typer.Exit(1) from None
     service = container.product_research_service
+    if container.settings.llm_provider == "stub":
+        service.llm = None
 
     def ask(line: str) -> None:
-        result = service.handle_query(line)
+        with research_request(
+            min(paid_request_limit, container.settings.research_max_paid_requests)
+        ) as budget:
+            result = service.handle_query(line)
+        if budget.attempts:
+            console.print(f"付费采集请求 {len(budget.attempts)}/{budget.limit} 次")
         console.print("意图", result.parsed_intent.intent.value, "模式", result.route)
         run = result.pipeline_result
         if run:

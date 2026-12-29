@@ -96,6 +96,9 @@ class SkuAllocationLine:
     deferred_qty: int
     deferred_risk: str | None
     evidence: tuple[str, ...]
+    open_purchase_qty: int = 0
+    additional_limit: int | None = None
+    deducted_shipments: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)

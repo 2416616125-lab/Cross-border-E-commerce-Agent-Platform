@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from jun_commerce.domain.shared.evidence import Confidence
-from jun_commerce.domain.shared.money import format_percentage, safe_ratio
+from jun_commerce.domain.shared.money import Money, format_percentage, safe_ratio
 
 from .models import (
     AfterSalesFourNumbers,
@@ -23,6 +24,44 @@ def validate_rma_transition(current: RMAStage, target: RMAStage) -> None:
         or stages.index(target) != stages.index(current) + 1
     ):
         raise ValueError("RMA 只能顺序进入下一阶段")
+
+
+def next_rma_snapshot(
+    record: RMARecord,
+    target: RMAStage,
+    *,
+    received_qty: int = 0,
+    inspection_record: str = "",
+    restock_qty: int = 0,
+    refund_receipt: Money | None = None,
+    ticket_closed: bool = False,
+) -> RMARecord:
+    """Derive the next snapshot without writing to inventory, orders or payments."""
+    validate_rma_transition(record.stage, target)
+    if target is RMAStage.RECEIVED:
+        if not 0 < received_qty <= record.requested_qty:
+            raise ValueError("实收件数必须大于零且不超过申请件数。")
+        return replace(record, stage=target, received_qty=received_qty)
+    if target is RMAStage.INSPECTED:
+        if not inspection_record.strip():
+            raise ValueError("请填写检验记录。")
+        return replace(record, stage=target, inspection_record=inspection_record.strip())
+    if target is RMAStage.DISPOSED:
+        if not record.inspection_record.strip():
+            raise ValueError("缺少检验记录，无法登记处置。")
+        if not 0 <= restock_qty <= record.received_qty:
+            raise ValueError("回补件数不能超过实收件数。")
+        if refund_receipt is not None and refund_receipt.cents <= 0:
+            raise ValueError("有退款回执时，请填写大于零的实际退款金额。")
+        return replace(
+            record,
+            stage=target,
+            restock_qty=restock_qty,
+            refund_amount=refund_receipt,
+            refund_executed=refund_receipt is not None,
+            ticket_closed=ticket_closed,
+        )
+    return replace(record, stage=target)
 
 
 def summarize_after_sales_four_numbers(records: Sequence[RMARecord]) -> AfterSalesFourNumbers:

@@ -6,10 +6,28 @@ from decimal import Decimal
 import plotly.graph_objects as go  # type: ignore[import-untyped]
 
 from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER
+from jun_commerce.interfaces.web.labels import option
+
+
+def _styled(fig: go.Figure) -> go.Figure:
+    fig.update_layout(
+        template="plotly_white",
+        paper_bgcolor="white",
+        plot_bgcolor="white",
+        colorway=["#1677ff", "#77adff", "#ff9850", "#37b897"],
+        font=dict(family="PingFang SC, Microsoft YaHei, sans-serif", color="#475467", size=13),
+        legend=dict(orientation="h", y=1.03, x=0),
+        margin=dict(l=24, r=22, t=56 if fig.layout.title.text else 35, b=28),
+        height=fig.layout.height or 340,
+        hoverlabel=dict(font_size=13),
+    )
+    fig.update_xaxes(automargin=True, showgrid=False)
+    fig.update_yaxes(automargin=True, gridcolor="#e7eef1")
+    return fig
 
 
 def build_profit_bridge_waterfall(bridge_payload: Mapping[str, object]) -> go.Figure:
-    labels = ["净实收"]
+    labels = ["净销售"]
     amounts = [Decimal(str(bridge_payload["net_sales"]))]
     measures = ["absolute"]
     scope = bridge_payload["deduction_scope"]
@@ -20,7 +38,7 @@ def build_profit_bridge_waterfall(bridge_payload: Mapping[str, object]) -> go.Fi
         if row["item_name"] in ("discount", "refund") or row["status"] != "included":
             continue
         if row["amount"] is not None:
-            labels.append(row["item_name"])
+            labels.append(option(row["item_name"]))
             amounts.append(-Decimal(str(row["amount"])))
             measures.append("relative")
     profit = bridge_payload["contribution_profit"]
@@ -34,16 +52,22 @@ def build_profit_bridge_waterfall(bridge_payload: Mapping[str, object]) -> go.Fi
             y=amounts,
             measure=measures,
             text=[str(v) for v in amounts],
-            textposition="auto",
+            textposition="outside",
             name="利润桥",
+            decreasing_marker_color="#ff9850",
+            increasing_marker_color="#3184ff",
+            totals_marker_color="#3184ff",
+            connector_line=dict(color="#9cabc2", dash="dot", width=1),
+            hovertemplate="%{x}　%{text}<extra></extra>",
+            cliponaxis=False,
         )
     )
     if profit is None:
         fig.add_annotation(
             text="贡献利润待核定", xref="paper", yref="paper", x=1, y=1, showarrow=False
         )
-    fig.update_layout(yaxis_title=str(bridge_payload["currency"]))
-    return fig
+    fig.update_layout(waterfallgap=0.3, yaxis_title=str(bridge_payload["currency"]), height=313)
+    return _styled(fig)
 
 
 def build_ads_funnel_bar(groups: Sequence[Mapping[str, object]]) -> go.Figure:
@@ -52,28 +76,48 @@ def build_ads_funnel_bar(groups: Sequence[Mapping[str, object]]) -> go.Figure:
     for key, name in (("spend", "广告花费"), ("attributed_sales", "归因销售")):
         fig.add_bar(name=name, x=labels, y=[Decimal(str(g[key])) for g in groups])
     fig.update_layout(barmode="group", yaxis_title="金额（各组原币）")
-    return fig
+    return _styled(fig)
+
+
+RESEARCH_STAGE_NAMES = {
+    "market_overview": "市场概览",
+    "trend": "趋势分析",
+    "category": "类目穿透",
+    "competitor": "竞品分析",
+    "review": "评论分析",
+    "keyword": "关键词研究",
+    "profit": "利润测算",
+    "supplier": "供应商寻源",
+    "score": "综合评分",
+}
 
 
 def build_research_stages_chart(stages: Sequence[Mapping[str, object]]) -> go.Figure:
     statuses = {str(row["stage"]): str(row.get("status", "完成")) for row in stages}
     names = [stage.value for stage in PIPELINE_STAGE_ORDER]
     values = [statuses.get(name, "跳过") for name in names]
-    colors = {"完成": "#087f71", "早停": "#bf6200", "运行中": "#2364aa", "失败": "#bb3045"}
+    colors = {"完成": "#1677ff", "跳过": "#687585", "运行中": "#58a3ff", "失败": "#bb3045"}
     fig = go.Figure(
         go.Bar(
             x=[1] * len(names),
-            y=names,
+            y=[RESEARCH_STAGE_NAMES[name] for name in names],
             orientation="h",
             text=values,
-            marker_color=[colors.get(v, "#dae2eb") for v in values],
+            marker_color=[colors.get(v, "#a55b07") for v in values],
             textposition="inside",
+            insidetextanchor="start",
+            textfont_color="white",
             hovertemplate="%{y} · %{text}<extra></extra>",
             name="调研进度",
         )
     )
-    fig.update_layout(xaxis_visible=False, yaxis_autorange="reversed", height=360)
-    return fig
+    fig.update_layout(
+        xaxis_visible=False,
+        yaxis_autorange="reversed",
+        height=320,
+        margin=dict(l=8, r=8, t=8, b=8),
+    )
+    return _styled(fig)
 
 
 def build_competitor_price_chart(competitors: Sequence[Mapping[str, object]]) -> go.Figure:
@@ -89,9 +133,9 @@ def build_competitor_price_chart(competitors: Sequence[Mapping[str, object]]) ->
         prices.append(Decimal(str(price["cents"])).scaleb(-2))
     fig = go.Figure()
     if prices:
-        fig.add_bar(x=asins, y=prices, name="竞品价格", marker_color="#087f71")
+        fig.add_bar(x=asins, y=prices, name="竞品价格", marker_color="#1677ff")
         fig.update_layout(title="竞品价格对比", yaxis_title=currency)
-    return fig
+    return _styled(fig)
 
 
 def build_trend_series_chart(points: Sequence[Mapping[str, object]]) -> go.Figure:
@@ -104,7 +148,7 @@ def build_trend_series_chart(points: Sequence[Mapping[str, object]]) -> go.Figur
             name="搜索热度",
         )
         fig.update_layout(title="搜索趋势", yaxis_title="搜索热度")
-    return fig
+    return _styled(fig)
 
 
 def build_review_sentiment_chart(review_data: Mapping[str, object]) -> go.Figure:
@@ -114,12 +158,12 @@ def build_review_sentiment_chart(review_data: Mapping[str, object]) -> go.Figure
         fig.add_pie(
             labels=["正面", "中性", "负面"],
             values=[Decimal(str(value)) for value in ratios],
-            marker_colors=["#087f71", "#91a3b0", "#bb3045"],
+            marker_colors=["#1677ff", "#91a3b0", "#bb3045"],
             hole=0.4,
             sort=False,
         )
         fig.update_layout(title="评论情感分布")
-    return fig
+    return _styled(fig)
 
 
 def build_composite_score_radar(score_data: Mapping[str, object]) -> go.Figure:
@@ -136,7 +180,7 @@ def build_composite_score_radar(score_data: Mapping[str, object]) -> go.Figure:
             )
         )
         fig.update_layout(title="五维综合评分", polar_radialaxis_range=[0, 100])
-    return fig
+    return _styled(fig)
 
 
 def _number(value: object) -> Decimal | None:
@@ -153,11 +197,11 @@ def build_profit_sensitivity_chart(scenarios: Sequence[Mapping[str, object]] | N
         for key, label in (("baseline_profit", "基准利润"), ("adjusted_profit", "调整后利润")):
             fig.add_bar(
                 name=label,
-                x=[str(row.get("factor", "")) for row in scenarios],
+                x=[option(str(row.get("factor", ""))) for row in scenarios],
                 y=[_number(row.get(key)) for row in scenarios],
             )
         fig.update_layout(barmode="group", title="利润敏感性")
-    return fig
+    return _styled(fig)
 
 
 def build_returns_four_metrics_chart(summary: Mapping[str, object] | None) -> go.Figure:
@@ -186,13 +230,13 @@ def build_returns_four_metrics_chart(summary: Mapping[str, object] | None) -> go
                 yshift=12,
             )
         fig.update_yaxes(tickformat=".0%", rangemode="tozero")
-    return fig
+    return _styled(fig)
 
 
 def build_supply_audit_chart(dashboard: Mapping[str, object] | None) -> go.Figure:
     fig = go.Figure()
     if not dashboard:
-        return fig
+        return _styled(fig)
     for key, title in (
         ("by_outcome", "裁决"),
         ("by_risk_level", "风险等级"),
@@ -201,4 +245,46 @@ def build_supply_audit_chart(dashboard: Mapping[str, object] | None) -> go.Figur
         counts = dashboard.get(key)
         if isinstance(counts, Mapping) and counts:
             fig.add_bar(name=title, x=list(counts), y=[_number(v) for v in counts.values()])
-    return fig
+    return _styled(fig)
+
+
+def build_ad_trend(rows: Sequence[Mapping[str, object]]) -> go.Figure:
+    fig = go.Figure()
+    for field, label, color in (("spend", "花费", "#f5943e"), ("sales", "归因销售", "#1677ff")):
+        fig.add_trace(
+            go.Scatter(
+                x=[r["label"] for r in rows],
+                y=[Decimal(str(r[field])) / 100 for r in rows],
+                mode="lines+markers",
+                name=label,
+                line={"color": color},
+                hovertemplate="%{y:,.2f}",
+            )
+        )
+    fig.update_layout(height=264, hovermode="x unified")
+    return _styled(fig)
+
+
+def build_profit_change(previous: int, changes: Mapping[str, int], current: int) -> go.Figure:
+    labels = ["上期利润", "净销售", "商品成本", "平台与履约", "广告费", "本期利润"]
+    values = [previous, *(changes[k] for k in ("net", "cost", "fees", "ad")), current]
+    fig = go.Figure(
+        go.Waterfall(
+            x=labels,
+            measure=["absolute", *["relative"] * 4, "total"],
+            y=[n / 100 for n in values],
+            text=[
+                format(Decimal(n) / 100, ",.2f" if i in (0, 5) else "+,.2f").removesuffix(".00")
+                for i, n in enumerate(values)
+            ],
+            textposition="outside",
+            cliponaxis=False,
+            hovertemplate="%{x}　%{text}<extra></extra>",
+            decreasing={"marker": {"color": "#e25855"}},
+            increasing={"marker": {"color": "#12a582"}},
+            totals={"marker": {"color": "#2476ee"}},
+            connector={"line": {"color": "#bdc9dc", "dash": "dot"}},
+        )
+    )
+    fig.update_layout(height=280, showlegend=False, waterfallgap=0.35)
+    return _styled(fig)

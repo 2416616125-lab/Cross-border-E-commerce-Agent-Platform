@@ -25,6 +25,7 @@
       "approval:decide",
       "profit:reconcile",
       "ads:operate",
+      "management:view",
       "service:support",
       "service:safety_compliance"
     ],
@@ -49,6 +50,20 @@
     "granted_features": [
       "profit:reconcile"
     ],
+    "approver_roles": []
+  },
+  {
+    "username": "ads_demo",
+    "display_name": "Ads Demo",
+    "account_type": "business",
+    "granted_features": ["ads:operate"],
+    "approver_roles": []
+  },
+  {
+    "username": "owner_demo",
+    "display_name": "Owner Demo",
+    "account_type": "business",
+    "granted_features": ["management:view"],
     "approver_roles": []
   },
   {

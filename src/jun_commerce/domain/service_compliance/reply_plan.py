@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .buyer_language import ReplyLanguage, TemplateLanguage
 from .commitment_policy import is_refund_completion_confirmed
 from .models import (
     CommitmentCheckResult,
@@ -102,7 +103,7 @@ class _Phrases:
     next_step: str
 
 
-_PHRASES = {
+_PHRASES: dict[ReplyLanguage, _Phrases] = {
     SupportedLanguage.ZH: _Phrases(
         "感谢您的耐心等待。",
         "请在平台订单页选择相关订单，无需提供其他个人信息。",
@@ -142,11 +143,56 @@ _PHRASES = {
         "プラットフォームの処理記録によると返金手続きは完了しました",
         "入金状況は決済機関にご確認ください。",
     ),
+    TemplateLanguage.ES: _Phrases(
+        "Gracias por tu paciencia.",
+        "Selecciona el pedido en la plataforma. No necesitamos otros datos personales.",
+        "Selecciona la devolución correspondiente en la plataforma.",
+        "Contacta con atención al cliente para verificar la transacción.",
+        "La compensación requiere revisión. No podemos garantizar un importe ni una fecha.",
+        "El comprobante de la plataforma confirma que se emitió el reembolso",
+        "Consulta con tu proveedor de pagos para confirmar el abono.",
+    ),
+    TemplateLanguage.FR: _Phrases(
+        "Merci de votre patience.",
+        "Sélectionnez la commande sur la plateforme. Aucune autre donnée personnelle requise.",
+        "Sélectionnez le retour correspondant sur la plateforme.",
+        "Veuillez contacter le service client pour vérifier la transaction.",
+        "Votre demande d’indemnisation doit être examinée. Aucun montant ni délai n’est garanti.",
+        "Le justificatif de la plateforme confirme que le remboursement a été émis",
+        "Vérifiez la réception des fonds auprès de votre prestataire de paiement.",
+    ),
+    TemplateLanguage.IT: _Phrases(
+        "Grazie per la pazienza.",
+        "Seleziona l’ordine sulla piattaforma. Non servono altri dati personali.",
+        "Seleziona il reso corrispondente sulla piattaforma.",
+        "Contatta il servizio clienti per verificare la transazione.",
+        "Il risarcimento richiede una verifica. Non possiamo garantire importi o date.",
+        "La ricevuta della piattaforma conferma che il rimborso è stato emesso",
+        "Verifica l’accredito con il tuo gestore dei pagamenti.",
+    ),
+    TemplateLanguage.PT: _Phrases(
+        "Agradecemos a sua paciência.",
+        "Selecione o pedido na plataforma. Não precisamos de outros dados pessoais.",
+        "Selecione a devolução correspondente na plataforma.",
+        "Entre em contato com o atendimento para verificar a transação.",
+        "O pedido de compensação exige análise. Não podemos garantir um valor ou prazo.",
+        "O comprovante da plataforma confirma a emissão do reembolso",
+        "Confira o crédito com a instituição de pagamento.",
+    ),
+    TemplateLanguage.KO: _Phrases(
+        "기다려 주셔서 감사합니다.",
+        "플랫폼에서 해당 주문을 선택해 주세요. 다른 개인 정보는 필요하지 않습니다.",
+        "플랫폼에서 해당 반품 건을 선택해 주세요.",
+        "거래 내역은 고객센터에 문의해 주세요.",
+        "보상 요청은 검토가 필요하며 금액이나 시기를 보장할 수 없습니다.",
+        "플랫폼 처리 내역에 따르면 환불이 처리되었습니다",
+        "입금 여부는 결제 기관에 확인해 주세요.",
+    ),
 }
 
 
 def render_receipt_reply(
-    plan: ReceiptReplyPlan, language: SupportedLanguage, *, greet: bool = False
+    plan: ReceiptReplyPlan, language: ReplyLanguage, *, greet: bool = False
 ) -> str:
     phrases = _PHRASES[language]
     if not plan.confirmed:

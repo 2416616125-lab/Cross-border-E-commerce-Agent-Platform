@@ -19,6 +19,8 @@ from jun_commerce.domain.procurement_v2.planner import (
 from jun_commerce.domain.procurement_v2.ports import ProcurementV2DataPort
 from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
+from jun_commerce.domain.shared.text import unwrap_json_fence
+from jun_commerce.domain.supply_chain.models import OpenPurchase
 
 
 class ProcurementV2GoldenCase(Protocol):
@@ -58,6 +60,7 @@ class ProcurementV2Service:
         sku_keys: Sequence[str] | None = None,
         budget_currency: str | None = None,
         profit_metric: ProfitMetric | str | None = None,
+        open_purchases: Mapping[str, Sequence[OpenPurchase]] | None = None,
     ) -> ProcurementV2Result:
         port = self._port
         snapshot = self._default_as_of
@@ -86,6 +89,7 @@ class ProcurementV2Service:
             data_port=port,
             requested_sku_keys=sku_keys,
             fx=self._fx,
+            open_purchases=open_purchases,
             proposed_allocations=self._proposal(goal, facts),
         )
 
@@ -136,7 +140,9 @@ class ProcurementV2Service:
                 if callable(generate)
                 else self._llm.complete((LLMMessage("user", prompt),)).content
             )
-            data = json.loads(response) if isinstance(response, str) else response
+            data = (
+                json.loads(unwrap_json_fence(response)) if isinstance(response, str) else response
+            )
             allocations = data.get("allocations", data) if isinstance(data, dict) else None
             if not isinstance(allocations, dict) or not allocations:
                 return None

@@ -2,7 +2,10 @@ import asyncio
 import html
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import fields, is_dataclass, replace
 from datetime import date
 from decimal import Decimal
@@ -18,7 +21,20 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
 from jun_commerce.application.procurement_v2_service import UnknownProcurementScenarioError
-from jun_commerce.config import get_settings
+from jun_commerce.application.product_research_service import ProductResearchService
+from jun_commerce.application.profit_reconciliation_service import ReconciliationReport
+from jun_commerce.application.service_cases import (
+    Case,
+    CaseAction,
+    CaseConflictError,
+    CaseLink,
+    CasePage,
+    CaseQuery,
+    CaseSummary,
+    ChatTurn,
+    MissingCaseError,
+)
+from jun_commerce.config import Settings, get_settings
 from jun_commerce.domain.ads_operations import (
     AdDimension,
     BrandSplitReport,
@@ -38,8 +54,16 @@ from jun_commerce.domain.product_research.models import (
     PIPELINE_STAGE_ORDER,
     PipelineRunResult,
     PipelineStage,
+    ToolResult,
 )
-from jun_commerce.domain.profit_reconciliation import FeeDisputeInput
+from jun_commerce.domain.profit_reconciliation import (
+    CaliberSummary,
+    FeeDisputeInput,
+    ProfitBridgeResult,
+    RefundCostReversalInput,
+    RefundCostReversalResult,
+    compute_multi_sku_contribution,
+)
 from jun_commerce.domain.profit_reconciliation.p2_governance import (
     EvidenceBackedHypothesisPack,
     MonthEndRefreshResult,
@@ -48,6 +72,7 @@ from jun_commerce.domain.service_compliance import p1_workflows as p1
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.commitment_policy import classify_refund_order_status
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.accounts import (
     Account,
@@ -64,6 +89,7 @@ from jun_commerce.domain.shared.accounts import (
 from jun_commerce.domain.shared.control_plane import (
     ActionIntent,
     ActionType,
+    ApprovalState,
     AutonomyLevel,
     InvalidStateTransitionError,
     PermissionDenied,
@@ -75,12 +101,23 @@ from jun_commerce.domain.shared.control_plane import (
     Role,
     UnauthorizedApproverError,
 )
-from jun_commerce.domain.supply_chain import DecisionExplanation, PurchaseOrderStateError
+from jun_commerce.domain.shared.ports import LLMMessage, LLMPort, LLMResponse
+from jun_commerce.domain.supply_chain import (
+    DecisionExplanation,
+    PurchaseOrderStateError,
+)
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
-from jun_commerce.infrastructure.repositories.service_compliance_golden import load_service_p1_cases
+from jun_commerce.infrastructure.llm import OpenAICompatibleLLMAdapter
+from jun_commerce.infrastructure.repositories.service_cases import ServiceJournal
+from jun_commerce.infrastructure.repositories.service_compliance_golden import (
+    load_service_p1_cases,
+    load_service_p2_cases,
+)
+from jun_commerce.infrastructure.scrapers.http_scrapers import ResearchBudget, research_request
 from jun_commerce.logging import redact_pii
 
+from . import LLM_PATHS
 from . import schemas as s
 from .deps import (
     DEFAULT_ADS_CASE,
@@ -89,8 +126,13 @@ from .deps import (
     ConcurrencyLimitExceeded,
     SupplyScenario,
     build_default_container,
+    build_workbench_container,
     stage_listener,
 )
+from .operations import POLICIES as OPERATIONS_POLICIES
+from .operations import bind_operations, journal
+from .purchase_plans import POLICIES as PLAN_POLICIES
+from .purchase_plans import bind_purchase_plans, plan_service
 
 
 class _ServiceIdentity(str):
@@ -139,6 +181,8 @@ def _actor(request: Request) -> Account:
 
 
 _ROUTE_POLICIES = {
+    **PLAN_POLICIES,
+    **OPERATIONS_POLICIES,
     ("POST", "/api/v1/auth/login"): "public",
     ("POST", "/api/v1/auth/logout"): "auth",
     ("GET", "/api/v1/auth/me"): "auth",
@@ -150,6 +194,7 @@ _ROUTE_POLICIES = {
     ("GET", "/health"): "public",
     ("GET", "/api/v1/tools"): "public",
     ("POST", "/api/v1/product-research/chat"): "product-research",
+    ("POST", "/api/v1/product-research/profit"): "product-research",
     ("POST", "/api/v1/product-research/pipeline/stream"): "product-research",
     ("POST", "/api/v1/supply-chain/autonomy"): "configure_policy",
     ("POST", "/api/v1/supply-chain/policies/rollback"): "configure_policy",
@@ -159,13 +204,19 @@ _ROUTE_POLICIES = {
     ("POST", "/api/v1/supply-chain/explain"): "supply_chain_read",
     ("POST", "/api/v1/supply-chain/runs"): "run",
     ("POST", "/api/v1/supply-chain/runs/{run_id}/resume"): "resume",
+    ("GET", "/api/v1/approvals/pending-purchases"): "purchase_pending",
     ("POST", "/api/v1/approvals/{approval_id}/decide"): "approve",
     ("POST", "/api/v1/supply-chain/replenish"): "replenish",
-    ("GET", "/api/v1/audit/ledger"): "supply_chain_read",
+    ("GET", "/api/v1/supply-chain/overview"): "supply_chain_read",
+    ("GET", "/api/v1/audit/ledger"): "ledger",
     ("POST", "/api/v1/profit/month-end-refresh"): "profit",
     ("POST", "/api/v1/profit/explain"): "profit",
     ("POST", "/api/v1/profit/hypotheses"): "profit",
     ("POST", "/api/v1/profit/bridge"): "profit",
+    ("POST", "/api/v1/profit/sku"): "profit",
+    ("POST", "/api/v1/profit/preview"): "profit",
+    ("POST", "/api/v1/profit/reconcile"): "profit",
+    ("POST", "/api/v1/profit/refund-evidence"): "profit",
     ("POST", "/api/v1/profit/multi-sku"): "profit",
     ("POST", "/api/v1/profit/sensitivity"): "profit",
     ("POST", "/api/v1/profit/dispute"): "profit",
@@ -179,6 +230,13 @@ _ROUTE_POLICIES = {
     ("POST", "/api/v1/ads/search-term-review"): "ads",
     ("POST", "/api/v1/ads/data-quality"): "ads",
     ("POST", "/api/v1/ads/experiments"): "ads",
+    ("POST", "/api/v1/ads/experiments/preview"): "ads",
+    ("GET", "/api/v1/service/cases"): "service_cases",
+    ("POST", "/api/v1/service/cases/search"): "service_cases",
+    ("GET", "/api/v1/service/cases/{case_id}/links"): "service_cases",
+    ("GET", "/api/v1/service/cases/{case_id}"): "service_cases",
+    ("POST", "/api/v1/service/cases"): "service_cases",
+    ("POST", "/api/v1/service/conversations/turn"): "service_cases",
     ("POST", "/api/v1/service/returns/root-cause"): "service",
     ("POST", "/api/v1/service/draft"): "service",
     ("POST", "/api/v1/service/apparel-sizing"): "service",
@@ -215,6 +273,12 @@ def _authorize_business(
 ) -> str | None:
     if policy == "product-research":
         require_feature(account, FeatureCode.RESEARCH_USE)
+    elif policy == "operations":
+        require_account_type(account, AccountType.BUSINESS)
+        if account.granted_features.isdisjoint(
+            {FeatureCode.PROFIT_RECONCILE, FeatureCode.ADS_OPERATE, FeatureCode.MANAGEMENT_VIEW}
+        ):
+            raise PermissionDenied("operations")
     elif policy == "profit":
         require_feature(account, FeatureCode.PROFIT_RECONCILE)
     elif policy == "ads":
@@ -226,6 +290,13 @@ def _authorize_business(
     elif policy == "procurement_v2_plan":
         require_feature(account, FeatureCode.SUPPLY_CHAIN_PLAN)
         return Role.PLANNER
+    elif policy == "ledger":
+        require_account_type(account, AccountType.MAINTAINER)
+    elif policy in {"plan_read", "plan_write"}:
+        role = derive_supply_chain_role(account)
+        if policy == "plan_write":
+            RBACGuard.require_supply_chain_run(role)
+        return role
     elif policy == "supply_chain_read":
         require_feature(account, FeatureCode.SUPPLY_CHAIN_VIEW)
         return Role.VIEWER
@@ -233,6 +304,8 @@ def _authorize_business(
         role = derive_supply_chain_role(account, for_resume=policy == "resume")
         RBACGuard.require(role, "resume" if policy == "resume" else "run")
         return role
+    elif policy == "purchase_pending":
+        derive_supply_chain_role(account, for_approval=True)
     elif policy == "approve":
         derive_supply_chain_role(account, for_approval=True)
         try:
@@ -240,7 +313,7 @@ def _authorize_business(
         except KeyError as exc:
             raise HTTPException(404, "Unknown approval") from exc
         return None
-    elif policy in {"service", "compliance"}:
+    elif policy in {"service", "compliance", "service_cases"}:
         if policy == "compliance":
             require_feature(account, FeatureCode.SERVICE_SAFETY_COMPLIANCE)
             return _ServiceIdentity(account, derive_service_role(account))
@@ -268,29 +341,30 @@ def _json_value(value: object) -> object:
     return value
 
 
+def _stage_detail(stage: PipelineStage, result: ToolResult[object] | None) -> dict[str, object]:
+    if result is None:
+        return {"stage": stage.value, "status": "skipped", "error": None, "data": None}
+    failed = (
+        result.error is not None
+        or getattr(result.data, "failed", False)
+        or (isinstance(result.data, Mapping) and result.data.get("failed"))
+    )
+    return {
+        "stage": stage.value,
+        "status": "failed" if failed else "completed",
+        "error": result.error,
+        "data": _json_value(result.data),
+        "source": result.source,
+        "confidence": result.confidence.value,
+        "updated_at": result.updated_at.isoformat(),
+        "cached": result.cached,
+        "partial_failure": result.partial_failure,
+        "evidence": result.evidence,
+    }
+
+
 def _stage_results(run: PipelineRunResult) -> list[dict[str, object]]:
-    stages: list[dict[str, object]] = []
-    for stage in PIPELINE_STAGE_ORDER:
-        result = run.stage_results.get(stage)
-        if result is None:
-            status = "skipped"
-        elif (
-            result.error is not None
-            or getattr(result.data, "failed", False)
-            or (isinstance(result.data, Mapping) and result.data.get("failed"))
-        ):
-            status = "failed"
-        else:
-            status = "completed"
-        stages.append(
-            {
-                "stage": stage.value,
-                "status": status,
-                "error": result.error if result else None,
-                "data": _json_value(result.data) if result else None,
-            }
-        )
-    return stages
+    return [_stage_detail(stage, run.stage_results.get(stage)) for stage in PIPELINE_STAGE_ORDER]
 
 
 def _redact_isolated(message: str) -> str:
@@ -304,22 +378,124 @@ def _event(name: str, **data: object) -> str:
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-async def _stream(c: AppContainer, body: s.ProductResearchPipelineRequest) -> AsyncIterator[str]:
+class _ResearchCall:
+    """Keep customer choices and counters local to one chat or SSE request."""
+
+    def __init__(
+        self, service: ProductResearchService, settings: Settings, options: s.ResearchOptions
+    ) -> None:
+        self.mode = settings.research_data_mode
+        self.limit = (
+            min(options.paid_request_limit, settings.research_max_paid_requests)
+            if self.mode == "http"
+            else 0
+        )
+        self.provider = settings.llm_provider if options.use_llm else "stub"
+        self.attempts = 0
+        self.model: LLMPort | None = service.llm if self.provider != "stub" else None
+        if isinstance(self.model, OpenAICompatibleLLMAdapter):
+            # A timeout may already have been billed. Don't repeat a paid call silently.
+            self.model = copy(self.model)
+            self.model.max_retries = 0
+        self.service = copy(service)
+        self.service.llm = self if self.model else None
+
+    def complete(
+        self,
+        messages: Sequence[LLMMessage],
+        *,
+        temperature: float = 0.3,
+        max_tokens: int | None = None,
+    ) -> LLMResponse:
+        assert self.model is not None
+        self.attempts += 1
+        return self.model.complete(messages, temperature=temperature, max_tokens=max_tokens)
+
+    def usage(self, run: PipelineRunResult | None, budget: ResearchBudget) -> s.ResearchUsage:
+        return s.ResearchUsage(
+            research_data_mode=self.mode,
+            direct_attempts=budget.direct_attempts,
+            cache_hits=budget.cache_hits,
+            paid_attempts=len(budget.attempts),
+            paid_limit=budget.limit,
+            paid_limited=budget.limited,
+            paid_requests=[
+                {"source": engine, "outcome": status}
+                for engine, status in zip(budget.attempts, budget.outcomes, strict=True)
+            ],
+            llm_provider=self.provider if self.model else None,
+            llm_attempts=self.attempts,
+            report_source=run.report_source if run else None,
+            report_reason=run.report_reason if run else "",
+            narrative_summary=run.narrative_summary if run else "",
+            narrative_action=run.narrative_action if run else "",
+            report_fallback_used=bool(run and run.report_fallback_used),
+        )
+
+
+def _research_report(run: PipelineRunResult, usage: s.ResearchUsage) -> str:
+    if run.report_fallback_used:
+        return run.report_markdown
+    lines = ["### 数据与生成方式", usage.report_reason]
+    if usage.research_data_mode == "http":
+        lines.append(
+            f"直连采集 {usage.direct_attempts} 次 · 采集缓存 {usage.cache_hits} 次 · "
+            f"付费接口请求 {usage.paid_attempts}/{usage.paid_limit} 次 · "
+            f"模型调用 {usage.llm_attempts} 次"
+        )
+        if usage.llm_provider:
+            lines.append(f"模型服务 · {usage.llm_provider}")
+        if usage.paid_requests:
+            labels = {
+                "success": "有数据",
+                "empty": "无可用数据",
+                "failed": "失败",
+                "pending": "未完成",
+            }
+            lines.extend(
+                f"- {item['source']} · {labels[item['outcome']]}" for item in usage.paid_requests
+            )
+            lines.append("按请求尝试统计，实际扣费以服务商为准。")
+        if usage.paid_limited:
+            lines.append(
+                "已达到上限，后续付费请求已拦截。"
+                if usage.paid_limit
+                else "未授权付费查询，已跳过付费数据源。"
+            )
+    else:
+        lines.append("离线样本，仅供演练。")
+    return run.report_markdown + "\n\n" + "\n\n".join(lines)
+
+
+async def _stream(
+    call: _ResearchCall,
+    body: s.ProductResearchPipelineRequest,
+) -> AsyncIterator[str]:
     loop = asyncio.get_running_loop()
-    stages: asyncio.Queue[PipelineStage | None] = asyncio.Queue()
+    stages: asyncio.Queue[tuple[PipelineStage, ToolResult[object]] | None] = asyncio.Queue()
     params = body.additional_params.copy()
     if body.timeframe:
         params["timeframe"] = body.timeframe
 
-    def emit(stage: PipelineStage) -> None:
-        loop.call_soon_threadsafe(stages.put_nowait, stage)
+    def emit(stage: PipelineStage, result: ToolResult[object]) -> None:
+        loop.call_soon_threadsafe(stages.put_nowait, (stage, result))
 
-    def run() -> PipelineRunResult:
+    def frame(index: int, stage: PipelineStage, result: ToolResult[object] | None) -> str:
+        if body.include_details:
+            return _event("stage", index=index, **_stage_detail(stage, result))
+        return _event("stage", index=index, stage=stage.value)
+
+    def run() -> tuple[PipelineRunResult, ResearchBudget]:
         token = stage_listener.set(emit)
         try:
-            return c.product_research_service.run_full_pipeline(
-                body.keyword, body.marketplace, additional_params=params
-            )
+            with research_request(call.limit) as budget:
+                result = call.service.run_full_pipeline(
+                    body.keyword,
+                    body.marketplace,
+                    additional_params=params,
+                    target_profit_margin=body.target_profit_margin,
+                )
+                return result, budget
         finally:
             stage_listener.reset(token)
             loop.call_soon_threadsafe(stages.put_nowait, None)
@@ -327,19 +503,21 @@ async def _stream(c: AppContainer, body: s.ProductResearchPipelineRequest) -> As
     task = asyncio.create_task(asyncio.to_thread(run))
     try:
         sent = 0
-        while (stage := await stages.get()) is not None:
+        while (completed := await stages.get()) is not None:
             sent += 1
-            yield _event("stage", index=sent, stage=stage.value)
-        result = await task
+            yield frame(sent, *completed)
+        result, budget = await task
         # Injected services may only expose the completed run.
         for index, item in enumerate(result.executed_stages[sent:], sent + 1):
-            yield _event("stage", index=index, stage=item.value)
+            yield frame(index, item, result.stage_results.get(item))
         stop = result.early_stop
+        usage = call.usage(result, budget)
         yield _event(
             "complete",
             early_stop=stop is not None,
             early_stop_reason=stop.reason_code if stop else None,
-            report_markdown=result.report_markdown,
+            report_markdown=_research_report(result, usage),
+            **usage.model_dump(),
         )
     except Exception:
         yield _event("error", detail="Research failed")
@@ -352,14 +530,55 @@ def create_app(
     *,
     knowledge_max_concurrent: int = 2,
     knowledge_queue_timeout_seconds: float = 5.0,
+    research_from_env: bool = False,
 ) -> FastAPI:
     c = container or build_default_container(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
-    accounts = c.account_service
+    demo_store = c.service_compliance_service.knowledge_store if container is None else None
     inquiry_cache: tuple[ServiceComplianceService, ServiceComplianceGraphRunner] | None = None
     inquiry_lock = Lock()
+    # The standalone app opens its workbench database only inside the lifespan.
+    purchases = plan_service(c, use_environment=not research_from_env)
+    operations_db = journal(configured=not research_from_env)
+
+    @asynccontextmanager
+    async def lifespan(server: FastAPI) -> AsyncIterator[None]:
+        nonlocal c, demo_store, inquiry_cache, purchases, operations_db
+        if not research_from_env:
+            yield
+            return
+        # Only the standalone workbench reads the environment. Never mutate the
+        # offline container, including the graph's cached service and model.
+        previous, previous_store = c, demo_store
+        offline_purchases = purchases
+        offline_operations_db = operations_db
+        c = build_workbench_container(
+            get_settings(),
+            knowledge_max_concurrent=knowledge_max_concurrent,
+            knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
+        )
+        server.state.container = c
+        purchases = plan_service(c, workbench=True)
+        operations_db = journal(workbench=True)
+        demo_store = c.service_compliance_service.knowledge_store
+        try:
+            yield
+        finally:
+            inquiry_cache = None
+            purchases.store.close()
+            purchases = offline_purchases
+            operations_db.close()
+            operations_db = offline_operations_db
+            c, demo_store = previous, previous_store
+            server.state.container = c
+
+    def check_research_input(*values: str) -> None:
+        if c.settings.research_data_mode == "http" and any(
+            not analyze_privacy(value).original_export_allowed for value in values
+        ):
+            raise HTTPException(422, "请移除个人信息后再调研")
 
     def active_customer_service() -> ServiceComplianceService:
         svc = c.service_compliance_service
@@ -389,6 +608,17 @@ def create_app(
         policy, body = rule
         if policy == "public":
             return
+        if research_from_env and (
+            (policy == "product-research" and c.settings.research_data_mode == "http")
+            or (path in LLM_PATHS and c.settings.llm_provider != "stub")
+        ):
+            # Keep paid collection and inference off legacy demo keys and remote clients.
+            if "authorization" not in request.headers:
+                raise AuthenticationError
+            if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+                raise PermissionDenied("Local workbench only")
+        if policy in {"service_cases", "operations"} and "authorization" not in request.headers:
+            raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
         if not protected and "authorization" not in request.headers:
             keys = request.headers.getlist("x-api-key")
@@ -419,7 +649,7 @@ def create_app(
                     _authorize_legacy(role, policy)
                 request.state.credential = role
             return
-        account = accounts.authenticate_token(_bearer(request))
+        account = c.account_service.authenticate_token(_bearer(request))
         request.state.account = account
         if policy == "admin":
             require_account_type(account, AccountType.ADMIN)
@@ -428,8 +658,12 @@ def create_app(
         elif not protected:
             request.state.credential = _authorize_business(account, policy, request, c)
 
-    api = FastAPI(dependencies=[Depends(authorize)], swagger_ui_oauth2_redirect_url=None)
+    api = FastAPI(
+        dependencies=[Depends(authorize)], swagger_ui_oauth2_redirect_url=None, lifespan=lifespan
+    )
     api.state.container = c
+    bind_purchase_plans(api, lambda: purchases)
+    bind_operations(api, lambda: c, lambda: operations_db)
 
     @api.exception_handler(AuthenticationError)
     async def unauthorized(request: Request, exc: AuthenticationError) -> JSONResponse:
@@ -445,12 +679,12 @@ def create_app(
 
     @api.post("/api/v1/auth/login")
     def login(body: s.LoginRequest) -> s.LoginResponse:
-        token, account = accounts.login(body.username, body.password.get_secret_value())
+        token, account = c.account_service.login(body.username, body.password.get_secret_value())
         return s.LoginResponse(access_token=token, account=s.AccountSummary.model_validate(account))
 
     @api.post("/api/v1/auth/logout")
     def logout(request: Request) -> dict[str, bool]:
-        accounts.logout(_bearer(request))
+        c.account_service.logout(_bearer(request))
         return {"ok": True}
 
     @api.get("/api/v1/auth/me")
@@ -461,13 +695,15 @@ def create_app(
     def account_list(request: Request) -> s.AccountList:
         actor = _actor(request)
         return s.AccountList(
-            accounts=[s.AccountSummary.model_validate(a) for a in accounts.list_accounts(actor)],
-            audit_entries=accounts.list_audit_entries(actor)[:50],
+            accounts=[
+                s.AccountSummary.model_validate(a) for a in c.account_service.list_accounts(actor)
+            ],
+            audit_entries=c.account_service.list_audit_entries(actor)[:50],
         )
 
     @api.post("/api/v1/admin/accounts")
     def create_account(request: Request, body: s.CreateBusinessAccount) -> s.AccountSummary:
-        account = accounts.create_business_account(
+        account = c.account_service.create_business_account(
             _actor(request),
             body.username,
             body.display_name,
@@ -479,7 +715,7 @@ def create_app(
 
     @api.post("/api/v1/admin/accounts/{account_id}/features")
     def features(request: Request, account_id: str, body: s.FeatureAssignment) -> s.AccountSummary:
-        account = accounts.assign_features(
+        account = c.account_service.assign_features(
             _actor(request), account_id, body.granted_features, body.approver_roles
         )
         return s.AccountSummary.model_validate(account)
@@ -487,13 +723,20 @@ def create_app(
     @api.post("/api/v1/admin/accounts/{account_id}/status")
     def status(request: Request, account_id: str, body: s.AccountStatus) -> s.AccountSummary:
         return s.AccountSummary.model_validate(
-            accounts.set_account_active(_actor(request), account_id, body.is_active)
+            c.account_service.set_account_active(_actor(request), account_id, body.is_active)
         )
 
     @api.get("/api/v1/maintainer/overview")
     def overview() -> s.MaintainerOverview:
+        registry = c.control_plane.policy_registry
+        active, autonomy = c.control_plane.policy_snapshot()
+        versions = registry.list_versions()
         return s.MaintainerOverview(
-            **health().model_dump(), policy_versions=c.control_plane.policy_registry.list_versions()
+            **health().model_dump(),
+            policy_versions=versions,
+            active_version=active.version,
+            autonomy_level=autonomy,
+            policies=tuple(s.PolicySummary.model_validate(registry.get(v)) for v in versions),
         )
 
     @api.exception_handler(PermissionDenied)
@@ -517,7 +760,14 @@ def create_app(
     def health() -> s.HealthResponse:
         tools = c.tool_registry.list_all()
         return s.HealthResponse(
-            settings=c.settings.safe_summary(),
+            settings=c.settings.safe_summary()
+            | {
+                "llm_enabled": c.settings.llm_provider != "stub",
+                "research_controls": True,
+                "paid_search_available": bool(
+                    c.settings.searchapi_api_key or c.settings.serpapi_api_key
+                ),
+            },
             modules=list(dict.fromkeys(t.module for t in tools)),
             tools_count=len(tools),
         )
@@ -529,28 +779,51 @@ def create_app(
             tools=registry.list_all() if module is None else registry.list_by_module(module)
         )
 
+    @api.post("/api/v1/product-research/profit")
+    def estimate_profit(body: s.ResearchProfitRequest) -> dict[str, object]:
+        params = body.model_dump(exclude={"marketplace"}, exclude_none=True)
+        check_research_input(*params.values())
+        result = c.product_research_service.estimate_profit(body.marketplace, params)
+        return _stage_detail(PipelineStage.PROFIT, result)
+
     @api.post("/api/v1/product-research/chat")
     def chat(body: s.ProductResearchChatRequest) -> s.ProductResearchChatResponse:
-        response = c.product_research_service.handle_query(body.query)
+        check_research_input(body.query, *(body.tool.params.values() if body.tool else ()))
+        call = _ResearchCall(c.product_research_service, c.settings, body)
+        with research_request(call.limit) as budget:
+            if body.tool:
+                response = call.service.run_single_tool(
+                    body.tool.stage, body.query, body.tool.marketplace, body.tool.params
+                )
+            else:
+                response = call.service.handle_query(body.query)
         run = response.pipeline_result
+        usage = call.usage(run, budget)
         tool = _json_value(response.tool_result)
         if tool is not None and not isinstance(tool, dict):
             raise TypeError("Expected a structured tool result")
+        parsed = response.parsed_intent
         return s.ProductResearchChatResponse(
-            intent=response.parsed_intent.intent.value,
+            intent=parsed.intent.value,
+            intent_source=None if body.tool else ("llm" if parsed.used_llm else "rules"),
+            keyword=parsed.keyword,
+            marketplace=parsed.marketplace,
+            additional_params=dict(parsed.additional_params),
             mode=response.route,
             answer=response.answer,
             tool_result=tool,
             early_stop_reason=run.early_stop.reason_code if run and run.early_stop else None,
             pipeline_stage_results=_stage_results(run) if run else [],
             pipeline_stages=[stage.value for stage in run.executed_stages] if run else [],
-            report_markdown=run.report_markdown if run else "",
+            report_markdown=_research_report(run, usage) if run else "",
+            **usage.model_dump(),
         )
 
     @api.post("/api/v1/product-research/pipeline/stream")
     async def stream(body: s.ProductResearchPipelineRequest) -> StreamingResponse:
+        check_research_input(body.keyword, body.timeframe or "", *body.additional_params.values())
         return StreamingResponse(
-            _stream(c, body),
+            _stream(_ResearchCall(c.product_research_service, c.settings, body), body),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -595,10 +868,10 @@ def create_app(
         role = governance_role(key)
         service = c.supply_chain_service
         RBACGuard.require(role, "configure_policy")
-        if body.register is None:
+        if body.registration is None:
             active = service.rollback_policy_version(body.version, actor_role=role)
         else:
-            policy = PolicyVersion(version=body.version, **body.register.model_dump())
+            policy = PolicyVersion(version=body.version, **body.registration.model_dump())
             active = service.register_policy_version(policy, actor_role=role, activate=True)
         return {
             "active_version": active.version,
@@ -628,12 +901,19 @@ def create_app(
         report = c.supply_chain_service.query_audit_dashboard(
             actor_role=governance_role(key), **body.model_dump()
         )
+        # The control plane also receives non-purchasing decisions (e.g. ad proposals).
+        # Neither their identifiers nor their counts belong in a procurement report.
+        records = tuple(
+            s.PurchaseDecision.model_validate(row)
+            for row in report.records
+            if row.action_type in {ActionType.DRAFT, ActionType.PURCHASE_ORDER}
+        )
         return s.AuditDashboardResponse(
-            total_count=report.total_count,
-            records=report.records,
-            by_outcome=dict(report.by_outcome),
-            by_risk_level=dict(report.by_risk_level),
-            by_policy_version=dict(report.by_policy_version),
+            total_count=len(records),
+            records=records,
+            by_outcome=Counter(row.outcome.value for row in records),
+            by_risk_level=Counter(row.risk_level.value for row in records),
+            by_policy_version=Counter(row.policy_version for row in records),
         )
 
     @api.post("/api/v1/supply-chain/explain")
@@ -655,14 +935,19 @@ def create_app(
             body.as_of or case.as_of,
             draft_key,
             service.policy_registry.active,
-            existing_draft=case.service.draft_repo.get_by_idempotency_key(draft_key),
+            open_purchases=purchases.open_purchases().get(case.sku, ()),
+            existing_draft=case.service.draft_repo.get_by_idempotency_key(draft_key)
+            if body.idempotency_key
+            else case.initial_draft,
         )
         return service.explain_decision(decision, actor_role=role)
 
     @api.post("/api/v1/procurement/v2/plan")
-    def procurement_v2_plan(body: s.ProcurementV2PlanRequest) -> object:
+    def procurement_v2_plan(request: Request, body: s.ProcurementV2PlanRequest) -> object:
         try:
-            result = c.procurement_v2_service.plan(**body.model_dump())
+            result = c.procurement_v2_service.plan(
+                **body.model_dump(), open_purchases=purchases.open_purchases()
+            )
         except UnknownProcurementScenarioError as exc:
             raise HTTPException(404, "Unknown procurement scenario") from exc
         if any(
@@ -671,7 +956,11 @@ def create_app(
             for issue in plan.validation_issues
         ):
             raise HTTPException(422, "Budget currency requires a matching exchange rate")
-        return _json_value(result)
+        payload = _json_value(result)
+        account = getattr(request.state, "account", None)
+        if account and result.status == "planned" and isinstance(payload, dict):
+            payload["preview_id"] = purchases.remember(account, result)
+        return payload
 
     @api.post("/api/v1/supply-chain/runs")
     def start_run(
@@ -679,22 +968,59 @@ def create_app(
     ) -> s.SupplyChainRunResponse:
         role = authenticated_role(key)
         case = supply_scenario(body)
-        checkpoint = case.service.run_end_to_end(
-            case.sku,
-            body.as_of or case.as_of,
-            actor_role=role,
-            idempotency_key=body.idempotency_key or uuid4().hex,
-        )
+        request_key = body.idempotency_key or uuid4().hex
+        with purchases.replenishing(case.sku, request_key) as orders:
+            checkpoint = case.service.run_end_to_end(
+                case.sku,
+                body.as_of or case.as_of,
+                actor_role=role,
+                idempotency_key=request_key,
+                open_purchases=orders,
+            )
         return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
 
     @api.post("/api/v1/supply-chain/runs/{run_id}/resume")
     def resume_run(
-        run_id: str, body: s.SupplyChainResumeRequest | None = None, key: KeyHeader = None
+        request: Request,
+        run_id: str,
+        body: s.SupplyChainResumeRequest | None = None,
+        key: KeyHeader = None,
     ) -> s.SupplyChainRunResponse:
-        checkpoint = c.supply_chain_service.resume_run(
-            run_id, actor_role=authenticated_role(key), as_of=body.as_of if body else None
-        )
+        with purchases.tracking(
+            getattr(request.state, "account", None),
+            run_id=run_id,
+            action="更新到货" if body and body.as_of else "执行采购单",
+            detail=str(body.as_of) if body and body.as_of else "",
+        ):
+            checkpoint = c.supply_chain_service.resume_run(
+                run_id, actor_role=authenticated_role(key), as_of=body.as_of if body else None
+            )
         return s.SupplyChainRunResponse.model_validate(checkpoint, from_attributes=True)
+
+    @api.get("/api/v1/approvals/pending-purchases")
+    def pending_purchases(request: Request) -> list[s.PendingPurchase]:
+        """Restrict pending decisions to outstanding roles on the current ticket."""
+        account = _actor(request)
+        pending = []
+        for run in purchases.pending_checkpoints():
+            assert run.approval_id
+            if not run.approval_policy or run.approval_policy.approval_id != run.approval_id:
+                continue
+            approval = c.control_plane.get_approval(run.approval_id)
+            if approval.state is not ApprovalState.PENDING:
+                continue
+            try:
+                derive_supply_chain_role(account, for_approval=True, approval=approval)
+            except PermissionDenied:
+                continue
+            pending.append(
+                s.PendingPurchase(
+                    run=s.SupplyChainRunResponse.model_validate(run, from_attributes=True),
+                    approvals_received=approval.approved_by,
+                    required_approvers=approval.required_approvers,
+                )
+            )
+        return pending
 
     @api.post("/api/v1/approvals/{approval_id}/decide")
     def decide_approval(
@@ -725,11 +1051,18 @@ def create_app(
                 else:
                     c.control_plane.reject_request(approval_id, role, body.reason)
                 snapshot = c.control_plane.get_approval(approval_id)
-            elif body.decision == "approve":
-                snapshot = service.approve_purchase_order(po_id, role)
             else:
-                service.reject_purchase_order(po_id, role, body.reason)
-                snapshot = c.control_plane.get_approval(approval_id)
+                with purchases.tracking(
+                    account,
+                    approval_id=approval_id,
+                    detail=body.reason,
+                    action="批准" if body.decision == "approve" else "驳回",
+                ):
+                    if body.decision == "approve":
+                        snapshot = service.approve_purchase_order(po_id, role)
+                    else:
+                        service.reject_purchase_order(po_id, role, body.reason)
+                        snapshot = c.control_plane.get_approval(approval_id)
         except UnauthorizedApproverError as exc:
             raise PermissionDenied("Not a required approver") from exc
         except (InvalidStateTransitionError, PurchaseOrderStateError) as exc:
@@ -750,12 +1083,19 @@ def create_app(
         service = (
             c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
         )
-        run = service.run_replenishment(
-            sku_key=case.sku,
-            as_of=body.as_of or case.as_of,
-            idempotency_key=body.idempotency_key or case.key,
-            actor_role=actor_role,
-        )
+        with purchases.replenishing(case.sku, body.idempotency_key) as orders:
+            # Implicit retries are scoped to the current demand. Explicit keys
+            # still conflict if the caller changes quantities under the same key.
+            default_key = case.key
+            if orders and not case.initial_draft:
+                default_key += f":open:{sum(order.qty for order in orders)}"
+            run = service.run_replenishment(
+                sku_key=case.sku,
+                as_of=body.as_of or case.as_of,
+                idempotency_key=body.idempotency_key or default_key,
+                actor_role=actor_role,
+                open_purchases=orders,
+            )
         logging.getLogger(__name__).info("Replenishment actor_role=%s", actor_role.value)
         d = run.decision
         calc = d.calculation
@@ -770,10 +1110,102 @@ def create_app(
             as_of=d.as_of,
             status=d.status.value,
             net_gap=calc.net_gap if calc else None,
+            open_purchase_qty=calc.open_purchase_qty if calc else 0,
+            pending_approval_qty=calc.pending_approval_qty if calc else 0,
+            remaining_gap=calc.remaining_gap if calc else None,
             suggested_qty=calc.suggested_qty if calc else None,
             stop_reason=d.stop_reason.value if d.stop_reason else None,
             requires_approval=approval,
         )
+
+    @api.get("/api/v1/supply-chain/overview")
+    def stock_overview(
+        request: Request, key: KeyHeader = None, case_id: str | None = None
+    ) -> list[s.StockPreview]:
+        """Use the same first matching scenario as replenish, without running a draft."""
+        role = governance_role(key)
+        RBACGuard.require(role, "supply_chain_read")
+        account = getattr(request.state, "account", None)
+        if account is not None:
+            role = derive_supply_chain_role(account)
+        cases = c.supply_cases
+        if case_id is not None:
+            if case_id not in cases:
+                raise HTTPException(404, "Unknown supply scenario")
+            cases = {case_id: cases[case_id]}
+        policy = c.control_plane.policy_registry.active
+        items: dict[str, s.StockPreview] = {}
+        purchases_by_sku = purchases.open_purchases()
+        for case in cases.values():
+            if case.sku in items:
+                continue
+            decision = case.service._preview_replenishment(
+                case.sku,
+                case.as_of,
+                case.key,
+                policy,
+                open_purchases=purchases_by_sku.get(case.sku, ()),
+                existing_draft=case.initial_draft,
+            )
+            stock, calc = decision.inventory, decision.calculation
+            rule = case.service.rule_repo.get_rule(case.sku)
+            draft_policy = None
+            suppliers = None
+            review = None
+            if calc and calc.suggested_qty and not decision.stop_reason:
+                # Replay never creates an approval, persists a draft or appends to the ledger.
+                if role in (Role.PLANNER, Role.BUYER, Role.ADMIN):
+                    draft_policy = c.control_plane.replay(
+                        ActionIntent(
+                            "preview",
+                            ActionType.DRAFT,
+                            case.sku,
+                            calc.cargo_value,
+                            True,
+                            case.key,
+                            role,
+                        ),
+                        policy.version,
+                    )
+                suppliers = case.screen_suppliers()
+                if suppliers.selected and rule and rule.carton > 0:
+                    review = case.service.preview_purchase(
+                        case.sku, suppliers.selected, calc.suggested_qty, rule.carton, role
+                    )
+            items[case.sku] = s.StockPreview(
+                sku=case.sku,
+                product_name=case.product_name,
+                stock_source=case.stock_source,
+                unverified_inbound=case.unverified_inbound,
+                as_of=case.as_of,
+                status=decision.status.value,
+                stop_reason=decision.stop_reason.value if decision.stop_reason else None,
+                on_hand=stock.on_hand if stock else None,
+                fba=stock.fba if stock else None,
+                reserved=stock.reserved if stock else None,
+                unavailable=stock.unavailable if stock else None,
+                daily_avg=calc.daily_avg if calc else None,
+                in_transit=calc.effective_in_transit if calc else None,
+                target_qty=calc.target_qty if calc else None,
+                net_gap=calc.net_gap if calc else None,
+                open_purchase_qty=calc.open_purchase_qty if calc else 0,
+                pending_approval_qty=calc.pending_approval_qty if calc else 0,
+                remaining_gap=calc.remaining_gap if calc else None,
+                suggested_qty=calc.suggested_qty if calc else None,
+                arrival=calc.target_arrival_date if calc else None,
+                carton=rule.carton if rule else None,
+                moq=rule.moq if rule else None,
+                cargo_amount=calc.cargo_value.to_display_str() if calc else None,
+                currency=calc.cargo_value.currency if calc else None,
+                lead_time_days=rule.lead_time_days if rule else None,
+                safety_days=rule.safety_days if rule else None,
+                rule_budget=rule.budget if rule else None,
+                deducted_shipment_ids=decision.deducted_shipment_ids,
+                draft_policy=draft_policy,
+                suppliers=suppliers,
+                purchase_review=review,
+            )
+        return list(items.values())
 
     @api.get("/api/v1/audit/ledger")
     def ledger() -> list[s.LedgerEntry]:
@@ -783,6 +1215,11 @@ def create_app(
                 policy_version=r.policy_version,
                 action_type=r.action_type.value,
                 decision=r.outcome.value,
+                risk_level=r.risk_level.value,
+                approval_id=r.approval_id,
+                idempotency_key=r.idempotency_key,
+                object_ref=r.object_ref,
+                created_at=r.created_at,
             )
             for r in c.control_plane.ledger.query()
         ]
@@ -805,20 +1242,63 @@ def create_app(
     def profit_hypotheses(body: s.DiscrepancyHypothesesRequest) -> EvidenceBackedHypothesisPack:
         return c.profit_service.propose_discrepancy_hypotheses(**body.model_dump())
 
+    def bridge_response(
+        result: ProfitBridgeResult, summaries: Sequence[CaliberSummary]
+    ) -> s.ProfitBridgeResponse:
+        response = s.ProfitBridgeResponse.model_validate(result)
+        response.calibers = [s.Caliber.model_validate(item) for item in summaries]
+        return response
+
+    @api.post("/api/v1/profit/preview")
+    def preview_bridge(body: s.ProfitDetailRequest) -> s.ProfitBridgeResponse:
+        return bridge_response(*c.profit_service.preview_profit_bridge(body.record()))
+
+    @api.post("/api/v1/profit/sku")
+    def sku_profit(body: s.SkuProfitRequest) -> s.SkuProfitResponse:
+        rows = c.profit_service.sku_profit_bridges(**body.model_dump())
+        if not rows:
+            raise HTTPException(404, "sku_not_found")
+        summary = compute_multi_sku_contribution([result for result, _ in rows])
+        return s.SkuProfitResponse(
+            lines=[bridge_response(*row) for row in rows],
+            summary=s.MultiSkuProfitResponse.model_validate(summary),
+        )
+
     @api.post("/api/v1/profit/bridge")
     def bridge(body: s.ProfitBridgeRequest) -> s.ProfitBridgeResponse:
         results = c.profit_service.compute_order_profit_bridge(body.order_no)
+        if not results:
+            raise HTTPException(404, "order_not_found")
         if len(results) != 1:
             raise ValueError("Expected a single golden order")
-        response = s.ProfitBridgeResponse.model_validate(results[0])
         (summaries,) = c.profit_service.summarize_order_calibers(body.order_no)
-        response.calibers = [s.Caliber.model_validate(item) for item in summaries]
-        return response
+        return bridge_response(results[0], summaries)
+
+    @api.post("/api/v1/profit/reconcile")
+    def reconcile(body: s.ReconciliationRequest) -> ReconciliationReport:
+        return c.profit_service.reconcile_period(**body.model_dump())
+
+    @api.post("/api/v1/profit/refund-evidence")
+    def refund_evidence(body: s.RefundEvidenceRequest) -> RefundCostReversalResult:
+        results = c.profit_service.compute_order_profit_bridge(body.order_no)
+        if len(results) != 1 or results[0].cogs_usd is None:
+            raise HTTPException(422, "single_order_cost_required")
+        return c.profit_service.evaluate_refund_reversal(
+            RefundCostReversalInput(
+                **body.model_dump(),
+                sku_key=results[0].sku_key,
+                original_net_cost=results[0].cogs_usd,
+            )
+        )
 
     @api.post("/api/v1/profit/multi-sku")
     def multi_sku(body: s.MultiSkuProfitRequest) -> s.MultiSkuProfitResponse:
         summary = c.profit_service.compute_multi_sku_profit(body.order_nos)
-        return s.MultiSkuProfitResponse.model_validate(summary)
+        coverage = c.profit_service.analyze_order_caliber_penetration(body.order_nos)
+        response = s.MultiSkuProfitResponse.model_validate(summary)
+        response.orders_requiring_backfill = list(coverage.orders_requiring_backfill)
+        response.caliber_differences = list(coverage.caliber_differences)
+        return response
 
     @api.post("/api/v1/profit/sensitivity")
     def sensitivity(body: s.SensitivityRequest) -> list[s.SensitivityResponse]:
@@ -859,6 +1339,7 @@ def create_app(
             start_date=body.start_date,
             end_date=body.end_date,
             campaign_id=body.campaign_id,
+            sku=body.sku,
         )
         return s.AdsFunnelResponse.model_validate(result)
 
@@ -893,6 +1374,7 @@ def create_app(
             start_date=body.start_date,
             end_date=body.end_date,
             campaign_id=body.campaign_id,
+            sku=body.sku,
         )
 
     @api.post("/api/v1/ads/diagnose")
@@ -900,6 +1382,7 @@ def create_app(
         case, result = ads_metrics(body)
         return s.AdsDiagnosisResponse(
             groups=[case.service.diagnose_funnel(group) for group in result.groups],
+            metrics=[s.FunnelGroup.model_validate(group) for group in result.groups],
             blocked_records=[s.BlockedRecord.model_validate(r) for r in result.blocked_records],
             is_partial=result.is_partial,
         )
@@ -907,11 +1390,20 @@ def create_app(
     @api.post("/api/v1/ads/mode-decision")
     def mode_decision(body: s.AdsModeRequest) -> BusinessModelDecision:
         case, result = ads_metrics(body)
-        if result.is_partial or len(result.groups) != 1:
+        groups = [
+            g
+            for g in result.groups
+            if (not body.currency or body.currency.upper() == g.group_key.currency)
+            and (
+                not body.attribution_window_days
+                or body.attribution_window_days == g.group_key.attribution_window_days
+            )
+        ]
+        if result.is_partial or len(groups) != 1:
             raise ValueError("Expected one complete currency and attribution group")
         return case.service.recommend_by_business_model(
             body.business_model,
-            result.groups[0],
+            groups[0],
             constraints=BusinessModelConstraints(
                 body.pre_ad_contribution_margin,
                 body.inventory_cover_days,
@@ -940,6 +1432,18 @@ def create_app(
             campaign_id=body.campaign_id,
             sku=body.sku,
         )
+        # A currency or window filter must never hide unclassifiable facts.
+        if any(not f.currency or (f.attribution_window_days or 0) <= 0 for f in facts):
+            raise ValueError("Incomplete currency or attribution window")
+        facts = tuple(
+            f
+            for f in facts
+            if (not body.currency or f.currency == body.currency.upper())
+            and (
+                not body.attribution_window_days
+                or f.attribution_window_days == body.attribution_window_days
+            )
+        )
         if any(fact.attributed_sales_cents > 0 and fact.spend_cents == 0 for fact in facts):
             raise HTTPException(400, "sales_without_spend_sync")
         return case.service.build_inventory_decision_card(
@@ -966,6 +1470,7 @@ def create_app(
             start_date=body.start_date,
             end_date=body.end_date,
             campaign_id=body.campaign_id,
+            sku=body.sku,
         )
 
     @api.post("/api/v1/ads/search-term-review")
@@ -982,6 +1487,12 @@ def create_app(
             expected_currencies=body.expected_currencies,
             expected_attribution_windows=body.expected_attribution_windows,
         )
+
+    @api.post("/api/v1/ads/experiments/preview")
+    def preview_experiment(
+        body: s.AdsExperimentRequest, key: KeyHeader = None
+    ) -> ExperimentSubmission:
+        return c.ads_service.preview_experiment(body.design(authenticated_role(key)))
 
     @api.post("/api/v1/ads/experiments")
     def experiment(body: s.AdsExperimentRequest, key: KeyHeader = None) -> ExperimentSubmission:
@@ -1002,8 +1513,52 @@ def create_app(
             raise HTTPException(status_code=401, detail="Missing credential")
         return key
 
+    @api.exception_handler(CaseConflictError)
+    async def case_conflict(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": "Conflicting customer service record"}, 409)
+
+    @api.exception_handler(MissingCaseError)
+    async def case_missing(request: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({"detail": "Unknown customer service record"}, 404)
+
+    @api.get("/api/v1/service/cases")
+    def list_cases(request: Request) -> list[CaseSummary]:
+        return ServiceJournal.for_account(_actor(request).account_id).summaries()
+
+    # Keep search terms (including order references) out of URL and access logs.
+    @api.post("/api/v1/service/cases/search")
+    def search_cases(request: Request, body: CaseQuery) -> CasePage:
+        return ServiceJournal.for_account(_actor(request).account_id).search(body)
+
+    @api.get("/api/v1/service/cases/{case_id}/links")
+    def case_links(request: Request, case_id: str) -> list[CaseLink]:
+        return ServiceJournal.for_account(_actor(request).account_id).links(case_id)
+
+    @api.get("/api/v1/service/cases/{case_id}")
+    def read_case(request: Request, case_id: str) -> Case:
+        return ServiceJournal.for_account(_actor(request).account_id).read(case_id)
+
+    @api.post("/api/v1/service/cases")
+    def record_case(request: Request, body: CaseAction) -> Case:
+        return ServiceJournal.for_account(_actor(request).account_id).record(body)
+
+    @api.post("/api/v1/service/conversations/turn")
+    def reply_to_buyer(request: Request, body: ChatTurn, key: KeyHeader = None) -> Case:
+        journal = ServiceJournal.for_account(_actor(request).account_id)
+        with c.knowledge_limiter.acquire_slot():
+            return journal.respond(
+                body,
+                active_customer_service(),
+                credential=service_credential(key),
+                as_of=knowledge_date(None),
+                region=c.region,
+                category=c.category,
+            )
+
     @api.post("/api/v1/service/returns/root-cause")
-    def root_cause(body: s.RootCauseRequest, key: KeyHeader = None) -> p1.ReturnRootCauseReport:
+    def root_cause(
+        body: s.ObservedRootCauseRequest, key: KeyHeader = None
+    ) -> p1.ReturnRootCauseReport:
         service_credential(key)
         with c.knowledge_limiter.acquire_slot():
             records = [
@@ -1020,6 +1575,7 @@ def create_app(
                 fulfilled_by_slice=body.fulfilled_by_slice,
                 window_label=body.window_label,
                 min_fulfilled_sample=body.min_fulfilled_sample,
+                observation_mature=body.observation_mature,
             )
 
     @api.post("/api/v1/service/draft")
@@ -1067,6 +1623,8 @@ def create_app(
 
     # 离线预审使用独立的合规索引，其他检索适配器沿用容器配置。
     precheck = load_service_p1_cases().acc_039_compliance_precheck_case
+    # Keep the dated sample policy out of buyer replies and configured knowledge stores.
+    history = load_service_p2_cases().acc_046_knowledge_version_history if demo_store else None
 
     @api.post("/api/v1/service/compliance-precheck")
     def compliance_precheck(
@@ -1104,7 +1662,15 @@ def create_app(
     ) -> p2.KnowledgeVersionAuditResult:
         credential = service_credential(key)
         with c.knowledge_limiter.acquire_slot():
-            return active_customer_service().audit_historical_conclusion(
+            service = active_customer_service()
+            if (
+                history
+                and service.knowledge_store is demo_store
+                and body.historical_record.rule_source == history.historical_record.rule_source
+                and body.historical_record.rule_section == history.historical_record.rule_section
+            ):
+                service = replace(service, knowledge_store=LocalHybridKnowledgeStore(history.rules))
+            return service.audit_historical_conclusion(
                 historical_record=p2.HistoricalConclusionRecord(
                     **body.historical_record.model_dump()
                 ),
@@ -1156,6 +1722,10 @@ def create_app(
                 usage_context=body.usage_context,
             )
         trace = state.retrieval_trace
+        # Only expose a positive match. The domain's compatibility fallback for
+        # unrelated questions is not evidence of a 3C complaint.
+        ticket = state.safety_escalation
+        triage = ticket if ticket and ticket.matched_signals else None
         return s.ServiceInquiryResponse(
             intent=state.parsed_intent.intent.value if state.parsed_intent else None,
             secondary_intents=tuple(i.value for i in state.parsed_intent.secondary_intents)
@@ -1169,6 +1739,9 @@ def create_app(
                 state.injection_assessment and state.injection_assessment.injection_detected
             ),
             safety_escalated=bool(state.safety_escalation and state.safety_escalation.escalated),
+            triage_category=triage.category.value if triage else None,
+            triage_next_steps=triage.next_steps if triage else None,
+            prohibited_actions=triage.prohibited_actions if triage else (),
             handoff_required=state.handoff_required,
             handoff_reason=state.handoff_reason,
             hits_count=len(trace.hits) if trace else 0,
@@ -1207,4 +1780,4 @@ def create_service_app() -> FastAPI:
     return api
 
 
-app = create_app()
+app = create_app(research_from_env=True)

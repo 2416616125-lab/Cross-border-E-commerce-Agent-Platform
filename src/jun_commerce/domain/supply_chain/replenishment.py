@@ -12,6 +12,7 @@ from .models import (
     ApprovalRoute,
     InTransitShipment,
     InventorySnapshot,
+    OpenPurchase,
     ReplenishmentCalculation,
     ReplenishmentDecision,
     ReplenishmentDraft,
@@ -72,6 +73,30 @@ def deduct_in_transit(
     return sum(deducted.values()), tuple(sorted(deducted))
 
 
+def purchase_coverage(
+    purchases: Sequence[OpenPurchase],
+    deducted_shipments: Sequence[tuple[str, int]],
+) -> tuple[int, int]:
+    """Return outstanding units and the subset still awaiting approval."""
+    # Only reconcile explicit PO references on shipments already deducted from stock.
+    # Unrelated shipments can have identical amounts and dates.
+    credited = dict(deducted_shipments)
+    unique: dict[str, OpenPurchase] = {}
+    for order in purchases:
+        if unique.setdefault(order.po_id, order) != order:
+            raise ValueError("Conflicting records for the same open PO")
+    total = pending = 0
+    for order in unique.values():
+        qty = order.qty
+        if order.erp_po_no:
+            shipped = credited.pop(order.erp_po_no, 0) + credited.pop(order.po_id, 0)
+            qty = max(0, qty - shipped)
+        total += qty
+        if order.pending_approval:
+            pending += qty
+    return total, pending
+
+
 def replenishment_approval_route(
     cargo: Money, low: Decimal, high: Decimal, currency: str, fx: ExchangeRate | None
 ) -> ApprovalRoute:
@@ -100,6 +125,7 @@ def evaluate_replenishment(
     inventory: InventorySnapshot | None,
     rule: ReplenishmentRule | None,
     shipments: Sequence[InTransitShipment] = (),
+    open_purchases: Sequence[OpenPurchase] = (),
     existing_draft: ReplenishmentDraft | None = None,
     low_threshold: Decimal = Decimal("10000"),
     high_threshold: Decimal = Decimal("500000"),
@@ -146,21 +172,28 @@ def evaluate_replenishment(
     stock = inventory.on_hand + inventory.fba + transit
     days = window.window_days
     shortfall = max(0, demand - stock * days)
+    matched = set(ids)
+    open_qty, pending_qty = purchase_coverage(
+        open_purchases, [(s.shipment_id, s.qty) for s in shipments if s.shipment_id in matched]
+    )
+    uncovered = max(0, shortfall - open_qty * days)
     if rule.carton <= 0:
         return stop(StopReason.INVALID_CARTON, "Carton size must be positive")
 
     daily_avg = _daily_avg(window)
-    base = max(shortfall, rule.moq * days)
+    base = max(uncovered, rule.moq * days)
     with localcontext(Context(prec=max(28, len(str(max(demand, base))) + 2))):
         target = Decimal(demand) / Decimal(days)
         gap = Decimal(shortfall) / Decimal(days)
         qty = 0
-        if shortfall:
+        if uncovered:
             cartons = Decimal(base) / Decimal(days * rule.carton)
             qty = int(cartons.to_integral_value(rounding=ROUND_CEILING)) * rule.carton
 
     cargo = rule.unit_cost.multiply(qty)
-    calculation = ReplenishmentCalculation(daily_avg, arrival, target, transit, gap, qty, cargo)
+    calculation = ReplenishmentCalculation(
+        daily_avg, arrival, target, transit, gap, qty, cargo, open_qty, pending_qty
+    )
     reused = False
     if existing_draft is not None and existing_draft.idempotency_key == idempotency_key:
         if not existing_draft.matches(sku_key, qty, cargo):

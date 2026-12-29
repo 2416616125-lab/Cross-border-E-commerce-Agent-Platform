@@ -80,6 +80,15 @@ class AccountService:
         require_account_type(actor, AccountType.ADMIN)
         return self._accounts.list_accounts()
 
+    def colleagues(self, actor: Account, feature: FeatureCode) -> tuple[str, ...]:
+        """Only names of active co-workers eligible for assignment to the same job."""
+        from jun_commerce.domain.shared.accounts import has_feature, require_feature
+
+        require_feature(actor, feature)
+        return tuple(
+            sorted(a.username for a in self._accounts.list_accounts() if has_feature(a, feature))
+        )
+
     def list_audit_entries(self, actor: Account) -> tuple[AccountAuditEntry, ...]:
         require_account_type(actor, AccountType.ADMIN)
         return self._accounts.audit_entries()

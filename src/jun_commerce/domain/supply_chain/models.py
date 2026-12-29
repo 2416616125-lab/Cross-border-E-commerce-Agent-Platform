@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 
-from jun_commerce.domain.shared.control_plane import ControlPlaneDecision, Role
+from jun_commerce.domain.shared.control_plane import ControlPlaneDecision, PolicyReplayResult, Role
 from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
 
@@ -44,6 +44,20 @@ class ArrivalTracking:
 
 
 @dataclass(frozen=True)
+class PurchaseReview:
+    """Capture the original quote and a non-binding MOQ comparison at planning time."""
+
+    quantity: int
+    supplier_moq: int
+    carton: int
+    total: Money
+    reference_quantity: int
+    reference_total: Money
+    extra_cost: Money
+    projected_policy: PolicyReplayResult | None
+
+
+@dataclass(frozen=True)
 class WorkflowCheckpoint:
     run_id: str
     sku_key: str
@@ -62,6 +76,9 @@ class WorkflowCheckpoint:
     detail: str = ""
     supplier_lead_time_days: int | None = None
     supplier_unit_price: Money | None = None
+    purchase_review: PurchaseReview | None = None
+    approval_policy: ControlPlaneDecision | None = None
+    draft_amount: Money | None = None
 
 
 class ReplenishmentStatus(str, Enum):  # noqa: UP042
@@ -201,6 +218,25 @@ class InTransitShipment:
 
 
 @dataclass(frozen=True)
+class OpenPurchase:
+    """An outstanding purchase order reserves demand, never sellable stock."""
+
+    po_id: str
+    qty: int
+    pending_approval: bool
+    erp_po_no: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_ints(self.qty)
+        if not isinstance(self.pending_approval, bool):
+            raise TypeError("Expected boolean approval status")
+        if self.qty <= 0 or not self.po_id.strip():
+            raise ValueError("Missing purchase order or nonpositive quantity")
+        if self.pending_approval and self.erp_po_no:
+            raise ValueError("Pending approval cannot have an ERP confirmation")
+
+
+@dataclass(frozen=True)
 class ReplenishmentRule:
     lead_time_days: int
     safety_days: int
@@ -258,6 +294,12 @@ class ReplenishmentCalculation:
     net_gap: Decimal
     suggested_qty: int
     cargo_value: Money
+    open_purchase_qty: int = 0
+    pending_approval_qty: int = 0
+
+    @property
+    def remaining_gap(self) -> Decimal:
+        return max(Decimal(0), self.net_gap - self.open_purchase_qty)
 
     def budget_stop_reason(
         self, *limits: Money | None, unit_price: Money | None = None
@@ -273,7 +315,14 @@ class ReplenishmentCalculation:
         return None
 
     def __post_init__(self) -> None:
-        _require_ints(self.effective_in_transit, self.suggested_qty)
+        _require_ints(
+            self.effective_in_transit,
+            self.suggested_qty,
+            self.open_purchase_qty,
+            self.pending_approval_qty,
+        )
+        if not 0 <= self.pending_approval_qty <= self.open_purchase_qty:
+            raise ValueError("Invalid open purchase quantities")
         _require_money(self.cargo_value)
         for value in (self.daily_avg, self.target_qty, self.net_gap):
             if not isinstance(value, Decimal) or not value.is_finite():
@@ -297,6 +346,13 @@ class ReplenishmentDecision:
     def to_summary_dict(self) -> dict[str, object]:
         """Keep calculation and inventory separate, with money in cents and currency."""
         result = asdict(self)
+        if self.calculation is not None:
+            if self.calculation.open_purchase_qty:
+                result["calculation"]["remaining_gap"] = self.calculation.remaining_gap
+            else:
+                # Keep the existing summary contract for standalone inventory calculations.
+                result["calculation"].pop("open_purchase_qty")
+                result["calculation"].pop("pending_approval_qty")
         if self.inventory is not None:
             result["inventory"] = {
                 "on_hand": self.inventory.on_hand,

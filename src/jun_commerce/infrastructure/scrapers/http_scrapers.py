@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from dataclasses import field as data_field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -20,7 +24,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener, urlopen
 
-from jun_commerce.config import validate_trends_proxy
+from jun_commerce.config import MAX_PAID_RESEARCH_REQUESTS, validate_trends_proxy
 from jun_commerce.domain.product_research.calculators import compute_supplier_sourcing
 from jun_commerce.domain.product_research.models import (
     CategoryNode,
@@ -72,10 +76,77 @@ def _transport(url: str, headers: dict[str, str], timeout: float) -> tuple[int, 
 
 
 T = TypeVar("T")
+_ProductKey = tuple[Marketplace, str, bytes]
 
 
 class _CollectionError(Exception):
     pass
+
+
+class _LimitReachedError(_CollectionError):
+    pass
+
+
+@dataclass
+class ResearchBudget:
+    """A single serial research execution, shared across stages, never across users."""
+
+    limit: int
+    attempts: list[str] = data_field(default_factory=list)
+    searches: dict[tuple[object, Marketplace, str], Sample[MarketListingSample]] = data_field(
+        default_factory=dict
+    )
+    limited: bool = False
+    # One entry per outbound attempt. Neither HTTP 200 nor a charged request
+    # implies that the requested evidence (e.g. reviews) was available.
+    outcomes: list[str] = data_field(default_factory=list)
+    direct_attempts: int = 0
+    cache_hits: int = 0
+    # One hit per historical data set. Detail and comments can have different ages.
+    _seen_products: set[tuple[_ProductKey, int]] = data_field(default_factory=set, repr=False)
+
+    def reserve(self, engine: str) -> None:
+        if len(self.attempts) >= self.limit:
+            self.limited = True
+            if not self.limit:
+                raise _LimitReachedError("未授权付费查询")
+            raise _LimitReachedError("达到本次调研付费请求上限")
+        self.attempts.append(engine)
+        self.outcomes.append("pending")
+
+
+@dataclass
+class _PaidResponse:
+    payload: dict[str, Any]
+    usable: bool = False
+
+    def organic_results(self) -> list[Any]:
+        items = self.payload["organic_results"]
+        if not isinstance(items, list):
+            raise _CollectionError("查询结果格式异常")
+        return items
+
+
+_BUDGET: ContextVar[ResearchBudget | None] = ContextVar("research_budget", default=None)
+
+
+@contextmanager
+def research_request(limit: int = MAX_PAID_RESEARCH_REQUESTS) -> Iterator[ResearchBudget]:
+    current = _BUDGET.get()
+    if current is not None:
+        previous = current.limit
+        current.limit = min(previous, limit)
+        try:
+            yield current
+        finally:
+            current.limit = previous
+        return
+    budget = ResearchBudget(min(limit, MAX_PAID_RESEARCH_REQUESTS))
+    token = _BUDGET.set(budget)
+    try:
+        yield budget
+    finally:
+        _BUDGET.reset(token)
 
 
 def _sample(
@@ -136,6 +207,13 @@ class _Cards(HTMLParser):
                 self.standard.append(self.row)
         if tag == "a" and a.get("href"):
             self.row.setdefault("url", a["href"])
+        if "asin" in self.row and not self.reviews:
+            # Visible counts may be abbreviated (9.1K). Use the full accessible count.
+            label = a.get("aria-label", "").strip()
+            if label.lower().endswith((" rating", " ratings", " review", " reviews")):
+                count = parse_amazon_review_count(label)
+                if count is not None:
+                    self.row.setdefault("review_count", count)
         if tag in {"br", "img", "input", "meta", "hr", "source", "link", "wbr"}:
             return
         field = ""
@@ -148,7 +226,9 @@ class _Cards(HTMLParser):
             field = "price"
         elif tokens & {"a-icon-alt", "rating", "review-star-rating", "acrPopover", "store-rating"}:
             field = "rating"
-        elif tokens & {"acrCustomerReviewText", "s-underline-text", "review-count"}:
+        elif tokens & {"acrCustomerReviewText", "review-count"} or (
+            tag == "span" and "s-underline-text" in tokens
+        ):
             field = "review_count"
         elif tokens & {"review-body", "text", "review-text"} and self.reviews:
             field = "text"
@@ -170,8 +250,11 @@ class _Cards(HTMLParser):
         for _, field, _, _ in reversed(self.fields):
             if not field:
                 continue
-            if field == "review_count" and parse_amazon_review_count(value) is None:
-                return
+            if field == "review_count":
+                if any("a-price" in frame[3] for frame in self.fields):
+                    return
+                if parse_amazon_review_count(value) is None:
+                    return
             if field == "price" and "asin" in self.row:
                 if any("a-text-price" in frame[3] for frame in self.fields):
                     return
@@ -493,11 +576,6 @@ def _timeline_series(timeline: object, source: str, *, native: bool) -> Sample[T
     return _complete_trends({"source": source, "data": data})
 
 
-def _trend_api_series(body: str, source: str) -> Sample[TrendPoint]:
-    timeline = json.loads(body, parse_float=Decimal)["interest_over_time"]["timeline_data"]
-    return _timeline_series(timeline, source, native=False)
-
-
 _PRODUCT_SOURCE = "SearchApi (Amazon Product)"
 _Product = tuple[list[MarketListingSample], list[ReviewSample]]
 
@@ -515,7 +593,7 @@ class _CachedProduct:
 
 
 _PRODUCT_LIMIT = 256
-_PRODUCTS: dict[tuple[Marketplace, str], _CachedProduct] = {}
+_PRODUCTS: dict[_ProductKey, _CachedProduct] = {}
 _CACHE_LOCK = Lock()
 _PRODUCT_LOCKS = tuple(Lock() for _ in range(64))
 
@@ -554,8 +632,11 @@ def _listing(
     data.setdefault("asin", row.get("ASIN", asin))
     if "评论数" in row:
         data.setdefault("review_count", row["评论数"])
-    if row.get("extracted_price") is not None:
-        data["price"] = row["extracted_price"]
+    if row.get("extracted_price") is not None or "currency" in row:
+        # A bare extracted number must not override a price in another currency.
+        if isinstance(row.get("price"), str) and row["price"].strip():
+            data.pop("extracted_price", None)
+        data["price"] = _product_price(data, market)
     data.setdefault(
         "review_count",
         row.get("reviews_count", row.get("ratings_total", row.get("reviews", row.get("ratings")))),
@@ -788,12 +869,19 @@ class HttpResearchDataProvider:
         self.max_retries = max_retries
         self.timeout_seconds = timeout_seconds
         self._searchapi_api_key = searchapi_api_key
+        # Share cached products only between collectors using the same account.
+        self._product_scope = hashlib.sha256((searchapi_api_key or "").encode()).digest()
         self._serpapi_api_key = serpapi_api_key
         self._supplier_catalog_path = supplier_catalog_path
         self._erp_supplier_fetcher = erp_supplier_fetcher
         self._transport = transport or _transport
         self._sleep = sleep_fn or time.sleep
         self._lock = Lock()
+        self._search_lock = Lock()
+        self._search_scope = object()
+        self._searches: dict[
+            tuple[Marketplace, str], tuple[float, Sample[MarketListingSample]]
+        ] = {}
         self._trends_proxy = trends_proxy
         self._reference = InMemoryResearchDataProvider()
         load_p1_data(self._reference)
@@ -803,6 +891,8 @@ class HttpResearchDataProvider:
         url: str,
         *,
         bearer: str | None = None,
+        paid: bool = False,
+        amazon_currency: str | None = None,
         once: bool = False,
         transport: Transport | None = None,
         check_anti_bot: bool = True,
@@ -810,17 +900,27 @@ class HttpResearchDataProvider:
         headers = {"User-Agent": "JunCommerce/1.0"}
         if bearer:
             headers["Authorization"] = "Bearer " + bearer
-        retries = 0 if once else self.max_retries
+        if amazon_currency:
+            # Amazon may otherwise localize prices to the collector's location.
+            headers["Cookie"] = f"i18n-prefs={amazon_currency}"
+        retries = 0 if once or paid else self.max_retries
         for attempt in range(retries + 1):
             try:
                 with self._lock:
                     if self.delay_seconds:
                         self._sleep(self.delay_seconds)
+                    if not paid and (budget := _BUDGET.get()):
+                        budget.direct_attempts += 1
                     status, body = (transport or self._transport)(
                         url, headers, self.timeout_seconds
                     )
                 if status == 200:
-                    if check_anti_bot and is_anti_bot_html(body):
+                    # A valid JSON product title or review can mention "captcha".
+                    if (
+                        check_anti_bot
+                        and not body.lstrip().startswith(("{", "["))
+                        and is_anti_bot_html(body)
+                    ):
                         raise _CollectionError("反爬页面")
                     return body
             except _CollectionError:
@@ -850,10 +950,11 @@ class HttpResearchDataProvider:
         asin: str = "",
         *,
         reviews: bool = False,
-        currency: str = "USD",
+        currency: str | None = None,
     ) -> list[dict[str, Any]]:
         try:
-            records = _records(self._get(url, once=reviews), asin, reviews, currency)
+            body = self._get(url, once=reviews, amazon_currency=currency)
+            records = _records(body, asin, reviews, currency or "USD")
             if not all(isinstance(row, dict) for row in records):
                 failures[name] = "响应解析失败"
             return [row for row in records if isinstance(row, dict)]
@@ -868,17 +969,43 @@ class HttpResearchDataProvider:
     ) -> Sample[MarketListingSample]:
         return self.fetch_competitors(keyword, marketplace)
 
-    def _search(self, engine: str, **params: str) -> dict[str, Any]:
-        url = "https://www.searchapi.io/api/v1/search?" + urlencode({"engine": engine, **params})
-        body = self._get(url, bearer=self._searchapi_api_key, once=True)
-        payload = json.loads(body, parse_float=Decimal)
-        if not isinstance(payload, dict) or payload.get("error"):
-            raise _CollectionError("查询失败")
-        return payload
+    @contextmanager
+    def _paid_query(self, engine: str, **params: str) -> Iterator[_PaidResponse]:
+        if self._searchapi_api_key:
+            endpoint = "https://www.searchapi.io/api/v1/search"
+        elif engine == "google_trends" and self._serpapi_api_key:
+            endpoint = "https://serpapi.com/search.json"
+            params["api_key"] = self._serpapi_api_key
+        else:
+            raise _CollectionError("未配置查询接口")
+        url = endpoint + "?" + urlencode({"engine": engine, **params})
+        with research_request() as budget:
+            budget.reserve(engine)
+            index = len(budget.attempts) - 1
+            outcome = "failed"
+            try:
+                # Count timeouts as attempts and never retry a paid request.
+                body = self._get(url, bearer=self._searchapi_api_key, paid=True)
+                payload = json.loads(body, parse_float=Decimal)
+                if not isinstance(payload, dict) or payload.get("error"):
+                    raise _CollectionError("查询失败")
+                result = _PaidResponse(payload)
+                yield result
+                outcome = "success" if result.usable else "empty"
+            finally:
+                budget.outcomes[index] = outcome
 
-    def _product(self, market: Marketplace, asin: str) -> _Product:
+    def _product(self, market: Marketplace, asin: str, *, reviews: bool = False) -> _Product:
         domain = "amazon." + _SITES[market][0]
-        payload = self._search("amazon_product", asin=asin, amazon_domain=domain)
+        with self._paid_query("amazon_product", asin=asin, amazon_domain=domain) as response:
+            rows = self._parse_product(response.payload, market, asin, domain)
+            response.usable = bool(rows[int(reviews)])
+            return rows
+
+    @staticmethod
+    def _parse_product(
+        payload: dict[str, Any], market: Marketplace, asin: str, domain: str
+    ) -> _Product:
         product = payload.get("product")
         if not isinstance(product, dict) or not product:
             product = payload.get("product_results", payload)
@@ -904,14 +1031,26 @@ class HttpResearchDataProvider:
     def _asin_rows(
         self, market: Marketplace, asin: str, failures: dict[str, str], *, reviews: bool
     ) -> tuple[_Product, bool, datetime]:
-        key = (market, asin.upper())
+        key = (market, asin.upper(), self._product_scope)
         # 查询与填充同一临界区，详情和评论并发回退只扣一次额度。
         with _PRODUCT_LOCKS[hash(key) % len(_PRODUCT_LOCKS)]:
             index = int(reviews)
+            budget = _BUDGET.get()
             with _CACHE_LOCK:
                 cached = _PRODUCTS.get(key) if self._searchapi_api_key else None
             if cached and cached.fresh(datetime.now(UTC), self.product_cache_ttl_seconds)[index]:
+                if budget and (key, index) not in budget._seen_products:
+                    budget.cache_hits += 1
+                    budget._seen_products.add((key, index))
                 return cached.rows, True, cached.updated_at[index]
+            if (
+                reviews
+                and budget
+                and ("amazon_product" in budget.attempts or "评论抽样" in failures)
+            ):
+                # Still accept cached comments, but don't fan out to every product page.
+                failures.setdefault("评论抽样", "每次调研最多付费查询一件商品的评论")
+                return ([], []), False, datetime.now(UTC)
             url = f"https://www.amazon.{_SITES[market][0]}/dp/{asin}"
             direct: _Product = ([], [])
             for row in self._rows(
@@ -939,13 +1078,18 @@ class HttpResearchDataProvider:
             if any(direct) or not self._searchapi_api_key:
                 return direct, False, datetime.now(UTC)
             try:
-                result = self._product(*key)
+                result = self._product(market, key[1], reviews=reviews)
                 now = datetime.now(UTC)
                 if any(result) and self.product_cache_ttl_seconds:
                     # 补齐缺失部分时保留另一部分的采集时间，避免延长旧数据的有效期。
                     old: _Product = (
                         cached.fresh(now, self.product_cache_ttl_seconds) if cached else ([], [])
                     )
+                    if budget:
+                        # Reusing comments from this run's product query is not a historical hit.
+                        for part, rows in enumerate(result):
+                            if rows and not old[part]:
+                                budget._seen_products.add((key, part))
                     entry = _CachedProduct(
                         (old[0] or result[0], old[1] or result[1]),
                         (
@@ -960,10 +1104,14 @@ class HttpResearchDataProvider:
                             _PRODUCTS.pop(next(iter(_PRODUCTS)))
                 failures.pop(asin, None)
                 return result, True, now
+            except _LimitReachedError as exc:
+                failures["评论抽样" if reviews else asin] = str(exc)
+                return direct, False, datetime.now(UTC)
             except Exception:
                 failures[asin] = "商品查询失败"
                 return direct, True, datetime.now(UTC)
 
+    @research_request()
     def fetch_competitors(
         self, keyword: str, marketplace: Marketplace, asins: Sequence[str] = ()
     ) -> Sample[MarketListingSample]:
@@ -985,6 +1133,38 @@ class HttpResearchDataProvider:
                 updated_at=min(stamps, default=None),
             )
 
+        # Share failures within a run, but only successful samples across runs.
+        key = (marketplace, keyword)
+        budget = _BUDGET.get()
+        request_key = (self._search_scope, marketplace, keyword)
+        if budget and request_key in budget.searches:
+            return budget.searches[request_key]
+        with self._search_lock:
+            previous = self._searches.get(key)
+            if previous and previous[0] > time.monotonic():
+                if budget:
+                    budget.cache_hits += 1
+                    budget.searches[request_key] = previous[1]
+                return previous[1]
+            sample = self._search_listings(keyword, marketplace)
+            if budget:
+                budget.searches[request_key] = sample
+            if (
+                sample[0]
+                and not isinstance(sample[0], IncompleteRows)
+                and self.product_cache_ttl_seconds
+            ):
+                self._searches.pop(key, None)
+                self._searches[key] = (time.monotonic() + self.product_cache_ttl_seconds, sample)
+                if len(self._searches) > 128:
+                    self._searches.pop(next(iter(self._searches)))
+            return sample
+
+    def _search_listings(
+        self, keyword: str, marketplace: Marketplace
+    ) -> Sample[MarketListingSample]:
+        rows: list[MarketListingSample] = []
+        failures: dict[str, str] = {}
         domain = "amazon." + _SITES[marketplace][0]
         url = f"https://www.{domain}/s?" + urlencode({"k": keyword})
         for record in self._rows(
@@ -995,19 +1175,35 @@ class HttpResearchDataProvider:
                 rows.append(sample)
             else:
                 failures["Amazon"] = "商品解析失败"
-        if rows or not self._searchapi_api_key:
+        if not self._searchapi_api_key or any(row.price is not None for row in rows):
             return _sample(rows, "Amazon 搜索", failures)
-        failures.clear()
+        backup: list[MarketListingSample] = []
+        backup_failures: dict[str, str] = {}
+        priced = False
         try:
-            for item in self._search("amazon_search", q=keyword, amazon_domain=domain)[
-                "organic_results"
-            ]:
-                if isinstance(item, dict) and (sample := _listing(item, marketplace)):
-                    rows.append(sample)
+            with self._paid_query("amazon_search", q=keyword, amazon_domain=domain) as response:
+                for item in response.organic_results():
+                    if isinstance(item, dict) and (sample := _listing(item, marketplace)):
+                        backup.append(sample)
+                    else:
+                        backup_failures["Amazon"] = "商品解析失败"
+                priced = response.usable = any(row.price is not None for row in backup)
+        except _LimitReachedError as exc:
+            failures["付费查询"] = str(exc)
+            if rows:
+                failures["Amazon"] = "缺少站点币种价格"
+            return _sample(rows, "Amazon 搜索", failures)
         except Exception:
-            failures["Amazon"] = "搜索失败"
-        return _sample(rows, "SearchApi (Amazon Search)", failures)
+            backup_failures["Amazon"] = "搜索失败"
+        if rows and not priced:
+            # Preserve the original sample without mixing rows from separate searches.
+            failures["Amazon"] = "缺少站点币种价格"
+            return _sample(rows, "Amazon 搜索", failures)
+        if backup and not priced:
+            backup_failures["Amazon"] = "缺少站点币种价格"
+        return _sample(backup, "SearchApi (Amazon Search)", backup_failures)
 
+    @research_request()
     def fetch_reviews(
         self, asins: Sequence[str], marketplace: Marketplace, max_reviews: int = 100
     ) -> Sample[ReviewSample]:
@@ -1030,6 +1226,7 @@ class HttpResearchDataProvider:
             updated_at=min(stamps, default=None),
         )
 
+    @research_request()
     def fetch_trend_series(
         self, keyword: str, marketplace: Marketplace, timeframe: str = "12m"
     ) -> Sample[TrendPoint]:
@@ -1069,29 +1266,25 @@ class HttpResearchDataProvider:
             if "default" in payload:
                 result = _timeline_series(payload["default"]["timelineData"], source, native=True)
             else:
-                result = _complete_trends(payload)
+                result = _complete_trends({**payload, "source": source})
             if result[0]:
                 return result
         except Exception:
             _LOG.warning("趋势序列不可用")
         if self._searchapi_api_key or self._serpapi_api_key:
-            params = dict(
-                engine="google_trends", q=keyword, geo=geo, date=period, data_type="TIMESERIES"
-            )
             try:
-                if self._searchapi_api_key:
-                    source = "SearchApi (Google Trends)"
-                    endpoint = "https://www.searchapi.io/api/v1/search"
-                else:
-                    source = "SerpApi (Google Trends)"
-                    endpoint = "https://serpapi.com/search.json"
-                    params["api_key"] = self._serpapi_api_key or ""
-                body = self._get(
-                    endpoint + "?" + urlencode(params), bearer=self._searchapi_api_key, once=True
-                )
-                result = _trend_api_series(body, source)
-                if result[0]:
-                    return result
+                vendor = "SearchApi" if self._searchapi_api_key else "SerpApi"
+                source = f"{vendor} (Google Trends)"
+                with self._paid_query(
+                    "google_trends", q=keyword, geo=geo, date=period, data_type="TIMESERIES"
+                ) as response:
+                    timeline = response.payload["interest_over_time"]["timeline_data"]
+                    result = _timeline_series(timeline, source, native=False)
+                    response.usable = len(result[0]) >= 2
+                    if result[0]:
+                        return result
+            except _LimitReachedError:
+                source = "Google Trends"
             except Exception:
                 _LOG.warning("趋势备用查询失败")
         return _sample((), source)
@@ -1126,6 +1319,7 @@ class HttpResearchDataProvider:
             _LOG.warning("搜索建议不可用")
         return _sample(rows[:max_keywords], "Amazon Autocomplete (estimated volume and CPC)")
 
+    @research_request()
     def fetch_suppliers(
         self,
         product_name: str,
@@ -1152,7 +1346,8 @@ class HttpResearchDataProvider:
                     offers.append(_offer(row, platform, url))
                 except (KeyError, ValueError, TypeError, InvalidOperation, AttributeError):
                     failures[platform] = "报价解析失败"
-        source = "1688 / Alibaba（缺失营收以 0 占位）"
+        source = " / ".join(platform for platform in urls if platform in platforms)
+        source += "（缺失营收以 0 占位）"
         if not offers and (self._supplier_catalog_path or self._erp_supplier_fetcher):
             sources = []
             fallback_failures = {}
@@ -1174,24 +1369,39 @@ class HttpResearchDataProvider:
             failures = fallback_failures
             offers = [o for o in offers if o.platform in platforms]
         if not offers and self._searchapi_api_key:
-            source = "SearchApi (1688 / Alibaba)"
-            failures = {}
+            queried = []
+            paid_failures: dict[str, str] = {}
             for platform, engine in (("1688", "search_1688"), ("Alibaba", "alibaba_search")):
                 if platform not in platforms:
                     continue
                 try:
-                    results = self._search(engine, q=product_name)["organic_results"]
-                    if not isinstance(results, list):
-                        raise ValueError("invalid results")
-                    for item in results:
-                        if not isinstance(item, dict):
-                            continue
-                        try:
-                            offers.append(_search_offer(item, platform))
-                        except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
-                            failures[platform] = "报价解析失败"
+                    with self._paid_query(engine, q=product_name) as response:
+                        for item in response.organic_results():
+                            if not isinstance(item, dict):
+                                paid_failures[platform] = "报价解析失败"
+                                continue
+                            try:
+                                offers.append(_search_offer(item, platform))
+                                response.usable = True
+                            except (
+                                KeyError,
+                                ValueError,
+                                TypeError,
+                                ArithmeticError,
+                                AttributeError,
+                            ):
+                                paid_failures[platform] = "报价解析失败"
+                except _LimitReachedError as exc:
+                    paid_failures[platform] = str(exc)
+                    continue
                 except Exception:
-                    failures[platform] = "报价查询失败"
+                    paid_failures[platform] = "报价查询失败"
+                queried.append(platform)
+            if queried:
+                source = f"SearchApi ({' / '.join(queried)})"
+                failures = paid_failures
+            else:
+                failures.update(paid_failures)
         # 无汇率时按币种分别筛选，禁止跨币种比较。
         filtered: list[SupplierOffer] = []
         for currency in dict.fromkeys(o.unit_price.currency for o in offers):

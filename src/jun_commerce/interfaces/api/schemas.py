@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from re import fullmatch
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -27,7 +28,13 @@ from jun_commerce.domain.ads_operations import (
 )
 from jun_commerce.domain.procurement_v2.models import ProfitMetric
 from jun_commerce.domain.procurement_v2.planner import SKU_IDENTIFIER
-from jun_commerce.domain.product_research.models import Marketplace
+from jun_commerce.domain.product_research.intent import normalize_timeframe
+from jun_commerce.domain.product_research.models import SCORE_DIMENSIONS, Marketplace, PipelineStage
+from jun_commerce.domain.profit_reconciliation import (
+    FxMetadata,
+    OrderEconomicRecord,
+    RefundDisposalType,
+)
 from jun_commerce.domain.profit_reconciliation.models import DeductionScopeItem, DeductionStatus
 from jun_commerce.domain.profit_reconciliation.p2_governance import (
     MonthEndAdjustment,
@@ -37,18 +44,24 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
 from jun_commerce.domain.service_compliance import p2_governance as p2
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
-from jun_commerce.domain.shared import ApprovalState, Money, StopReason
+from jun_commerce.domain.shared import ApprovalState, ExchangeRate, Money, StopReason
 from jun_commerce.domain.shared.accounts import AccountAuditEntry, AccountType, FeatureCode
 from jun_commerce.domain.shared.control_plane import (
-    ActionLedgerRecord,
     ActionType,
     AutonomyLevel,
+    ControlPlaneDecision,
     PolicyOutcome,
+    PolicyReplayResult,
     RiskLevel,
     Role,
 )
 from jun_commerce.domain.shared.tools import ToolDescriptor
-from jun_commerce.domain.supply_chain.models import ArrivalTracking, CheckpointStatus
+from jun_commerce.domain.supply_chain import SupplierSelectionResult
+from jun_commerce.domain.supply_chain.models import (
+    ArrivalTracking,
+    CheckpointStatus,
+    PurchaseReview,
+)
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4096)]
 
@@ -69,12 +82,108 @@ class ToolListResponse(BaseModel):
     tools: tuple[ToolDescriptor, ...]
 
 
-class ProductResearchChatRequest(RequestModel):
+class ResearchOptions(RequestModel):
+    # Paid fallback always requires an explicit per-request budget.
+    paid_request_limit: StrictInt = Field(default=0, ge=0)
+    use_llm: StrictBool = True
+
+
+class ResearchToolSelection(RequestModel):
+    """A user-selected tool bypasses intent classification and cannot start a pipeline."""
+
+    stage: PipelineStage
+    marketplace: Marketplace
+    params: dict[str, Text] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_tool_parameters(self) -> "ResearchToolSelection":
+        allowed = {
+            "market_overview": set(),
+            "trend": {"timeframe"},
+            "category": {"category_name", "max_depth"},
+            "competitor": {"asins"},
+            "review": {"asins", "max_reviews"},
+            "keyword": {"max_keywords"},
+            "supplier": {"platforms", "currency", "min_price", "max_price", "max_moq"},
+            "score": set(SCORE_DIMENSIONS),
+        }
+        params = self.params
+        if self.stage.value not in allowed or params.keys() - allowed[self.stage.value]:
+            raise ValueError("Invalid parameters for research tool")
+        if "timeframe" in params and not normalize_timeframe(params["timeframe"]):
+            raise ValueError("Invalid timeframe")
+        for key, ceiling in (
+            ("max_keywords", 100),
+            ("max_reviews", 500),
+            ("max_moq", 10000000),
+            ("max_depth", 10),
+        ):
+            if key in params and (
+                not params[key].isdecimal() or not 1 <= int(params[key]) <= ceiling
+            ):
+                raise ValueError("Invalid count")
+        if self.stage is PipelineStage.REVIEW and "asins" not in params:
+            raise ValueError("Missing ASIN")
+        if "asins" in params:
+            asins = params["asins"].split(",")
+            if len(asins) > 20 or any(
+                not a.isascii() or not a.isalnum() or len(a) > 20 for a in asins
+            ):
+                raise ValueError("Invalid ASIN list")
+        if self.stage is PipelineStage.SCORE and (
+            set(params) != set(SCORE_DIMENSIONS)
+            or any(not score.isdecimal() or not 0 <= int(score) <= 100 for score in params.values())
+        ):
+            raise ValueError("Scores must be between 0 and 100")
+        if self.stage is PipelineStage.SUPPLIER:
+            if set(params.get("platforms", "1688,Alibaba").split(",")) - {"1688", "Alibaba"}:
+                raise ValueError("Invalid supplier platform")
+            if params.get("currency", "USD") not in {"CNY", "USD"}:
+                raise ValueError("Invalid supplier currency")
+            if any(
+                not fullmatch(r"[0-9]{1,12}(?:[.][0-9]{1,2})?", params[k])
+                for k in ("min_price", "max_price")
+                if k in params
+            ):
+                raise ValueError("Invalid price")
+            prices = [
+                Money.from_str(params[k], params.get("currency", "USD")).cents
+                for k in ("min_price", "max_price")
+                if k in params
+            ]
+            if any(value < 0 for value in prices) or prices != sorted(prices):
+                raise ValueError("Invalid price range")
+        return self
+
+
+class ProductResearchChatRequest(ResearchOptions):
+    tool: ResearchToolSelection | None = None
     query: Text = Field(validation_alias=AliasChoices("query", "user_input", "message"))
 
 
-class ProductResearchChatResponse(BaseModel):
+class ResearchUsage(BaseModel):
+    research_data_mode: str | None = None
+    direct_attempts: int | None = None
+    cache_hits: int = 0
+    paid_attempts: int | None = None
+    paid_limit: int | None = None
+    paid_limited: bool = False
+    paid_requests: list[dict[str, str]] = Field(default_factory=list)
+    llm_provider: str | None = None
+    llm_attempts: int | None = None
+    report_source: Literal["llm", "rules", "fallback"] | None = None
+    report_reason: str = ""
+    narrative_summary: str = ""
+    narrative_action: str = ""
+    report_fallback_used: bool = False
+
+
+class ProductResearchChatResponse(ResearchUsage):
     intent: str
+    intent_source: Literal["llm", "rules"] | None = None
+    keyword: str = ""
+    marketplace: Marketplace | None = None
+    additional_params: dict[str, str] = Field(default_factory=dict)
     mode: str
     answer: str
     tool_result: dict[str, object] | None = None
@@ -84,11 +193,25 @@ class ProductResearchChatResponse(BaseModel):
     report_markdown: str
 
 
-class ProductResearchPipelineRequest(RequestModel):
+class ResearchProfitRequest(RequestModel):
+    marketplace: Marketplace
+    selling_price: Text
+    cost_price: Text
+    shipping_fee: Text
+    duty_rate: Text
+    weight_grams: Text
+    size_tier: Text
+    category: Text | None = None
+    fee_schedule_version: Text | None = None
+
+
+class ProductResearchPipelineRequest(ResearchOptions):
     keyword: Text
     marketplace: Marketplace = Marketplace.US
     timeframe: Text | None = None
     additional_params: dict[str, str] = Field(default_factory=dict)
+    target_profit_margin: Decimal | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+    include_details: StrictBool = False
 
 
 def _validate_requested_sku(item: str) -> str:
@@ -129,6 +252,10 @@ class SupplyChainResumeRequest(RequestModel):
 
 class SupplyChainRunResponse(BaseModel):
     run_id: str
+    sku_key: str
+    as_of: date
+    supplier_lead_time_days: int | None
+    supplier_unit_price: Money | None
     status: CheckpointStatus
     detail: str = ""
     suggested_qty: int | None
@@ -139,6 +266,15 @@ class SupplyChainRunResponse(BaseModel):
     stop_reason: StopReason | None
     erp_po_no: str | None
     arrival_tracking: ArrivalTracking | None
+    purchase_review: PurchaseReview | None = None
+    approval_policy: ControlPlaneDecision | None = None
+    draft_amount: Money | None = None
+
+
+class PendingPurchase(BaseModel):
+    run: SupplyChainRunResponse
+    approvals_received: tuple[str, ...]
+    required_approvers: tuple[str, ...]
 
 
 class ApprovalDecisionRequest(RequestModel):
@@ -159,9 +295,49 @@ class SupplyChainReplenishResponse(BaseModel):
     as_of: date
     status: str
     net_gap: Decimal | None
+    open_purchase_qty: int = 0
+    pending_approval_qty: int = 0
+    remaining_gap: Decimal | None = None
     suggested_qty: int | None
     stop_reason: str | None
     requires_approval: bool
+
+
+class StockPreview(BaseModel):
+    """Read-only calculation for one SKU. Missing inputs never imply zero stock."""
+
+    product_name: str = ""
+    stock_source: str = "演示案例"
+    unverified_inbound: int | None = None
+
+    sku: str
+    as_of: date
+    status: str
+    stop_reason: str | None
+    on_hand: int | None
+    fba: int | None
+    reserved: int | None
+    unavailable: int | None
+    daily_avg: Decimal | None
+    in_transit: int | None
+    target_qty: Decimal | None
+    net_gap: Decimal | None
+    open_purchase_qty: int = 0
+    pending_approval_qty: int = 0
+    remaining_gap: Decimal | None = None
+    suggested_qty: int | None
+    arrival: date | None
+    carton: int | None
+    moq: int | None
+    cargo_amount: str | None
+    currency: str | None
+    lead_time_days: int | None = None
+    safety_days: int | None = None
+    rule_budget: Money | None = None
+    deducted_shipment_ids: tuple[str, ...] = ()
+    draft_policy: PolicyReplayResult | None = None
+    suppliers: SupplierSelectionResult | None = None
+    purchase_review: PurchaseReview | None = None
 
 
 class LedgerEntry(BaseModel):
@@ -169,10 +345,88 @@ class LedgerEntry(BaseModel):
     policy_version: str
     action_type: str
     decision: str
+    risk_level: str
+    approval_id: str | None
+    idempotency_key: str
+    object_ref: str
+    created_at: datetime | None
 
 
 class ProfitBridgeRequest(RequestModel):
     order_no: Text = "P1"
+
+
+class SkuProfitRequest(RequestModel):
+    store_id: Text
+    period: Annotated[str, StringConstraints(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")]
+    sku_key: Text
+
+
+_Price = Annotated[str, StringConstraints(pattern=r"^\d{1,15}(\.\d{1,2})?$")]
+
+
+class ProfitDetailRequest(RequestModel):
+    """One explicit, unsaved USD order line. Never infer missing deductions."""
+
+    store_id: Text
+    order_no: Text
+    sku_key: Text
+    business_date: date
+    as_of: date
+    caliber_version: Text = "v1"
+    gross_sales: _Price
+    discount: _Price
+    refund: _Price
+    platform_fee: _Price | None = None
+    fulfillment_fee: _Price | None = None
+    ad_fee: _Price | None = None
+    cash_received: _Price | None = None
+    settlement_amount: _Price | None = None
+    cogs_usd: _Price | None = None
+    cogs_cny: _Price | None = None
+    fx_rate: Annotated[str, StringConstraints(pattern=r"^\d{1,8}(\.\d{1,12})?$")] | None = None
+    fx_date: date | None = None
+    fx_source: Text | None = None
+
+    @model_validator(mode="after")
+    def check_line(self) -> "ProfitDetailRequest":
+        if self.business_date > self.as_of:
+            raise ValueError("业务日晚于观察日")
+        if self.cogs_cny is not None and self.cogs_usd is not None:
+            raise ValueError("采购成本只填写一个币种")
+        if self.cogs_cny is None and any((self.fx_rate, self.fx_date, self.fx_source)):
+            raise ValueError("人民币成本折算时才填写汇率")
+        if self.fx_rate and Decimal(self.fx_rate) <= 0:
+            raise ValueError("汇率必须大于零")
+        return self
+
+    def record(self) -> OrderEconomicRecord:
+        def amount(raw: str | None, currency: str = "USD") -> Money | None:
+            return Money.from_str(raw, currency) if raw is not None else None
+
+        fx = None
+        if self.fx_rate and self.fx_date and self.fx_source:
+            fx = ExchangeRate(Decimal(self.fx_rate), self.fx_date, self.fx_source)
+        return OrderEconomicRecord(
+            order_no=self.order_no,
+            store_id=self.store_id,
+            sku_key=self.sku_key,
+            business_date=self.business_date,
+            as_of=self.as_of,
+            caliber_version=self.caliber_version,
+            source_system="手工录入",
+            gross_sales=Money.from_str(self.gross_sales, "USD"),
+            discount=Money.from_str(self.discount, "USD"),
+            refund=Money.from_str(self.refund, "USD"),
+            platform_fee=amount(self.platform_fee),
+            fulfillment_fee=amount(self.fulfillment_fee),
+            ad_fee=amount(self.ad_fee),
+            cogs_usd=amount(self.cogs_usd),
+            cogs_cny=amount(self.cogs_cny, "CNY"),
+            fx_rate=fx,
+            cash_received=amount(self.cash_received),
+            settlement_amount=amount(self.settlement_amount),
+        )
 
 
 class Projection(BaseModel):
@@ -203,11 +457,21 @@ class Caliber(Projection):
     )
     currency: str | None = Field(validation_alias=AliasPath("amount", "currency"), default=None)
     deduction_scope: Scope
+    evidence_sources: list[str]
     note: str | None
 
 
 class ProfitBridgeResponse(Projection):
     order_no: str
+    sku_key: str
+    gross_sales: Decimal = Field(validation_alias=AliasPath("gross_sales", "amount_decimal"))
+    cogs_cny: Decimal | None = Field(
+        validation_alias=AliasPath("cogs_cny", "amount_decimal"), default=None
+    )
+    cogs_usd: Decimal | None = Field(
+        validation_alias=AliasPath("cogs_usd", "amount_decimal"), default=None
+    )
+    fx_metadata: FxMetadata | None
     currency: str
     as_of: date
     business_date: date
@@ -255,6 +519,28 @@ class MultiSkuProfitResponse(Projection):
     deduction_scope: list[Deduction]
     missing_or_blocked_reason: str | None
     incomplete_sku_keys: list[str]
+    orders_requiring_backfill: list[str] = Field(default_factory=list)
+    caliber_differences: list[str] = Field(default_factory=list)
+
+
+class SkuProfitResponse(BaseModel):
+    lines: list[ProfitBridgeResponse]
+    summary: MultiSkuProfitResponse
+
+
+class ReconciliationRequest(RequestModel):
+    store_id: Text
+    period: Text
+    as_of: date
+    resolution_deadlines: dict[Text, date] | None = None
+
+
+class RefundEvidenceRequest(RequestModel):
+    order_no: Text
+    refund_type: RefundDisposalType
+    inspection_record_id: Text | None = None
+    inventory_disposal_record_id: Text | None = None
+    cost_reversal_evidence: Text | None = None
 
 
 class SensitivityRequest(RequestModel):
@@ -320,9 +606,17 @@ class AdsFunnelRequest(RequestModel):
     start_date: date | None = None
     end_date: date | None = None
     campaign_id: Text | None = None
+    sku: Text | None = None
+
+    @model_validator(mode="after")
+    def check_dates(self) -> "AdsFunnelRequest":
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("开始日期不得晚于结束日期")
+        return self
 
 
 class FunnelGroup(Projection):
+    store_id: str = Field(validation_alias=AliasPath("group_key", "store_id"))
     currency: str = Field(validation_alias=AliasPath("group_key", "currency"))
     attribution_window_days: int = Field(
         validation_alias=AliasPath("group_key", "attribution_window_days")
@@ -341,11 +635,17 @@ class FunnelGroup(Projection):
     acos: Decimal | None
     acos_display: str | None
     roas: Decimal | None
+    naive_row_avg_acos_display: str | None
+    attribution_mature: bool
+    attribution_maturity_note: str
+    low_sample_warning: str | None
 
 
 class BlockedRecord(Projection):
     fact_id: str
     stop_reason: str
+    reason: str
+    alternative_action: str
 
 
 class AdsFunnelResponse(Projection):
@@ -370,6 +670,7 @@ class AdsDrilldownRequest(RequestModel):
 
 class AdsDiagnosisResponse(BaseModel):
     groups: list[FunnelDiagnosis]
+    metrics: list[FunnelGroup]
     blocked_records: list[BlockedRecord]
     is_partial: bool
 
@@ -403,7 +704,12 @@ class AdsBreakevenRequest(RequestModel):
     profit_scope: AdsProfitScope
 
 
-class AdsInventoryCardRequest(AdsFunnelRequest):
+class AdsDecisionRequest(AdsFunnelRequest):
+    currency: Text | None = None
+    attribution_window_days: int | None = Field(default=None, strict=True, gt=0)
+
+
+class AdsInventoryCardRequest(AdsDecisionRequest):
     sku: Text
     available_inventory: int = Field(strict=True, ge=0)
     cover_days: Rate
@@ -419,7 +725,8 @@ class AdsBrandSplitRequest(AdsFunnelRequest):
 
 
 class AdsReviewPolicy(RequestModel):
-    policy_version: Text
+    policy_version: str = Field(default="", max_length=4096)
+    source: str = Field(default="", max_length=4096)
     competitor_trademarks: tuple[Text, ...] = ()
     prohibited_phrases: tuple[Text, ...] = ()
     incompatible_attributes: tuple[Text, ...] = ()
@@ -437,7 +744,7 @@ class AdsQualityRequest(RequestModel):
     expected_attribution_windows: tuple[Annotated[int, Field(strict=True, gt=0)], ...] = ()
 
 
-class AdsModeRequest(AdsFunnelRequest):
+class AdsModeRequest(AdsDecisionRequest):
     business_model: BusinessModel
     pre_ad_contribution_margin: Rate | None = None
     inventory_cover_days: Days | None = None
@@ -527,6 +834,9 @@ class ServiceInquiryResponse(BaseModel):
     isolated_message: DisplayedRuleText
     injection_detected: bool
     safety_escalated: bool
+    triage_category: str | None = None
+    triage_next_steps: DisplayedRuleText | None = None
+    prohibited_actions: tuple[DisplayedRuleText, ...] = ()
     handoff_required: bool
     handoff_reason: str | None
     hits_count: int
@@ -584,6 +894,10 @@ class RootCauseRequest(RequestModel):
     fulfilled_by_slice: dict[Text, Quantity | None]
     window_label: Text
     min_fulfilled_sample: SampleSize = 30
+
+
+class ObservedRootCauseRequest(RootCauseRequest):
+    observation_mature: StrictBool = True
 
 
 class OrderFacts(RequestModel):
@@ -663,7 +977,7 @@ class PolicyRegistration(RequestModel):
 
 class PolicyRollbackRequest(RequestModel):
     version: Text
-    register: PolicyRegistration | None = None
+    registration: PolicyRegistration | None = Field(default=None, alias="register")
 
 
 class PolicyReplayRequest(RequestModel):
@@ -689,9 +1003,23 @@ class AuditDashboardRequest(RequestModel):
     end_at: datetime | None = None
 
 
+class PurchaseDecision(BaseModel):
+    """Business report fields. Operational ledger identifiers stay in LedgerEntry."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    action_type: ActionType
+    object_ref: str
+    risk_level: RiskLevel
+    outcome: PolicyOutcome
+    approval_id: str | None
+    policy_version: str
+    created_at: datetime | None
+
+
 class AuditDashboardResponse(BaseModel):
     total_count: int
-    records: tuple[ActionLedgerRecord, ...]
+    records: tuple[PurchaseDecision, ...]
     by_outcome: dict[str, int]
     by_risk_level: dict[str, int]
     by_policy_version: dict[str, int]
@@ -797,6 +1125,7 @@ class FinancialExplanationResponse(Projection):
     subject_id: str
     summary: str
     verified_facts: tuple[str, ...]
+    fact_labels: tuple[str, ...]
     unverified_hypotheses: tuple[str, ...]
     flagged_causal_phrases: tuple[str, ...]
     evidence_refs: tuple[str, ...]
@@ -933,5 +1262,17 @@ class AccountList(BaseModel):
     audit_entries: tuple[AccountAuditEntry, ...]
 
 
+class PolicySummary(Projection):
+    version: str
+    created_at: datetime
+    low_threshold: Decimal
+    high_threshold: Decimal
+    currency: str
+    autonomy_level: AutonomyLevel
+
+
 class MaintainerOverview(HealthResponse):
     policy_versions: tuple[str, ...]
+    active_version: str | None = None
+    autonomy_level: AutonomyLevel | None = None
+    policies: tuple[PolicySummary, ...] = ()

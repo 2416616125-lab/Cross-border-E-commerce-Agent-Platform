@@ -18,7 +18,15 @@ from pathlib import Path
 DEFAULT_OUTPUT = Path("/tmp/jun-commerce-docker-context")
 MANIFEST = Path("BUILD_MANIFEST.json")
 REQUIRED = {
-    Path(p) for p in ("Dockerfile", "pyproject.toml", "uv.lock", "scripts/docker_context.py")
+    Path(p)
+    for p in (
+        "Dockerfile",
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/docker_context.py",
+        "src/jun_commerce/interfaces/web/cargo.jpg",
+        "src/jun_commerce/interfaces/web/workbench.css",
+    )
 }
 EXTENSIONS = {
     Path("src/jun_commerce"): ".py",

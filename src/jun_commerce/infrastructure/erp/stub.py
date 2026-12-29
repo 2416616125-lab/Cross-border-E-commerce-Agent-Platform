@@ -13,6 +13,30 @@ class ERPStubAdapter:
         self._prefix = f"{prefix}-{year}"
         self._lock = Lock()
         self._confirmed: dict[str, tuple[tuple[str, str, int, int, str], ERPReceipt]] = {}
+        self._sequence = 0
+
+    def include_suppliers(self, ids: Iterable[str]) -> None:
+        """Register the local workbench catalog before accepting any requests."""
+        with self._lock:
+            self._suppliers = self._suppliers.union(ids)
+
+    def restore_confirmation(self, order: PurchaseOrder) -> None:
+        """Restore committed demo receipts without making a submission."""
+        receipt = order.erp_receipt
+        if receipt is None or not receipt.po_number:
+            raise ValueError("Expected ERP confirmation")
+        if not receipt.po_number.startswith(self._prefix + "-"):
+            raise ValueError("Foreign ERP confirmation")
+        with self._lock:
+            self._sequence = max(self._sequence, int(receipt.po_number.rsplit("-", 1)[1]))
+            payload = (
+                order.sku_key,
+                order.supplier_id,
+                order.qty,
+                order.unit_price.cents,
+                order.unit_price.currency,
+            )
+            self._confirmed[order.idempotency_key] = (payload, receipt)
 
     def create_purchase_order(self, po: PurchaseOrder) -> ERPReceipt:
         return self.submit_raw(
@@ -44,7 +68,8 @@ class ERPStubAdapter:
                 return existing[1]
             if supplier_id not in self._suppliers:
                 return reject("Unknown supplier")
-            number = f"{self._prefix}-{len(self._confirmed) + 1:04d}"
+            self._sequence += 1
+            number = f"{self._prefix}-{self._sequence:04d}"
             receipt = ERPReceipt(number, ERPReceiptStatus.CONFIRMED, "Confirmed", idempotency_key)
             self._confirmed[idempotency_key] = (payload, receipt)
             return receipt

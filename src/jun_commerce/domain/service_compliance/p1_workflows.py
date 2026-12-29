@@ -162,6 +162,7 @@ def analyze_return_root_cause(
     fulfilled_by_slice: Mapping[str, int | None],
     window_label: str,
     min_fulfilled_sample: int = 30,
+    observation_mature: bool = True,
 ) -> ReturnRootCauseReport:
     _required(window_label)
     _integer(min_fulfilled_sample, 1)
@@ -181,6 +182,7 @@ def analyze_return_root_cause(
             fulfilled_by_slice.get(value),
             window_label=window_label,
             min_fulfilled_sample=min_fulfilled_sample,
+            observation_mature=observation_mature,
         )
         slices.append(
             ReturnRootCauseSlice(

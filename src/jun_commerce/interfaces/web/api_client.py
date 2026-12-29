@@ -11,15 +11,30 @@ from fastapi.testclient import TestClient
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
+from jun_commerce.application.purchase_plans import ScreenedCatalog
+from jun_commerce.application.service_cases import (
+    Case,
+    CaseAction,
+    CaseLink,
+    CasePage,
+    CaseQuery,
+    CaseSummary,
+    ChatTurn,
+)
 from jun_commerce.domain.procurement_v2.models import ProfitMetric
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
+from jun_commerce.interfaces.api import LLM_PATHS
 from jun_commerce.interfaces.api import schemas as s
 
 T = TypeVar("T")
 Row = dict[str, object]
+# A single online stage can include retries and several product detail lookups.
+_RESEARCH_TIMEOUT = (30.0, 600.0, 30.0, 30.0)
+# A customer inquiry can involve classification, rewriting and tone selection.
+_LLM_TIMEOUT = (30.0, 300.0, 30.0, 30.0)
 
 
 class Health(TypedDict):
@@ -36,6 +51,10 @@ class Catalog(TypedDict):
 
 class Chat(TypedDict):
     intent: str
+    intent_source: NotRequired[str | None]
+    keyword: NotRequired[str]
+    marketplace: NotRequired[str | None]
+    additional_params: NotRequired[dict[str, str]]
     mode: str
     answer: str
     tool_result: Row | None
@@ -49,6 +68,9 @@ class Plan(TypedDict):
     as_of: str
     status: str
     net_gap: str | None
+    open_purchase_qty: NotRequired[int]
+    pending_approval_qty: NotRequired[int]
+    remaining_gap: NotRequired[str | None]
     suggested_qty: int | None
     stop_reason: str | None
     requires_approval: bool
@@ -61,6 +83,11 @@ class Scope(TypedDict):
 
 class Bridge(TypedDict):
     order_no: str
+    sku_key: NotRequired[str]
+    gross_sales: NotRequired[str]
+    cogs_cny: NotRequired[str | None]
+    cogs_usd: NotRequired[str | None]
+    fx_metadata: NotRequired[Row | None]
     currency: str
     as_of: str
     business_date: str
@@ -73,6 +100,11 @@ class Bridge(TypedDict):
     stop_reason: str | None
     note: str | None
     calibers: list[Row]
+
+
+class SkuProfit(TypedDict):
+    lines: list[Bridge]
+    summary: Row
 
 
 class Funnel(TypedDict):
@@ -91,6 +123,9 @@ class Inquiry(TypedDict):
     isolated_message: str
     injection_detected: bool
     safety_escalated: bool
+    triage_category: NotRequired[str | None]
+    triage_next_steps: NotRequired[str | None]
+    prohibited_actions: NotRequired[list[str]]
     handoff_required: bool
     handoff_reason: str | None
     hits_count: int
@@ -215,21 +250,33 @@ class WorkbenchApiClient:
         body: s.RequestModel | Row | None = None,
         *,
         module: str | None = None,
+        case_id: str | None = None,
+        query: dict[str, str] | None = None,
         key: str | None = None,
     ) -> T:
         headers = self._headers(key)
         if body is None:
-            response = self._client.get(
-                path, headers=headers, params={"module": module} if module is not None else {}
-            )
+            params = dict(query or {})
+            if module is not None:
+                params["module"] = module
+            if case_id is not None:
+                params["case_id"] = case_id
+            response = self._client.get(path, headers=headers, params=params)
         else:
-            response = self._client.post(
-                path,
-                json=body
+            payload = (
+                body
                 if isinstance(body, dict)
-                else body.model_dump(mode="json", exclude_unset=True),
-                headers=headers,
+                else body.model_dump(mode="json", exclude_unset=True, by_alias=True)
             )
+            if path in LLM_PATHS and isinstance(self._client, httpx.Client):
+                timeout = (
+                    _RESEARCH_TIMEOUT
+                    if isinstance(body, s.ProductResearchChatRequest)
+                    else _LLM_TIMEOUT
+                )
+                response = self._client.post(path, headers=headers, json=payload, timeout=timeout)
+            else:
+                response = self._client.post(path, headers=headers, json=payload)
         self._check(response.status_code, path, "GET" if body is None else "POST")
         adapter: TypeAdapter[T] = TypeAdapter(schema)
         return adapter.validate_json(response.content)
@@ -266,6 +313,28 @@ class WorkbenchApiClient:
         )
         return self._request("/api/v1/procurement/v2/plan", dict[str, Any], body, key=api_key)
 
+    def operations(self, endpoint: str, **fields: object) -> dict[str, Any]:
+        return self._request("/api/v1/operations/" + _segment(endpoint), dict[str, Any], fields)
+
+    def procurement_plans(self) -> list[Row]:
+        return self._request("/api/v1/procurement/plans", list[Row])
+
+    def procurement_catalog(self) -> list[Row]:
+        return self._request("/api/v1/procurement/catalog", list[Row])
+
+    def supplier_screening(self) -> ScreenedCatalog:
+        return self._request(
+            "/api/v1/procurement/catalog", ScreenedCatalog, query={"include_screening": "true"}
+        )
+
+    def create_plan(self, body: Row) -> Row:
+        return self._request("/api/v1/procurement/plans", Row, body)
+
+    def change_plan(self, plan_id: str, action: str, body: Row) -> Row:
+        if action not in {"edit", "submit", "execute", "withdraw"}:
+            raise ValueError("Invalid plan action")
+        return self._request(f"/api/v1/procurement/plans/{_segment(plan_id)}/{action}", Row, body)
+
     def supply_chain_replenish(self, sku: str | None = None, api_key: str | None = None) -> Plan:
         return self._request(
             "/api/v1/supply-chain/replenish",
@@ -273,6 +342,9 @@ class WorkbenchApiClient:
             s.SupplyChainReplenishRequest(sku=sku),
             key=api_key,
         )
+
+    def stock_overview(self, case_id: str | None = None) -> list[s.StockPreview]:
+        return self._request("/api/v1/supply-chain/overview", list[s.StockPreview], case_id=case_id)
 
     def audit_ledger(self) -> list[Row]:
         return self._request("/api/v1/audit/ledger", list[Row])
@@ -285,10 +357,17 @@ class WorkbenchApiClient:
         )
         return self._request("/api/v1/profit/bridge", Bridge, body, key=self._cli_key)
 
-    def ads_funnel(self, case_id: str | None = None) -> Funnel:
-        return self._request(
-            "/api/v1/ads/funnel", Funnel, s.AdsFunnelRequest(case_id=case_id), key=self._cli_key
-        )
+    def profit_sku(self, **fields: object) -> SkuProfit:
+        body = s.SkuProfitRequest.model_validate(fields)
+        return self._request("/api/v1/profit/sku", SkuProfit, body)
+
+    def profit_preview(self, **fields: object) -> Bridge:
+        body = s.ProfitDetailRequest.model_validate(fields)
+        return self._request("/api/v1/profit/preview", Bridge, body)
+
+    def ads_funnel(self, case_id: str | None = None, **fields: object) -> Funnel:
+        body = s.AdsFunnelRequest.model_validate({"case_id": case_id, **fields})
+        return self._request("/api/v1/ads/funnel", Funnel, body, key=self._cli_key)
 
     def service_inquiry(
         self,
@@ -406,24 +485,47 @@ class WorkbenchApiClient:
     def maintainer_overview(self) -> Row:
         return self._request("/api/v1/maintainer/overview", Row)
 
+    def research_profit(self, market: str, params: dict[str, str]) -> Row:
+        body = s.ResearchProfitRequest.model_validate({**params, "marketplace": market})
+        return self._request("/api/v1/product-research/profit", Row, body)
+
     def research_pipeline_stream(
         self,
         keyword: str,
         marketplace: str = "US",
         timeframe: str | None = None,
         *,
+        additional_params: dict[str, str] | None = None,
         on_event: Callable[[Row], None] | None = None,
+        target_profit_margin: str | None = None,
+        include_details: bool = False,
+        paid_request_limit: int = 0,
+        use_llm: bool = True,
     ) -> list[Row]:
         path = "/api/v1/product-research/pipeline/stream"
         body = s.ProductResearchPipelineRequest.model_validate(
-            dict(keyword=keyword, marketplace=marketplace, timeframe=timeframe)
+            dict(
+                keyword=keyword,
+                marketplace=marketplace,
+                timeframe=timeframe,
+                additional_params=additional_params or {},
+                target_profit_margin=target_profit_margin,
+                include_details=include_details,
+                paid_request_limit=paid_request_limit,
+                use_llm=use_llm,
+            )
         )
         events: list[Row] = []
         with self._client.stream(
             "POST",
             path,
-            json=body.model_dump(mode="json", exclude_none=True),
+            json=body.model_dump(
+                mode="json",
+                exclude_none=True,
+                exclude={"include_details"} if not include_details else set(),
+            ),
             headers=self._headers(),
+            timeout=_RESEARCH_TIMEOUT,
         ) as response:
             self._check(response.status_code, path, "POST")
             name = "message"
@@ -456,6 +558,13 @@ class WorkbenchApiClient:
             fields["as_of"] = as_of
         body = s.SupplyChainResumeRequest.model_validate(fields)
         return self._request(f"/api/v1/supply-chain/runs/{_segment(run_id)}/resume", Row, body)
+
+    def pending_purchases(self) -> list["s.PendingPurchase"]:
+        # Streamlit can reload this module while a sibling API module is still cached.
+        # Keep the approval contract out of the login path, but always validate the response.
+        from jun_commerce.interfaces.api.schemas import PendingPurchase
+
+        return self._request("/api/v1/approvals/pending-purchases", list[PendingPurchase])
 
     def approve_or_reject(
         self, approval_id: str, decision: str, reason: str | None = None, **fields: object
@@ -491,6 +600,14 @@ class WorkbenchApiClient:
             s.ExplainRunRequest if run_id is not None else s.ExplainScenarioRequest
         ).model_validate(fields)
         return self._request("/api/v1/supply-chain/explain", Row, body)
+
+    def profit_reconcile(self, **fields: object) -> Row:
+        body = s.ReconciliationRequest.model_validate(fields)
+        return self._request("/api/v1/profit/reconcile", Row, body)
+
+    def profit_refund_evidence(self, **fields: object) -> Row:
+        body = s.RefundEvidenceRequest.model_validate(fields)
+        return self._request("/api/v1/profit/refund-evidence", Row, body)
 
     def profit_multi_sku(self, order_nos: Sequence[str], **fields: object) -> Row:
         fields["order_nos"] = order_nos
@@ -574,6 +691,32 @@ class WorkbenchApiClient:
         body = s.AdsExperimentRequest.model_validate(fields)
         return self._request("/api/v1/ads/experiments", Row, body)
 
+    def ads_experiment_preview(self, **fields: object) -> Row:
+        body = s.AdsExperimentRequest.model_validate(fields)
+        return self._request("/api/v1/ads/experiments/preview", Row, body)
+
+    def service_cases(self) -> list[CaseSummary]:
+        return self._request("/api/v1/service/cases", list[CaseSummary])
+
+    def service_page(self, query: CaseQuery) -> CasePage:
+        return self._request(
+            "/api/v1/service/cases/search", CasePage, query.model_dump(mode="json")
+        )
+
+    def service_links(self, case_id: str) -> list[CaseLink]:
+        return self._request(f"/api/v1/service/cases/{_segment(case_id)}/links", list[CaseLink])
+
+    def service_case(self, case_id: str) -> Case:
+        return self._request("/api/v1/service/cases/" + _segment(case_id), Case)
+
+    def service_record(self, command: CaseAction) -> Case:
+        body = command.model_dump(mode="json", exclude_unset=True)
+        return self._request("/api/v1/service/cases", Case, body)
+
+    def service_turn(self, command: ChatTurn) -> Case:
+        body = command.model_dump(mode="json", exclude_unset=True)
+        return self._request("/api/v1/service/conversations/turn", Case, body)
+
     def service_draft(self, message: str, **fields: object) -> Row:
         fields["message"] = message
         body = s.CustomerDraftRequest.model_validate(fields)
@@ -591,7 +734,7 @@ class WorkbenchApiClient:
         fields["dimension"] = dimension
         fields["fulfilled_by_slice"] = fulfilled_by_slice
         fields["window_label"] = window_label
-        body = s.RootCauseRequest.model_validate(fields)
+        body = s.ObservedRootCauseRequest.model_validate(fields)
         return self._request("/api/v1/service/returns/root-cause", Row, body)
 
     def service_apparel_sizing(self, **fields: object) -> Row:

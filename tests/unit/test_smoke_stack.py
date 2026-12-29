@@ -300,8 +300,15 @@ def test_recursive_docker_exclusions() -> None:
 
 def test_compose_ports_are_loopback_only() -> None:
     services = yaml.safe_load((ROOT / "docker-compose.yml").read_text())["services"]
+    assert services["web"]["network_mode"] == "service:api"
+    assert "ports" not in services["web"]
+    assert set(services["api"]["ports"]) == {
+        "127.0.0.1:${API_PORT:-8000}:8000",
+        "127.0.0.1:${WEB_PORT:-8501}:8501",
+    }
+    assert services["api"]["environment"]["RESEARCH_DATA_MODE"] == "http"
     for service in ("postgres", "api", "web"):
-        ports = services[service]["ports"]
+        ports = services["api" if service == "web" else service]["ports"]
         assert ports
         assert all(port.startswith("127.0.0.1:") for port in ports)
         if service != "postgres":
@@ -324,6 +331,8 @@ APPROVED = {
     "pyproject.toml",
     "uv.lock",
     "scripts/docker_context.py",
+    "src/jun_commerce/interfaces/web/cargo.jpg",
+    "src/jun_commerce/interfaces/web/workbench.css",
     "src/jun_commerce/config.py",
     "src/jun_commerce/py.typed",
     "src/jun_commerce/interfaces/api/app.py",
@@ -333,6 +342,8 @@ APPROVED = {
     "migrations/001_init_schema.sql",
 }
 PROBES = (
+    "src/jun_commerce/interfaces/web/private.jpg",
+    "src/jun_commerce/interfaces/web/local.css",
     "src/jun_commerce/cache.pyc/probe.py",
     "data/golden/backup~/credentials.json",
     "migrations/dump.swp/probe.sql",
