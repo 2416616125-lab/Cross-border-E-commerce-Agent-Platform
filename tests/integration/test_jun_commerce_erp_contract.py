@@ -480,6 +480,8 @@ def test_recover_executed_after_confirmation_save_failure() -> None:
         BASE + "\x7f",
         "https://user:pass@erp.invalid",
         "https://@erp.invalid",
+        BASE + "?",
+        BASE + "#",
         BASE + "?query",
         BASE + "#frag",
         "https:///demo",
@@ -503,6 +505,7 @@ def test_invalid_base_never_echoes_input(raw: str) -> None:
 
 
 def test_url_prefix_and_credentials() -> None:
+    assert validate_erp_base_url(BASE) == BASE
     assert validate_erp_base_url(BASE + "///") == BASE
     assert validate_erp_base_url("https://erp.invalid:443/") == "https://erp.invalid:443"
     offline = Offline()

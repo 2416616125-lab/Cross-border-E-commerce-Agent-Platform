@@ -5,12 +5,16 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from typer.testing import CliRunner
 
+from jun_commerce.application.account_service import AccountOperationError
 from jun_commerce.config import Settings
-from jun_commerce.domain.shared.accounts import AccountType
-from jun_commerce.domain.shared.control_plane import Role
+from jun_commerce.domain.shared.accounts import AccountType, AuthenticationError, FeatureCode
+from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 from jun_commerce.infrastructure.erp.refund_evidence import ERPRefundEvidenceAdapter
+from jun_commerce.infrastructure.scrapers.http_scrapers import HttpResearchDataProvider
 from jun_commerce.interfaces.api.app import create_app
 from jun_commerce.interfaces.api.deps import build_default_container, runtime_accounts
+from jun_commerce.interfaces.api.purchase_plans import plan_service
+from jun_commerce.interfaces.api.service_runtime import build_configured_service_container
 from jun_commerce.interfaces.cli.main import app as cli
 
 API = "jun_commerce.interfaces.api.app."
@@ -100,12 +104,14 @@ def test_existing_accounts_are_preserved(account_database, monkeypatch, unsafe):
     assert accounts.list_accounts(admin) == before
 
 
-@pytest.mark.parametrize("injected", [False, True])
-def test_public_keys_rejected(account_database, monkeypatch, injected):
+@pytest.mark.parametrize("injected,private_key", [(False, False), (True, False), (True, True)])
+def test_public_keys_rejected(account_database, monkeypatch, injected, private_key):
     monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
     monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-changed")
     monkeypatch.setenv("MAINTAINER_INITIAL_PASSWORD", "maintainer-changed")
-    settings = configured()
+    settings = configured(
+        service_api_key=SecretStr("private-service-test") if private_key else None
+    )
     with patch(API + "get_settings", return_value=settings), patch(TRANSPORT) as remote:
         app = (
             create_app(build_default_container(settings))
@@ -113,6 +119,11 @@ def test_public_keys_rejected(account_database, monkeypatch, injected):
             else create_app(research_from_env=True)
         )
         with TestClient(app) as client:
+            c = client.app.state.container
+            for resolver in (c.api_key_resolver, c.service_compliance_service.api_key_resolver):
+                for demo_key in ("planner-key", "key-cs-agent"):
+                    with pytest.raises(PermissionDenied):
+                        resolver.resolve_role(demo_key)
             for key in (
                 "planner-key",
                 "buyer-key",
@@ -125,10 +136,172 @@ def test_public_keys_rejected(account_database, monkeypatch, injected):
                     ("GET", "approvals/pending-purchases"),
                     ("POST", "approvals/unknown/decide"),
                     ("POST", "service/inquiry"),
+                    ("POST", "product-research/chat"),
                 ):
                     result = client.request(method, "/api/v1/" + path, headers={"X-API-Key": key})
                     assert result.status_code in (401, 403)
         remote.assert_not_called()
+
+
+def test_dedicated_service_retains_private_key(account_database):
+    settings = configured(
+        service_api_key=SecretStr("private-service-test"), service_store_name="Store"
+    )
+    with (
+        patch(TRANSPORT) as remote,
+        TestClient(create_app(build_configured_service_container(settings))) as client,
+    ):
+        assert client.app.state.container.erp_client is None
+        for key, status in (("private-service-test", 200), ("key-cs-agent", 403)):
+            result = client.post(
+                "/api/v1/service/privacy-check", headers={"X-API-Key": key}, json={"text": "你好"}
+            )
+            assert result.status_code == status
+        remote.assert_not_called()
+
+
+def test_runtime_demo_policy_after_startup(account_database, monkeypatch):
+    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-changed")
+    monkeypatch.setenv("MAINTAINER_INITIAL_PASSWORD", "maintainer-changed")
+    external = runtime_accounts("workbench")
+    _, admin = external.login("admin", "admin-changed")
+    for account in external.list_accounts(admin):
+        if account.account_type is AccountType.BUSINESS:
+            external.set_account_active(admin, account.account_id, False)
+    external.reset_password(admin, "ops_demo", "rotated-operator")
+    monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
+    with (
+        patch(API + "get_settings", return_value=configured()),
+        patch(TRANSPORT) as remote,
+        TestClient(create_app(research_from_env=True)) as client,
+    ):
+        accounts = client.app.state.container.account_service
+        token, actor = accounts.login("admin", "admin-changed")
+        before = accounts.list_accounts(actor)
+        audit = accounts.list_audit_entries(actor)
+        with pytest.raises(AccountOperationError, match="Demo accounts cannot be enabled"):
+            accounts.set_account_active(actor, "ops_demo", True, token=token)
+        with pytest.raises(AccountOperationError, match="Default demo password"):
+            accounts.change_password(actor, "admin-changed", "admin-demo", token=token)
+        with pytest.raises(AccountOperationError, match="Default demo password"):
+            accounts.reset_password(actor, "ops_demo", "ops_demo-demo", token=token)
+        assert accounts.list_accounts(actor) == before
+        assert accounts.list_audit_entries(actor) == audit
+        external.set_account_active(admin, "ops_demo", True)
+        bearer, _ = external.login("ops_demo", "rotated-operator")
+        with pytest.raises(AuthenticationError):
+            accounts.login("ops_demo", "rotated-operator")
+        with pytest.raises(AuthenticationError):
+            accounts.authenticate_token(bearer)
+        response = client.get(
+            "/api/v1/supply-chain/overview", headers={"Authorization": "Bearer " + bearer}
+        )
+        assert response.status_code == 401
+        external.change_password(admin, "admin-changed", "admin-demo")
+        with pytest.raises(AuthenticationError):
+            accounts.login("admin", "admin-demo")
+        remote.assert_not_called()
+
+
+def test_cli_and_default_research_have_no_erp_fallback():
+    settings = configured(
+        research_data_mode="http",
+        supplier_catalog_path=None,
+        searchapi_api_key=None,
+        serpapi_api_key=None,
+    )
+    providers = []
+
+    def build(settings):
+        container = build_default_container(settings)
+        providers.append(container.product_research_service.supplier_data)
+        return container
+
+    with (
+        patch(CLI + "get_settings", return_value=settings),
+        patch(CLI + "build_default_container", side_effect=build),
+        patch.object(HttpResearchDataProvider, "_rows", return_value=[]) as rows,
+        patch(TRANSPORT) as remote,
+    ):
+        build(settings).product_research_service.supplier_data.fetch_suppliers("鼠标")
+        assert rows.call_count == 2
+        rows.reset_mock()
+        result = CliRunner().invoke(cli, ["research", "鼠标供应商", "--use-env-llm"])
+        assert result.exit_code == 0, result.output
+        assert rows.call_count == 2
+        assert len(providers) == 2
+        assert all(provider._erp_supplier_fetcher is None for provider in providers)
+        remote.assert_not_called()
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, removed):
+    monkeypatch.delenv("JUN_COMMERCE_PROCUREMENT_DB", raising=False)
+    monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
+    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-changed")
+    monkeypatch.setenv("MAINTAINER_INITIAL_PASSWORD", "maintainer-changed")
+    accounts = runtime_accounts("workbench")
+    _, admin = accounts.login("admin", "admin-changed")
+    accounts.create_business_account(
+        admin,
+        "operator1",
+        "采购员",
+        "operator-test-pass",
+        frozenset(
+            {
+                FeatureCode.SUPPLY_CHAIN_PLAN,
+                FeatureCode.SUPPLY_CHAIN_BUY,
+                FeatureCode.SUPPLY_CHAIN_VIEW,
+                FeatureCode.APPROVAL_DECIDE,
+            }
+        ),
+        frozenset({Role.APPROVER_MANAGER}),
+    )
+    credentials = {"username": "operator1", "password": "operator-test-pass"}
+    runs = "/api/v1/supply-chain/runs"
+    with TestClient(create_app()) as client:
+        token = client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
+        client.headers.update({"Authorization": "Bearer " + token})
+        draft = client.post(runs, json={"sku": "MSE-WL-BK", "idempotency_key": "old"}).json()
+        path = f"{runs}/{draft['run_id']}/resume"
+        for stage in ("draft", "order"):
+            line = draft if stage == "draft" else client.post(path, json={}).json()
+            decision = client.post(
+                f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
+            )
+            assert decision.json()["state"] == "approved"
+        assert line["po_id"] and not line["erp_po_no"]
+    if removed:
+        plans = plan_service(build_default_container())
+        try:
+            sample = plans.store.stock()
+            item = sample.products[0]
+            remaining = [q for q in item.offers if q.supplier_code != line["selected_supplier_id"]]
+            assert len(remaining) == 1
+            plans.store.import_stock(
+                sample.model_copy(
+                    update={
+                        "source": "ERP 接口",
+                        "products": [item.model_copy(update={"offers": remaining})],
+                    }
+                )
+            )
+        finally:
+            plans.store.close()
+    with (
+        patch(API + "get_settings", return_value=configured()),
+        patch(TRANSPORT) as remote,
+        TestClient(create_app(research_from_env=True)) as client,
+    ):
+        token = client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
+        client.headers.update({"Authorization": "Bearer " + token})
+        catalog = client.get("/api/v1/procurement/catalog").json()
+        assert len(catalog) == int(removed)
+        erp = client.app.state.container.erp_client
+        for _ in range(2):
+            assert client.post(path, json={}).status_code == 409
+            assert erp.snapshot_state() == (0, {})
+            remote.assert_not_called()
 
 
 def test_return_number_privacy_before_lookup():

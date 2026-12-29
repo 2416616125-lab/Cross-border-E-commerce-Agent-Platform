@@ -153,3 +153,44 @@ def test_workbench_restart_and_read_only_erp(account_database, monkeypatch):
             assert calls == READS
             purchase(client, "MSE-WL-WH", "LOCAL-PO-000002")
             assert calls == READS * 2
+
+        plans = plan_service(build_default_container())
+        try:
+            hub = sample.products[2]
+            assert hub.sku == "HUB-7C"
+            hub = hub.model_copy(update={"offers": hub.offers[:1]})
+            plans.store.import_stock(
+                sample.model_copy(update={"source": "ERP 接口", "products": [hub]})
+            )
+        finally:
+            plans.store.close()
+        with TestClient(create_app(research_from_env=True)) as client:
+            login(client)
+            runs = "/api/v1/supply-chain/runs"
+            draft = client.post(runs, json={"sku": hub.sku, "idempotency_key": "hub"}).json()
+            standalone = f"{runs}/{draft['run_id']}/resume"
+            for stage in ("draft", "order"):
+                line = draft if stage == "draft" else client.post(standalone, json={}).json()
+                decision = client.post(
+                    f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
+                )
+                assert decision.json()["state"] == "approved"
+            assert line["po_id"] and not line["erp_po_no"]
+            assert calls == READS * 2
+            receipt = client.post(standalone, json={}).json()["erp_po_no"]
+            assert receipt == "LOCAL-PO-000003"
+            assert calls == READS * 3
+
+        plans = plan_service(build_default_container())
+        try:
+            plans.store.import_stock(
+                sample.model_copy(update={"source": "ERP 接口", "products": sample.products[:1]})
+            )
+        finally:
+            plans.store.close()
+        with TestClient(create_app(research_from_env=True)) as client:
+            login(client)
+            catalog = client.get("/api/v1/procurement/catalog").json()
+            assert {row["sku_key"] for row in catalog} == {"MSE-WL-BK"}
+            assert client.post(standalone, json={}).json()["erp_po_no"] == receipt
+            assert calls == READS * 3

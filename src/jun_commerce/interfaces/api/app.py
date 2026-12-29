@@ -111,7 +111,10 @@ from jun_commerce.domain.supply_chain import (
     PurchaseOrderStateError,
 )
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
-from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
+from jun_commerce.infrastructure.knowledge import (
+    InMemoryApiKeyRoleResolver,
+    LocalHybridKnowledgeStore,
+)
 from jun_commerce.infrastructure.llm import OpenAICompatibleLLMAdapter
 from jun_commerce.infrastructure.repositories.accounts_postgres import (
     assert_no_active_demo_accounts,
@@ -584,8 +587,18 @@ def create_app(
             or c.settings.service_knowledge_mode != "golden"
         )
     )
+    if c.settings.erp_mode == "http" and c.erp_client is not None:
+        c.api_key_resolver = InMemoryApiKeyRoleResolver({})
+        c.service_compliance_service = replace(
+            c.service_compliance_service, api_key_resolver=c.api_key_resolver
+        )
     if not research_from_env:
-        c.bind_accounts(runtime_accounts("service" if configured_service else "embedded"))
+        audience = "service" if configured_service else "embedded"
+        c.bind_accounts(
+            runtime_accounts(audience, disallow_demo_identities=True)
+            if c.settings.erp_mode == "http"
+            else runtime_accounts(audience)
+        )
     demo_store = c.service_compliance_service.knowledge_store if container is None else None
     inquiry_cache: tuple[ServiceComplianceService, ServiceComplianceGraphRunner] | None = None
     inquiry_lock = Lock()
@@ -616,7 +629,9 @@ def create_app(
             with ExitStack() as resources:
                 configured = get_settings()
                 validate_workbench_erp_settings(configured)
-                accounts = runtime_accounts("workbench")
+                accounts = runtime_accounts(
+                    "workbench", disallow_demo_identities=configured.erp_mode == "http"
+                )
                 if configured.erp_mode == "http":
                     assert_no_active_demo_accounts(configured.required_database())
                 history_store = build_research_history_store()
@@ -700,7 +715,9 @@ def create_app(
             raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
         if not protected and "authorization" not in request.headers:
-            if c.settings.erp_mode == "http" and not c.settings.service_api_key:
+            if c.settings.erp_mode == "http" and (
+                c.erp_client is not None or not c.settings.service_api_key
+            ):
                 raise AuthenticationError
             keys = request.headers.getlist("x-api-key")
             if len(keys) != 1:

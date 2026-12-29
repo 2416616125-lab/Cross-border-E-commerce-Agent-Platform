@@ -34,20 +34,31 @@ def _token_hash(token: str) -> str:
     return sha256(token.encode()).hexdigest()
 
 
+class AccountOperationError(ValueError): ...
+
+
 class AccountService:
     def __init__(
         self,
         work: AccountUnitOfWork,
         hasher: PasswordHasherPort,
         *,
+        disallow_demo_identities: bool = False,
+        demo_business_usernames: frozenset[str] = frozenset(),
+        demo_all_usernames: frozenset[str] = frozenset(),
         session_ttl: timedelta = timedelta(hours=8),
         clock: Callable[[], datetime] = _now,
     ) -> None:
+        self._demo_business = demo_business_usernames if disallow_demo_identities else frozenset()
+        self._demo_all = demo_all_usernames if disallow_demo_identities else frozenset()
         self._work = work
         self._hasher = hasher
         self._ttl = session_ttl
         self._clock = clock
         self._dummy = hasher.hash(secrets.token_urlsafe(24))
+
+    def _default_password(self, account: Account, password: str) -> bool:
+        return account.username in self._demo_all and password == f"{account.username}-demo"
 
     def _check_password(
         self, tx: AccountWork, username: str, account: Account | None, password: str
@@ -58,7 +69,13 @@ class AccountService:
         if seconds := state.retry_after(now):
             return LoginThrottledError(seconds)
         valid = self._hasher.verify(password, account.password_hash if account else self._dummy)
-        if valid and account and account.is_active:
+        if (
+            valid
+            and account
+            and account.is_active
+            and account.username not in self._demo_business
+            and not self._default_password(account, password)
+        ):
             tx.attempts.clear(key)
             return None
         failed = state.failed(now)
@@ -99,7 +116,7 @@ class AccountService:
         with self._work.transaction(write=False) as tx:
             session = self._session(tx, token)
             account = tx.accounts.get(session.account_id)
-            if not account.is_active:
+            if not account.is_active or account.username in self._demo_business:
                 raise AccountDisabledError
             return account
 
@@ -108,6 +125,7 @@ class AccountService:
         if (
             not actor.is_active
             or not current.is_active
+            or current.username in self._demo_business
             or current.account_type != actor.account_type
         ):
             raise PermissionDenied("Inactive or changed account")
@@ -194,6 +212,10 @@ class AccountService:
     ) -> Account:
         with self._work.transaction() as tx:
             target = self._business_target(tx, actor, account_id, token)
+            if is_active and target.username in self._demo_business:
+                raise AccountOperationError(
+                    "Demo accounts cannot be enabled while HTTP ERP is active"
+                )
             if not is_active:
                 tx.sessions.revoke_all(account_id)
             return self._save(
@@ -235,6 +257,10 @@ class AccountService:
         action: str,
         keep: str | None = None,
     ) -> None:
+        if self._default_password(target, password):
+            raise AccountOperationError(
+                "Default demo password is not allowed while HTTP ERP is active"
+            )
         validate_new_password(password)
         if self._hasher.verify(password, target.password_hash):
             raise ValueError("Choose a different password")

@@ -1008,6 +1008,12 @@ class PurchasePlans:
             self.store.save(record)
             return plan
 
+    def _require_supplier(self, sku_key: str, supplier_id: str) -> None:
+        if not any(
+            q.sku_key == sku_key and q.supplier_id == supplier_id for q in self.catalog().quotes
+        ):
+            raise PlanConflictError("Supplier no longer eligible")
+
     @contextmanager
     def tracking(
         self,
@@ -1036,15 +1042,8 @@ class PurchasePlans:
                 previous = record.executions[line.line_no]
                 # A refreshed import can revoke the supplier between approval and dispatch.
                 # Already placed orders remain traceable even if their supplier is removed.
-                if (
-                    run_id
-                    and not line.erp_po_no
-                    and not any(
-                        q.sku_key == line.sku_key and q.supplier_id == line.supplier_id
-                        for q in self.catalog().quotes
-                    )
-                ):
-                    raise PlanConflictError("Supplier no longer eligible")
+                if run_id and not line.erp_po_no:
+                    self._require_supplier(line.sku_key, line.supplier_id)
                 # Do not let an older process overwrite a rejection or decision
                 # already recorded by a different instance.
                 if (
@@ -1065,6 +1064,12 @@ class PurchasePlans:
                     self.store.save(record)
                 return
             run = self.service.get_checkpoint(run_id) if run_id else None
+            if run and run.po_id:
+                po = self.service.po_repo.get(run.po_id)
+                if po is None:
+                    raise PlanConflictError("Missing purchase order")
+                if po.status is not PurchaseOrderStatus.CONFIRMED:
+                    self._require_supplier(po.sku_key, po.supplier_id)
             if (
                 run
                 and not run.po_id

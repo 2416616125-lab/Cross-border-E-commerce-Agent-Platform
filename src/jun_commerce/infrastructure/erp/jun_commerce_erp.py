@@ -80,6 +80,8 @@ class ERPAdapterError(Exception):
 def validate_erp_base_url(raw: str) -> str:
     if not isinstance(raw, str) or not raw or re.search(r"[\s\x00-\x1f\x7f]", raw):
         raise ValueError("Invalid ERP base URL")
+    if "?" in raw or "#" in raw:
+        raise ValueError("Invalid ERP base URL")
     try:
         parts = urlsplit(raw)
         if (

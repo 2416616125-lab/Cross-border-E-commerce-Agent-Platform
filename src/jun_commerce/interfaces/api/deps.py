@@ -23,7 +23,7 @@ from jun_commerce.domain.product_research.models import (
     ToolResult,
 )
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
-from jun_commerce.domain.shared.accounts import AccountStorageError
+from jun_commerce.domain.shared.accounts import AccountStorageError, AccountType
 from jun_commerce.domain.shared.control_plane import ControlPlane, Role
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
@@ -47,6 +47,7 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
 )
 from jun_commerce.infrastructure.llm.openai_compatible import LLMProviderError, build_llm_adapter
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
+from jun_commerce.infrastructure.repositories.accounts_golden import golden_accounts
 from jun_commerce.infrastructure.repositories.accounts_memory import ScryptPasswordHasher
 from jun_commerce.infrastructure.repositories.accounts_postgres import (
     PostgresAccountWork,
@@ -182,13 +183,22 @@ class AppContainer:
         self._accounts = accounts
 
 
-def runtime_accounts(audience: str) -> AccountService:
+def runtime_accounts(audience: str, *, disallow_demo_identities: bool = False) -> AccountService:
     try:
         settings = AccountSettings()
     except ValueError:
         raise AccountStorageError("Invalid account settings") from None
     url = initialize_accounts(settings, seed=audience != "service")
-    return AccountService(PostgresAccountWork(url, audience), ScryptPasswordHasher())
+    demo = golden_accounts() if disallow_demo_identities else ()
+    return AccountService(
+        PostgresAccountWork(url, audience),
+        ScryptPasswordHasher(),
+        disallow_demo_identities=disallow_demo_identities,
+        demo_business_usernames=frozenset(
+            a.username for a in demo if a.account_type is AccountType.BUSINESS
+        ),
+        demo_all_usernames=frozenset(a.username for a in demo),
+    )
 
 
 DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
@@ -205,6 +215,17 @@ def build_procurement_v2_service_from_golden(llm: LLMPort | None = None) -> Proc
     )
     return ProcurementV2Service(
         default.port, llm=llm, golden_cases=cases, default_as_of=default.as_of
+    )
+
+
+def _research_settings(settings: Settings) -> Settings:
+    return settings.model_copy(
+        update={
+            "erp_mode": "stub",
+            "erp_base_url": None,
+            "erp_app_id": None,
+            "erp_app_secret": None,
+        }
     )
 
 
@@ -244,7 +265,7 @@ def build_default_container(
             if settings.llm_provider == "stub"
             else build_llm_adapter(settings)
         )
-    research = build_research_service(settings, llm)
+    research = build_research_service(_research_settings(settings), llm)
     main_scenarios = load_main_scenarios()
     main = main_scenarios[0]
     supply = build_service_from_golden(main)
@@ -463,5 +484,7 @@ def build_workbench_container(
                 }
             )
         )
-        runtime.product_research_service = build_research_service(runtime.settings, llm)
+        runtime.product_research_service = build_research_service(
+            _research_settings(runtime.settings), llm
+        )
     return runtime
