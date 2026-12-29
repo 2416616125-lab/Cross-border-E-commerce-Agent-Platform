@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime
@@ -155,6 +155,30 @@ class _SupplierStore:
             assert row is not None
             return str(row[0])
 
+    def handoff_event_keys(self) -> frozenset[tuple[str, str]]:
+        with self.transaction():
+            self._ensure_handoff_table()
+            rows = self._db.execute("SELECT owner,idempotency_key FROM research_handoff_events")
+            return frozenset((row[0], row[1]) for row in rows)
+
+    def handoff_products_for(self, keys: Collection[tuple[str, str]]) -> list[Product]:
+        with self.transaction():
+            self._ensure_handoff_table()
+            rows = []
+            for key in sorted(set(keys)):
+                row = self._db.execute(
+                    "SELECT created_at,product_payload FROM research_handoff_events "
+                    "WHERE owner=? AND idempotency_key=?"
+                    if isinstance(self, SQLitePlanStore)
+                    else "SELECT created_at,product_payload FROM research_handoff_events "
+                    "WHERE owner=%s AND idempotency_key=%s",
+                    key,
+                ).fetchone()
+                if row and row[1]:
+                    rows.append((row[0], key, row[1]))
+            products = [Product.model_validate_json(payload) for _, _, payload in sorted(rows)]
+            return products
+
     def handoff_products(self) -> list[Product]:
         with self.transaction():
             self._ensure_handoff_table()
@@ -199,6 +223,16 @@ class _SupplierStore:
             ):
                 raise ResearchHandoffConflictError("sku_already_exists")
             reserved = protected_supplier_codes.union(self.supplier_overrides())
+            # Snapshot replacement never releases an identity reserved by a committed event.
+            for row in self._db.execute(
+                "SELECT product_payload,response_payload FROM research_handoff_events"
+            ):
+                reserved.update(json.loads(row[1])["imported_supplier_codes"])
+                if row[0]:
+                    payload = json.loads(row[0])
+                    for field in ("offers", "raw_offers"):
+                        reserved.update(q["supplier_code"] for q in payload.get(field, []))
+                    reserved.update(e["supplier_id"] for e in payload.get("excluded_suppliers", []))
             for p in stock.products:
                 reserved.update(q.supplier_code for q in p.offers + p.raw_offers)
                 reserved.update(e.supplier_id for e in p.excluded_suppliers)

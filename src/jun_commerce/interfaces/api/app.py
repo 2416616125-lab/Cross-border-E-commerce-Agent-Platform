@@ -137,6 +137,7 @@ from jun_commerce.infrastructure.scrapers.http_scrapers import (
     ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
     ResearchBudget,
     research_request,
+    resolve_research_paid_limit,
 )
 from jun_commerce.logging import redact_pii
 
@@ -451,7 +452,11 @@ class _ResearchCall:
     """Keep customer choices and counters local to one chat or SSE request."""
 
     def __init__(
-        self, service: ProductResearchService, settings: Settings, options: s.ResearchOptions
+        self,
+        service: ProductResearchService,
+        settings: Settings,
+        options: s.ResearchOptions,
+        server_limit: int | None = None,
     ) -> None:
         self.mode = settings.research_data_mode
         self.limit = (
@@ -459,7 +464,7 @@ class _ResearchCall:
                 0,
                 min(
                     options.paid_request_limit,
-                    settings.research_max_paid_requests,
+                    resolve_research_paid_limit(settings) if server_limit is None else server_limit,
                     ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
                 ),
             )
@@ -630,6 +635,7 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
+    c.research_paid_limit = resolve_research_paid_limit(c.settings)
     c.control_plane._bind_shared_lock(RLock())
     configured_service = bool(c.settings.service_api_key) or (
         container is not None
@@ -958,6 +964,8 @@ def create_app(
                 "database_configured": True,
                 "llm_enabled": c.settings.llm_provider != "stub",
                 "research_controls": True,
+                "research_max_paid_requests": c.research_paid_limit,
+                "research_paid_request_ceiling": ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
                 "paid_search_available": bool(
                     c.settings.searchapi_api_key or c.settings.serpapi_api_key
                 ),
@@ -1011,7 +1019,7 @@ def create_app(
     @api.post("/api/v1/product-research/chat")
     def chat(body: s.ProductResearchChatRequest) -> s.ProductResearchChatResponse:
         check_research_input(body.query, *(body.tool.params.values() if body.tool else ()))
-        call = _ResearchCall(c.product_research_service, c.settings, body)
+        call = _ResearchCall(c.product_research_service, c.settings, body, c.research_paid_limit)
         with research_request(call.limit) as budget:
             if body.tool:
                 response = call.service.run_single_tool(
@@ -1045,7 +1053,10 @@ def create_app(
     async def stream(body: s.ProductResearchPipelineRequest) -> StreamingResponse:
         check_research_input(body.keyword, body.timeframe or "", *body.additional_params.values())
         return StreamingResponse(
-            _stream(_ResearchCall(c.product_research_service, c.settings, body), body),
+            _stream(
+                _ResearchCall(c.product_research_service, c.settings, body, c.research_paid_limit),
+                body,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

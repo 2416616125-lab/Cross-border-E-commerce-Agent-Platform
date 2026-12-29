@@ -19,7 +19,8 @@ STREAM = "/api/v1/product-research/pipeline/stream"
 @pytest.fixture
 def collection():
     transport = Mock(side_effect=TimeoutError("synthetic-search-marker"))
-    settings = Settings.model_construct(
+    settings = Settings(
+        _env_file=None,
         research_data_mode="http",
         scraper_max_retries=0,
         scraper_delay_seconds=0,
@@ -170,25 +171,60 @@ def test_online_collection_defaults_to_direct_only(collection, path, body):
             assert "Authorization" not in sent
 
 
-@pytest.mark.parametrize("server,expected", [(8, 8), (99, 12)])
-def test_elastic_api_ceiling(server, expected):
-    from jun_commerce.interfaces.api.app import _ResearchCall
+@pytest.mark.parametrize("server", [0, 4, 8, 12])
+def test_elastic_api_ceiling(server, monkeypatch):
+    from jun_commerce.interfaces.api.app import _ResearchCall, create_app
     from jun_commerce.interfaces.api.schemas import ResearchOptions
+    from jun_commerce.interfaces.web.view_research import _access
 
-    settings = Settings.model_construct(
-        research_data_mode="http", research_max_paid_requests=server
+    monkeypatch.setenv("RESEARCH_ELASTIC_MAX_PAID_REQUESTS", str(server))
+    settings = Settings(
+        _env_file=None,
+        research_data_mode="http",
+        llm_provider="stub",
+        searchapi_api_key=SecretStr("synthetic-key"),
     )
-    options = ResearchOptions(paid_request_limit=99, use_llm=False)
-    call = _ResearchCall(Mock(), settings, options)
-    assert call.limit == expected
-    with http_scrapers.research_request(call.limit), http_scrapers.research_request() as budget:
-        assert budget.limit == expected
+    with (
+        patch("jun_commerce.interfaces.api.app.get_settings", return_value=settings),
+        TestClient(create_app(research_from_env=True), client=("127.0.0.1", 50200)) as client,
+    ):
+        health = client.get("/health").json()
+        assert health["settings"]["research_max_paid_requests"] == server
+        assert health["settings"]["research_paid_request_ceiling"] == 12
+        browser = Mock(offline=False)
+        browser.health.return_value = health
+        assert _access(browser, Mock()).quota == server
+        options = ResearchOptions(paid_request_limit=99, use_llm=False)
+        runtime = client.app.state.container
+        call = _ResearchCall(
+            runtime.product_research_service, runtime.settings, options, runtime.research_paid_limit
+        )
+        assert call.limit == server
+        with http_scrapers.research_request(call.limit), http_scrapers.research_request() as budget:
+            assert budget.limit == server
+
+
+@pytest.mark.parametrize("value", ["-1", "13", "abc", "true"])
+def test_invalid_budget_rejects_startup(monkeypatch, value):
+    from jun_commerce.interfaces.api.app import create_app
+    from jun_commerce.interfaces.api.deps import build_workbench_container
+
+    monkeypatch.setenv("RESEARCH_ELASTIC_MAX_PAID_REQUESTS", value)
+    with pytest.raises(ValueError, match="Invalid RESEARCH_ELASTIC_MAX_PAID_REQUESTS"):
+        create_app()
+    with pytest.raises(ValueError, match="Invalid RESEARCH_ELASTIC_MAX_PAID_REQUESTS"):
+        build_workbench_container(
+            Settings(_env_file=None, research_data_mode="http"),
+            knowledge_max_concurrent=2,
+            knowledge_queue_timeout_seconds=5,
+        )
 
 
 def test_paid_limit_cannot_be_raised_by_stream_params():
     from concurrent.futures import ThreadPoolExecutor
 
-    settings = Settings.model_construct(
+    settings = Settings(
+        _env_file=None,
         research_data_mode="http",
         research_max_paid_requests=1,
         scraper_delay_seconds=0,

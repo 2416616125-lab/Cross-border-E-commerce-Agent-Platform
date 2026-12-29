@@ -81,6 +81,7 @@ from jun_commerce.infrastructure.scrapers import (
     build_research_data_provider,
     load_golden_fee_schedules,
 )
+from jun_commerce.infrastructure.scrapers.http_scrapers import resolve_research_paid_limit
 
 
 class ConcurrencyLimitExceeded(Exception):  # noqa: N818
@@ -177,6 +178,7 @@ class AppContainer:
     knowledge_date: date
     region: str
     category: str
+    research_paid_limit: int | None = field(init=False, default=None)
     erp_client: JunCommerceERPAdapter | None = None
 
     @property
@@ -448,6 +450,7 @@ def build_workbench_container(
     Keep ERP and knowledge repositories isolated from the configured service. In particular
     never attach production ERP credentials to the workbench's demo accounts.
     """
+    paid_limit = resolve_research_paid_limit(configured)
     validate_workbench_erp_settings(configured)
     provider = configured.llm_provider
     if (
@@ -532,6 +535,7 @@ def build_workbench_container(
         runtime.product_research_service = build_research_service(
             _research_settings(runtime.settings), llm, runtime.product_research_service.fx_resolver
         )
+    runtime.research_paid_limit = paid_limit
     return runtime
 
 

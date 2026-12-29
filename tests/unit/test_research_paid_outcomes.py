@@ -164,3 +164,32 @@ def test_supplier_platforms_match_their_own_attempts(limit):
     assert budget.attempts == ["search_1688", "alibaba_search"][:limit]
     assert budget.outcomes == ["success", "empty"][:limit]
     assert budget.limited == (limit == 1)
+
+
+@pytest.mark.parametrize(
+    "raw", [True, False, None, "-1", "13", "1.0", "1e1", "１２", " 8", "true", "abc"]
+)
+def test_invalid_server_limit(raw):
+    from jun_commerce.config import Settings
+
+    settings = Settings(_env_file=None, research_data_mode="http")
+    with pytest.raises(ValueError, match="Invalid RESEARCH_ELASTIC_MAX_PAID_REQUESTS"):
+        http_scrapers.resolve_research_paid_limit(
+            settings, env={"RESEARCH_ELASTIC_MAX_PAID_REQUESTS": raw}
+        )
+
+
+@pytest.mark.parametrize("limit", [0, 4, 8, 12])
+def test_validated_budget_is_inherited(limit, monkeypatch):
+    from jun_commerce.config import Settings
+
+    settings = Settings(_env_file=None, research_data_mode="http", research_max_paid_requests=3)
+    key = "RESEARCH_ELASTIC_MAX_PAID_REQUESTS"
+    for env in ({}, {key: "  "}):
+        assert http_scrapers.resolve_research_paid_limit(settings, env=env) == 3
+    monkeypatch.setenv(key, str(limit))
+    with (
+        research_request(http_scrapers.resolve_research_paid_limit(settings)),
+        research_request() as budget,
+    ):
+        assert budget.limit == limit

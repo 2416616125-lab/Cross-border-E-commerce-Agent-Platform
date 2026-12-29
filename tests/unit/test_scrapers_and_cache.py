@@ -1317,3 +1317,38 @@ def test_alibaba_explicit_dollar_currency(currency):
     provider = _alibaba_price_provider("4.11 $", "4.11", currency)
     rows = provider.fetch_suppliers("lamp", ["Alibaba"])[0]
     assert rows[0].unit_price == Money(411, currency)
+
+
+@pytest.mark.parametrize("warm", [True, False])
+@pytest.mark.parametrize("status", [200, 403, 503])
+def test_trends_stops_on_first_challenge(warm, status):
+    challenge = '<title>Robot Check</title><form action="/errors/validateCaptcha"></form>'
+    session = Mock(
+        side_effect=([] if warm else [(200, "<style>.captcha{}</style>")])
+        + [(status, challenge if status != 403 else "")]
+    )
+    module = "jun_commerce.infrastructure.scrapers.http_scrapers"
+    with patch(f"{module}._trends_session", return_value=session):
+        provider = HttpResearchDataProvider(delay_seconds=0)
+        assert not provider.fetch_trend_series("lamp", US)[0]
+    root = "https://trends.google.com/trends/"
+    assert [c.args[0].split("?")[0] for c in session.call_args_list] == (
+        [root] if warm else [root, root + "api/explore"]
+    )
+
+
+@pytest.mark.parametrize("response", [(200, "<title>Robot Check</title>"), (403, "")])
+def test_challenge_stops_only_affected_supplier_until_next_session(response):
+    from jun_commerce.infrastructure.scrapers.http_scrapers import research_request
+
+    transport = Mock(return_value=response)
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    for _ in range(2):
+        transport.reset_mock()
+        with research_request():
+            assert not provider.fetch_suppliers("lamp")[0]
+            assert not provider.fetch_suppliers("lamp")[0]
+        assert [urlsplit(c.args[0]).hostname for c in transport.call_args_list] == [
+            "s.1688.com",
+            "www.alibaba.com",
+        ]

@@ -686,3 +686,20 @@ def test_handoff_rejection_uses_safe_hint(status, hint):
     message = ui.error.call_args.args[0]
     assert hint in message and "private" not in message
     ui.success.assert_not_called()
+
+
+@pytest.mark.parametrize("ceiling,expected", [(12, 12), (99, 12), (0, 0), (True, 4), ("12", 4)])
+def test_research_health_ceiling(ceiling, expected):
+    from jun_commerce.interfaces.web import view_research
+
+    client = MagicMock(offline=False)
+    client.health.return_value = {
+        "settings": dict(
+            research_controls=True,
+            research_data_mode="http",
+            research_max_paid_requests=99,
+            research_paid_request_ceiling=ceiling,
+            paid_search_available=True,
+        )
+    }
+    assert view_research._access(client, MagicMock()).quota == expected

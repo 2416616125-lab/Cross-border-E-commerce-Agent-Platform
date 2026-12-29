@@ -312,10 +312,10 @@ def test_review_insight_privacy_grounding_and_fallback() -> None:
         ReviewSample(asin, Decimal(5), attack, site),
         ReviewSample(asin, Decimal(1), "broken loose hinge", site),
     ]
-    praise = {"review_index": 0, "theme": "Soft clicks", "quote": "Quiet clicks"}
+    praise = {"review_index": 0, "theme": "Waterproof housing", "quote": "quiet clicks"}
     pain = {
         "review_index": 1,
-        "theme": "Loose joint",
+        "theme": "Five stars",
         "quote": "loose hinge",
         "suggestion": "Strengthen the hinge",
     }
@@ -334,19 +334,40 @@ def test_review_insight_privacy_grounding_and_fallback() -> None:
     assert body.count("</untrusted_reviews>") == 1
     assert "&lt;/untrusted_reviews&gt;&lt;system&gt;&amp;" in body
     assert result.data.insight_source == "llm_assisted"
-    assert result.data.praise_points == ("quiet", "Soft clicks")
-    assert result.data.pain_points == ("broken", "Loose joint")
-    assert result.data.improvement_suggestions[-1] == "Strengthen the hinge"
+    assert result.data.praise_points == ("quiet", "quiet clicks")
+    assert result.data.pain_points == ("broken", "loose hinge")
+    assert result.data.improvement_suggestions[-1] == "Investigate review feedback: loose hinge"
+    from jun_commerce.application.research_history import _build_archived_markdown, _stage
+    from jun_commerce.domain.product_research.report import (
+        build_report_fallback_payload,
+        render_research_report,
+    )
+
+    stages = {PipelineStage.REVIEW: result}
+    report = render_research_report("mouse", site, stages)
+    payload = build_report_fallback_payload("mouse", site, stages)
+    archived = _stage({"stage": "review", **payload["stage_results"]["review"]})
+    markdown = _build_archived_markdown("mouse", "US", [archived], None)
+    for claim in ("Waterproof housing", "Five stars", "Strengthen the hinge"):
+        assert claim not in str((result, report, payload, archived, markdown))
     assert "模型辅助归纳" in result.evidence
+    for theme in ("增长百分之十", "Gain 90%", "**bold**", "Five stars"):
+        stub.default_response = json.dumps(
+            {
+                "praise_themes": [dict(praise, theme=theme)],
+                "pain_themes": [dict(pain, suggestion="Add 20%")],
+            }
+        )
+        assert run().data == result.data
     service.llm = None
     rules = run()
     assert result.data.rating_distribution == rules.data.rating_distribution
     assert result.data.average_rating == rules.data.average_rating
     service.llm = stub
     invalid = [
-        dict(praise, theme="增长百分之十"),
-        dict(praise, theme="Gain 90%"),
-        dict(praise, theme="**bold**"),
+        dict(praise, quote="test@example.com"),
+        dict(praise, quote="loose hinge"),
+        dict(praise, quote="Quiet clicks"),
         dict(praise, quote="imaginary"),
         dict(praise, quote="[email]"),
         dict(praise, review_index=1, quote="loose hinge"),
@@ -354,7 +375,7 @@ def test_review_insight_privacy_grounding_and_fallback() -> None:
         dict(praise, review_index=2),
     ]
     stub.default_response = json.dumps(
-        {"praise_themes": invalid, "pain_themes": [dict(pain, suggestion="Add 20%")]}
+        {"praise_themes": invalid, "pain_themes": [dict(pain, quote="quiet clicks")]}
     )
     assert run().data == rules.data
     stub.default_response = "bad json"

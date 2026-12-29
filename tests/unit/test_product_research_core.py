@@ -692,6 +692,33 @@ class ProductResearchP1Tests(TestCase):
         )
         self.assertEqual((missing.data.nodes, missing.confidence), ((), Confidence.LOW))
 
+    def test_review_evidence_only(self) -> None:
+        from jun_commerce.domain.product_research.calculators import merge_review_insights
+
+        sample = "Quiet clicks [email] broken hinge 123 !!! user@example.com " + "x" * 81
+        rows = [ReviewSample("x", None, sample, US, "mixed")]
+        rules = compute_review_analysis(["x"], rows, source="reviews", updated_at=self.stamp).data
+        samples = [("mixed", sample)]
+        for quote in ("Quiet clicks broken", "[email]", "123", "!!!", "user@example.com", "x" * 81):
+            result = merge_review_insights(
+                rules, samples, {"praise_themes": [dict(review_index=0, quote=quote)]}
+            )
+            self.assertIs(result, rules)
+            self.assertEqual(result.insight_source, "rules")
+        result = merge_review_insights(
+            rules,
+            samples,
+            {
+                "praise_themes": [dict(review_index=0, quote="Quiet clicks", theme="Five stars")],
+                "pain_themes": [
+                    dict(review_index=0, quote="broken hinge", suggestion="Waterproof housing")
+                ],
+            },
+        )
+        self.assertEqual(result.praise_points, ("quiet", "Quiet clicks"))
+        self.assertEqual(result.pain_points, ("broken", "broken hinge"))
+        self.assertEqual(result.improvement_suggestions, rules.improvement_suggestions)
+
     def test_unrated_review_validation(self) -> None:
         sample = ReviewSample("x", None, "durable", US, sentiment="positive", aspect="Build")
         for sentiment in (None, "neutral", "Positive"):

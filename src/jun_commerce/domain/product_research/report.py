@@ -202,6 +202,54 @@ def _plain(value: object, seen: frozenset[int] = frozenset(), *, strict: bool = 
     return "[unsupported]"
 
 
+_EN_SOURCES = {
+    "市场、趋势、竞品、利润与供应商样本": "Market, trends, competitors, profit and suppliers",
+    "用户评分参数": "User scoring inputs",
+    "采集失败": "collection failed",
+    "Autocomplete 采集失败": "Autocomplete collection failed",
+    "Amazon 详情": "Amazon product details",
+    "Amazon 搜索": "Amazon search",
+    "Amazon 评论": "Amazon reviews",
+    "本地报价表": "local catalog",
+    "ERP 供应商库（缺失平台按 CNY→1688、USD→Alibaba 分组，缺失评分以 0 占位）": (
+        "ERP catalog (missing platform inferred from currency: CNY to 1688, USD to Alibaba, "
+        "missing rating shown as 0)"
+    ),
+}
+
+
+def _english_source(source: str) -> str:
+    parts = []
+    for part in source.split(" / "):
+        suffix = ""
+        for label, translation in (
+            ("（采集失败或无样本）", " (collection failed or no samples)"),
+            ("（采集失败）", " (collection failed)"),
+            ("（缺失营收以 0 占位）", " (missing revenue shown as 0)"),
+        ):
+            if part.endswith(label):
+                part = part.removesuffix(label)
+                suffix = translation + suffix
+        parts.append(_EN_SOURCES.get(part, part) + suffix)
+    return " / ".join(parts)
+
+
+def _english_stage(stage: dict[str, object]) -> None:
+    source = stage.get("source")
+    if isinstance(source, str):
+        stage["source"] = _english_source(source)
+    for key in ("evidence", "error"):
+        value = stage.get(key)
+        if isinstance(value, str):
+            stage[key] = _english_evidence(value)
+    data = stage.get("data")
+    if isinstance(data, dict):
+        for key in ("note", "fx_note", "estimation_note", "referral_rate_basis", "advice"):
+            value = data.get(key)
+            if isinstance(value, str):
+                data[key] = _english_evidence(value)
+
+
 def build_report_fallback_payload(
     keyword: str,
     marketplace: Marketplace,
@@ -217,22 +265,11 @@ def build_report_fallback_payload(
         if early_stop and isinstance(stop, dict):
             stop["message"], stop["recommendation"] = _english_stop(early_stop, stage_results)
         if isinstance(stages, dict):
-            for stage, result in stages.items():
-                if not isinstance(result, dict):
-                    continue
-                for key in ("evidence", "error"):
-                    value = result.get(key)
-                    if isinstance(value, str):
-                        result[key] = _english_evidence(value)
-                data = result.get("data")
-                if stage == "supplier" and isinstance(data, dict) and data.get("fx_note"):
-                    data["fx_note"] = _english_evidence(data["fx_note"])
-                if stage == "keyword" and isinstance(data, dict) and data.get("estimation_note"):
-                    data["estimation_note"] = _english_evidence(data["estimation_note"])
-                if stage in {"market_overview", "trend", "profit"} and isinstance(data, dict):
-                    note = data.get("note")
-                    if isinstance(note, str):
-                        data["note"] = _english_evidence(note)
+            for stage in stages.values():
+                if isinstance(stage, dict):
+                    _english_stage(stage)
+        if error:
+            error = _english_evidence(error)
     return {
         "keyword": keyword,
         "marketplace": marketplace.value,
@@ -520,6 +557,8 @@ _EN_EVIDENCE = {
 
 
 def _english_evidence(text: str) -> str:
+    if text.startswith("上游部分采集失败或降级"):
+        return "Incomplete scoring evidence due to degraded upstream inputs"
     if "缺失汇率，已降级" in text and not text.startswith("部分采集失败"):
         return (
             text.replace("缺失汇率，已降级：", "Missing exchange rate: ")
@@ -528,6 +567,8 @@ def _english_evidence(text: str) -> str:
         )
     if text.endswith("；模型辅助归纳"):
         return _english_evidence(text.removesuffix("；模型辅助归纳")) + ". Model-assisted themes"
+    if text.startswith("采集失败，无可用样本："):
+        return "Collection failed, no usable samples"
     if text.startswith("部分采集失败"):
         return "Partial collection failure"
     detail, separator, estimate = text.rpartition("; ")
@@ -570,7 +611,9 @@ def _english_stop(stop: EarlyStopDecision, results: Results) -> tuple[str, str]:
     if stop.reason_code == "trend_down":
         metrics = _describe(data, True) if isinstance(data, TrendAnalysis) else "Downward trend"
         if isinstance(metrics, tuple):
-            metrics = " · ".join(metrics[:2])
+            metrics = " / ".join(metrics[:2]).translate(
+                str.maketrans({"·": "/", "→": "to", "—": "N/A"})
+            )
         return f"{metrics}.", "Do not proceed with this product."
     target = stop.target_profit_margin
     threshold = f"Target margin {target}." if target is not None else ""
@@ -697,17 +740,7 @@ def render_research_report(
             if r.error and r.error != r.evidence:
                 evidence += " · " + evidence_text(r.error)
             level = r.confidence.value if en else _LEVELS[r.confidence.value]
-            source = r.source
-            if en and source == "市场、趋势、竞品、利润与供应商样本":
-                source = "Market, trends, competitors, profit and suppliers"
-            if en:
-                source = source.replace("采集失败", "collection failed")
-                if stage == PipelineStage.SUPPLIER:
-                    source = source.replace("缺失营收以 0 占位", "missing revenue shown as 0")
-                    source = source.replace("本地报价表", "local catalog").replace(
-                        "供应商库（缺失平台按 CNY→1688、USD→Alibaba 分组，缺失评分以 0 占位）",
-                        "catalog (platform inferred from currency, missing rating shown as 0)",
-                    )
+            source = _english_source(r.source) if en else r.source
             lines.append(
                 f"| {_cell(source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
             )

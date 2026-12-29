@@ -200,3 +200,57 @@ def test_event_insert_failure_rolls_back_inventory():
         assert store.stock() == before and store.handoff_signature() == "0"
     finally:
         store.close()
+
+
+@pytest.fixture
+def replacement_store(inventory_backend):
+    import os
+
+    from jun_commerce.infrastructure.repositories.purchase_plans import PostgresPlanStore
+
+    path = os.getenv("JUN_COMMERCE_PROCUREMENT_DB")
+    store = SQLitePlanStore(path) if path else PostgresPlanStore(os.environ["DATABASE_URL"])
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+def test_reloaded_snapshot_only_receives_new_events(replacement_store):
+    def views(client):
+        responses = [
+            client.get(OVERVIEW),
+            client.get(SUPPLIERS),
+            client.get(CATALOG, params={"include_screening": True}),
+        ]
+        assert all(r.is_success for r in responses)
+        assert all("NEW-LAMP" not in r.text and "LAMP-WORKS" not in r.text for r in responses)
+        return [r.json() for r in responses]
+
+    with TestClient(create_app()) as reader:
+        reader.headers.update(login(reader))
+        assert reader.post(PATH, json=BODY).is_success
+        assert_pending(reader)
+        old = replacement_store.handoff_event_keys()
+        replacement_store.import_stock(inventory())
+        assert reader.post(RELOAD, headers=login(reader, "maintainer")).is_success
+        views(reader)
+        with TestClient(create_app()) as writer:
+            writer.headers.update(login(writer))
+            other = dict(
+                BODY,
+                sku="NEW-DESK",
+                store_name="主店",
+                idempotency_key="desk",
+                suppliers=[dict(OFFER, supplier_code="DESK-WORKS", supplier_name="桌厂")],
+            )
+            assert writer.post(PATH, json=other).is_success
+            new = replacement_store.handoff_event_keys() - old
+            assert [p.sku for p in replacement_store.handoff_products_for(new)] == ["NEW-DESK"]
+            current = views(reader)
+            assert "NEW-DESK" in str(current[0]) and "DESK-WORKS" in str(current[1])
+            assert "NEW-DESK" in current[2]["reviews"]
+            assert views(writer) == current
+        with TestClient(create_app()) as restarted:
+            restarted.headers.update(login(restarted))
+            assert views(restarted) == current

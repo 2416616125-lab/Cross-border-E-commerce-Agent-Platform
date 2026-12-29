@@ -4,9 +4,10 @@ import csv
 import hashlib
 import json
 import logging
+import os
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -101,6 +102,7 @@ class ResearchBudget:
     # One entry per outbound attempt. Neither HTTP 200 nor a charged request
     # implies that the requested evidence (e.g. reviews) was available.
     outcomes: list[str] = data_field(default_factory=list)
+    blocked_sources: set[str] = data_field(default_factory=set)
     direct_attempts: int = 0
     cache_hits: int = 0
     # One hit per historical data set. Detail and comments can have different ages.
@@ -132,6 +134,21 @@ _BUDGET: ContextVar[ResearchBudget | None] = ContextVar("research_budget", defau
 
 
 ELASTIC_MAX_PAID_RESEARCH_REQUESTS = 12
+
+
+def resolve_research_paid_limit(settings: Settings, *, env: Mapping[str, str] | None = None) -> int:
+    key = "RESEARCH_ELASTIC_MAX_PAID_REQUESTS"
+    raw = (os.environ if env is None else env).get(key, "")
+    if isinstance(raw, str):
+        if not raw.strip():
+            return max(
+                0, min(settings.research_max_paid_requests, ELASTIC_MAX_PAID_RESEARCH_REQUESTS)
+            )
+        if raw.isascii() and raw.isdecimal():
+            digits = raw.lstrip("0") or "0"
+            if len(digits) <= 2 and int(digits) <= ELASTIC_MAX_PAID_RESEARCH_REQUESTS:
+                return int(digits)
+    raise ValueError(f"Invalid {key}")
 
 
 @contextmanager
@@ -903,8 +920,12 @@ class HttpResearchDataProvider:
         amazon_currency: str | None = None,
         once: bool = False,
         transport: Transport | None = None,
-        check_anti_bot: bool = True,
+        source: str | None = None,
     ) -> str:
+        scope = source or urlsplit(url).netloc
+        budget = _BUDGET.get()
+        if not paid and budget and scope in budget.blocked_sources:
+            raise _CollectionError("反爬验证拦截，已停止直连采集并降级")
         headers = {"User-Agent": "JunCommerce/1.0"}
         if bearer:
             headers["Authorization"] = "Bearer " + bearer
@@ -919,7 +940,7 @@ class HttpResearchDataProvider:
                 with self._lock:
                     if self.delay_seconds:
                         self._sleep(self.delay_seconds)
-                    if not paid and (budget := _BUDGET.get()):
+                    if not paid and budget:
                         budget.direct_attempts += 1
                     status, body = (transport or self._transport)(
                         url, headers, self.timeout_seconds
@@ -930,11 +951,7 @@ class HttpResearchDataProvider:
                 status = exc.code
                 try:
                     retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                    if (
-                        check_anti_bot
-                        and exc.fp is not None
-                        and (status == 429 or 500 <= status < 600)
-                    ):
+                    if exc.fp is not None and (status == 429 or 500 <= status < 600):
                         body = exc.read(65536).decode("utf-8", errors="replace")
                 except OSError:
                     body = ""
@@ -949,7 +966,9 @@ class HttpResearchDataProvider:
             except Exception:
                 _LOG.warning("采集请求失败")
                 raise _CollectionError("请求失败") from None
-            if check_anti_bot and (status == 403 or is_anti_bot_html(body)):
+            if status == 403 or is_anti_bot_html(body):
+                if not paid and budget:
+                    budget.blocked_sources.add(scope)
                 raise _CollectionError(f"HTTP {status} 反爬验证拦截，已停止直连采集并降级")
             if status == 200:
                 return body
@@ -972,9 +991,10 @@ class HttpResearchDataProvider:
         *,
         reviews: bool = False,
         currency: str | None = None,
+        scope: str | None = None,
     ) -> list[dict[str, Any]]:
         try:
-            body = self._get(url, once=reviews, amazon_currency=currency)
+            body = self._get(url, once=reviews, amazon_currency=currency, source=scope)
             records = _records(body, asin, reviews, currency or "USD")
             if not all(isinstance(row, dict) for row in records):
                 failures[name] = "响应解析失败"
@@ -1271,8 +1291,7 @@ class HttpResearchDataProvider:
         try:
             if session is _transport:
                 session = _trends_session(self._trends_proxy)
-                # 首页脚本含 captcha 字样，预热只需建立 Cookie 会话。
-                self._get(root, transport=session, once=True, check_anti_bot=False)
+                self._get(root, transport=session, once=True)
             payload = request(
                 "explore",
                 {
@@ -1360,7 +1379,7 @@ class HttpResearchDataProvider:
         for platform, url in urls.items():
             if platform not in platforms:
                 continue
-            for row in self._rows(url, platform, failures):
+            for row in self._rows(url, platform, failures, scope=f"supplier:{platform}"):
                 if row.get("platform", platform) != platform:
                     continue
                 try:

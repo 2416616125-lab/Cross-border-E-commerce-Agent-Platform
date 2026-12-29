@@ -8,7 +8,6 @@ from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from math import gcd
 from statistics import mean, median
-from typing import TypeGuard
 
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.evidence import Confidence
@@ -482,14 +481,15 @@ _FIXES = {
 }
 
 
+def _review_match(term: str, words: str, tokens: set[str]) -> bool:
+    if term.isascii() and " " not in term:
+        return term in tokens
+    return term in words
+
+
 def compute_review_analysis(
     asins: Sequence[str], reviews: Sequence[ReviewSample], *, source: str, updated_at: datetime
 ) -> ToolResult[ReviewAnalysis]:
-    def matches(term: str, words: str, tokens: set[str]) -> bool:
-        if term.isascii() and " " not in term:
-            return term in tokens
-        return term in words
-
     targets = tuple(dict.fromkeys(a.strip().upper() for a in asins))
     rows = [r for r in reviews if r.asin.strip().upper() in targets]
     if len({r.marketplace for r in rows}) > 1:
@@ -509,9 +509,9 @@ def compute_review_analysis(
         words = r.text.casefold()
         tokens = set(re.findall(r"[a-z]+", words))
         if match_praise:
-            praise.update(w for w in _PRAISE if matches(w, words, tokens))
+            praise.update(w for w in _PRAISE if _review_match(w, words, tokens))
         if match_pain:
-            pain.update(w for w in _FIXES if matches(w, words, tokens))
+            pain.update(w for w in _FIXES if _review_match(w, words, tokens))
     n = len(rows)
     rated_count = sum(counts.values())
     if not n:
@@ -575,18 +575,6 @@ def wrap_review_data(payload: str) -> str:
     return f"<untrusted_reviews>{escaped}</untrusted_reviews>"
 
 
-def _plain_insight(value: object, minimum: int, maximum: int) -> TypeGuard[str]:
-    return (
-        isinstance(value, str)
-        and minimum <= len(value) <= maximum
-        and value == value.strip()
-        and any(c.isalpha() for c in value)
-        and all(c.isalpha() or c in " ,.'，。、“”’" for c in value)
-        and "百分之" not in value
-        and analyze_privacy(value).original_export_allowed
-    )
-
-
 def merge_review_insights(
     analysis: ReviewAnalysis, samples: Sequence[tuple[str, str]], payload: object
 ) -> ReviewAnalysis:
@@ -610,28 +598,42 @@ def merge_review_insights(
                 continue
             polarity, text = samples[index]
             quote = item.get("quote")
-            theme = item.get("theme")
             if (
                 polarity not in (bucket, "mixed")
                 or not isinstance(quote, str)
-                or len(quote.strip()) < 2
+                or not 2 <= len(quote) <= 80
+                or quote != quote.strip()
                 or "[" in quote
                 or "]" in quote
-                or not any(
-                    quote.casefold() in part.casefold() for part in re.split(r"\[[^\]]*\]", text)
-                )
+                or not any(c.isalpha() for c in quote)
                 or not analyze_privacy(quote).original_export_allowed
-                or not _plain_insight(theme, 2, 60)
             ):
                 continue
+            for part in re.split(r"\[[^\]]*\]", text):
+                start = part.find(quote)
+                if start >= 0:
+                    verbatim = part[start : start + len(quote)]
+                    break
+            else:
+                continue
+            words = verbatim.casefold()
+            if any(point.casefold() == words for point in points):
+                continue
+            points.append(verbatim)
             if bucket == "negative":
-                suggestion = item.get("suggestion")
-                if not _plain_insight(suggestion, 4, 120):
-                    continue
-                if suggestion not in fixes:
-                    fixes.append(suggestion)
-            if theme not in points:
-                points.append(theme)
+                tokens = set(re.findall(r"[a-z]+", words))
+                matched = [
+                    fix for term, fix in _FIXES.items() if _review_match(term, words, tokens)
+                ]
+                if not matched:
+                    matched = [
+                        f"核查并改进样本反馈：{verbatim}"
+                        if re.search("[㐀-鿿]", verbatim)
+                        else f"Investigate review feedback: {verbatim}"
+                    ]
+                for fix in matched:
+                    if fix not in fixes:
+                        fixes.append(fix)
     merged = replace(
         analysis,
         praise_points=tuple(praise),

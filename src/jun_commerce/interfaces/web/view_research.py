@@ -23,6 +23,7 @@ from jun_commerce.domain.product_research.intent import normalize_timeframe, par
 from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER, Marketplace, SizeTier
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.money import Money
+from jun_commerce.infrastructure.scrapers.http_scrapers import ELASTIC_MAX_PAID_RESEARCH_REQUESTS
 from jun_commerce.interfaces.api.schemas import (
     ProductResearchChatRequest,
     ProductResearchChatResponse,
@@ -937,7 +938,13 @@ def _access(
     limit = settings.get("research_max_paid_requests")
     quota = 0
     if settings.get("paid_search_available") is True and type(limit) is int and limit > 0:
-        quota = min(limit, MAX_PAID_RESEARCH_REQUESTS)
+        raw_ceiling = settings.get("research_paid_request_ceiling")
+        ceiling = (
+            min(raw_ceiling, ELASTIC_MAX_PAID_RESEARCH_REQUESTS)
+            if type(raw_ceiling) is int and raw_ceiling >= 0
+            else MAX_PAID_RESEARCH_REQUESTS
+        )
+        quota = min(limit, ceiling)
     # The API owns the model configuration. Explicit tools bypass intent classification.
     provider = ""
     model = settings.get("llm_provider")
