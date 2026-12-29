@@ -3,6 +3,7 @@
 import re
 from typing import Protocol
 
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.service_compliance.refund_evidence import RefundEvidence
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.currencies import CURRENCY_CODES
@@ -66,6 +67,7 @@ class ERPRefundEvidenceAdapter:
             or not order_no.strip()
             or not order_no.isprintable()
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{2,99}", return_no)
+            or not analyze_privacy(return_no).original_export_allowed
         ):
             return None
         try:

@@ -113,6 +113,9 @@ from jun_commerce.domain.supply_chain import (
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
 from jun_commerce.infrastructure.llm import OpenAICompatibleLLMAdapter
+from jun_commerce.infrastructure.repositories.accounts_postgres import (
+    assert_no_active_demo_accounts,
+)
 from jun_commerce.infrastructure.repositories.research_history import (
     InMemoryResearchHistoryStore,
     ResearchHistoryConflictError,
@@ -139,6 +142,7 @@ from .deps import (
     build_workbench_container,
     runtime_accounts,
     stage_listener,
+    validate_workbench_erp_settings,
 )
 from .operations import POLICIES as OPERATIONS_POLICIES
 from .operations import bind_operations, journal
@@ -610,10 +614,14 @@ def create_app(
         offline_operations_db = operations_db
         try:
             with ExitStack() as resources:
+                configured = get_settings()
+                validate_workbench_erp_settings(configured)
                 accounts = runtime_accounts("workbench")
+                if configured.erp_mode == "http":
+                    assert_no_active_demo_accounts(configured.required_database())
                 history_store = build_research_history_store()
                 c = build_workbench_container(
-                    get_settings(),
+                    configured,
                     knowledge_max_concurrent=knowledge_max_concurrent,
                     knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
                 )
@@ -692,6 +700,8 @@ def create_app(
             raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
         if not protected and "authorization" not in request.headers:
+            if c.settings.erp_mode == "http" and not c.settings.service_api_key:
+                raise AuthenticationError
             keys = request.headers.getlist("x-api-key")
             if len(keys) != 1:
                 raise AuthenticationError

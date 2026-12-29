@@ -33,7 +33,13 @@ from jun_commerce.domain.supply_chain.supplier_scoring import (
     SupplierSelectionResult,
     select_supplier,
 )
-from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter, build_erp_adapter
+from jun_commerce.infrastructure.erp import (
+    ERPStubAdapter,
+    JunCommerceERPAdapter,
+    build_erp_adapter,
+    validate_erp_base_url,
+)
+from jun_commerce.infrastructure.erp.refund_evidence import ERPRefundEvidenceAdapter
 from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     build_service_compliance_from_golden,
@@ -349,6 +355,23 @@ def build_default_container(
     )
 
 
+def validate_workbench_erp_settings(configured: Settings) -> None:
+    if configured.erp_mode != "http":
+        return
+    if configured.seed_demo_accounts:
+        raise ValueError("Disable SEED_DEMO_ACCOUNTS before enabling HTTP ERP")
+    validate_erp_base_url(configured.erp_base_url or "")
+    if (
+        not (configured.erp_app_id or "").strip()
+        or not configured.erp_app_secret
+        or not configured.erp_app_secret.get_secret_value().strip()
+    ):
+        raise ValueError("Missing ERP HTTP configuration")
+    store = configured.service_store_name
+    if store and store.strip() and not store.isprintable():
+        raise ValueError("Invalid ERP store name")
+
+
 def build_workbench_container(
     configured: Settings,
     *,
@@ -360,6 +383,7 @@ def build_workbench_container(
     Keep ERP and knowledge repositories isolated from the configured service. In particular
     never attach production ERP credentials to the workbench's demo accounts.
     """
+    validate_workbench_erp_settings(configured)
     provider = configured.llm_provider
     if (
         "llm_provider" not in configured.model_fields_set
@@ -387,6 +411,40 @@ def build_workbench_container(
             "openai_model": configured.openai_model,
         }
     )
+    if configured.erp_mode == "http":
+        erp = build_erp_adapter(
+            configured,
+            control_plane=runtime.control_plane,
+            po_repositories=(runtime.supply_chain_service.po_repo,),
+        )
+        if not isinstance(erp, JunCommerceERPAdapter):
+            raise ValueError("Expected HTTP ERP adapter")
+        runtime.erp_client = erp
+        runtime.supply_chain_service.erp_port = erp
+        for scenario in runtime.supply_cases.values():
+            scenario.service.erp_port = erp
+        # Research shares these settings. Keep ERP credentials inside the adapters.
+        runtime.settings = runtime.settings.model_copy(
+            update={
+                "erp_mode": "http",
+                "erp_safety_days": configured.erp_safety_days,
+                "erp_budget_cny": configured.erp_budget_cny,
+            }
+        )
+        empty_keys = InMemoryApiKeyRoleResolver({})
+        runtime.api_key_resolver = empty_keys
+        evidence = None
+        store = (configured.service_store_name or "").strip()
+        if store:
+            refund_client = build_erp_adapter(configured)
+            if not isinstance(refund_client, JunCommerceERPAdapter):
+                raise ValueError("Expected HTTP ERP adapter")
+            evidence = ERPRefundEvidenceAdapter(refund_client, store_name=store)
+        runtime.service_compliance_service = replace(
+            runtime.service_compliance_service,
+            api_key_resolver=empty_keys,
+            refund_evidence=evidence,
+        )
     if configured.research_data_mode == "http":
         runtime.settings = runtime.settings.model_copy(
             update=configured.model_dump(

@@ -212,6 +212,28 @@ class PostgresAccountWork:
             raise AccountStorageError from None
 
 
+def assert_no_active_demo_accounts(url: SecretStr) -> None:
+    demo = golden_accounts()
+    hasher = ScryptPasswordHasher()
+    try:
+        with open_postgres_connection(url.get_secret_value()) as db:
+            db.set_read_only(True)
+            rows = db.execute(
+                "SELECT account_id, username, account_type, password_hash, is_active "
+                "FROM accounts WHERE account_id = ANY(%s) OR username = ANY(%s)",
+                ([a.account_id for a in demo], [a.username for a in demo]),
+            )
+            for _, username, kind, digest, active in rows:
+                if active is not True:
+                    continue
+                if kind == AccountType.BUSINESS.value:
+                    raise ValueError("Disable demo accounts before enabling HTTP ERP")
+                if hasher.verify(f"{username}-demo", digest):
+                    raise ValueError("Rotate default demo passwords before enabling HTTP ERP")
+    except (RuntimeError, psycopg.Error):
+        raise AccountStorageError from None
+
+
 def _seed(db: psycopg.Connection[Row], settings: AccountSettings) -> None:
     secrets = {
         AccountType.ADMIN: settings.admin_initial_password,
