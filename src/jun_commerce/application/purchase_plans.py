@@ -1014,37 +1014,52 @@ class PurchasePlans:
                 return quote
         raise PlanConflictError("Supplier no longer eligible")
 
-    def _validate_standalone_order(self, po: PurchaseOrder, run: WorkflowCheckpoint | None) -> None:
-        quote = self._require_supplier(po.sku_key, po.supplier_id)
+    def _validate_standalone_terms(
+        self,
+        *,
+        sku_key: str,
+        supplier_id: str | None,
+        qty: int,
+        unit_price: Money | None,
+        total: Money | None,
+        exclude_po_id: str | None,
+        exact_qty: bool,
+    ) -> None:
+        if not supplier_id:
+            raise PlanConflictError("Missing supplier")
+        quote = self._require_supplier(sku_key, supplier_id)
         today = date.today()
         if (
             (quote.valid_from and quote.valid_from > today)
             or (quote.valid_to and quote.valid_to < today)
-            or quote.unit_price.currency != po.unit_price.currency
-            or quote.unit_price != po.unit_price
-            or (quote.budget is not None and po.total.cents > quote.budget.cents)
+            or (
+                unit_price is not None
+                and (
+                    quote.unit_price.currency != unit_price.currency
+                    or quote.unit_price != unit_price
+                )
+            )
         ):
             raise PlanConflictError("Purchase terms no longer valid")
-        source = self._stock_sources.get(po.sku_key)
+        effective_total = (
+            total
+            if total is not None
+            else Money(quote.unit_price.cents * qty, quote.unit_price.currency)
+        )
+        if quote.budget is not None and effective_total.cents > quote.budget.cents:
+            raise PlanConflictError("Purchase terms no longer valid")
+        source = self._stock_sources.get(sku_key)
         if not source:
             raise PlanConflictError("Missing replenishment source")
         service, _ = source
-        rule = service.rule_repo.get_rule(po.sku_key)
-        if rule is None or po.total.cents > rule.budget.cents:
+        rule = service.rule_repo.get_rule(sku_key)
+        if rule is None or effective_total.cents > rule.budget.cents:
             raise PlanConflictError("Replenishment no longer eligible")
-        others = [
-            order for order in self._open_purchases().get(po.sku_key, ()) if order.po_id != po.po_id
-        ]
-        current_qty = self._additional_limit(po.sku_key, others)
-        from_draft = run is not None and (
-            run.draft_amount is not None
-            or self.service.draft_repo.get_by_idempotency_key(run.idempotency_key) is not None
-        )
-        if (
-            current_qty is None
-            or not 0 < po.qty <= current_qty
-            or (from_draft and po.qty != current_qty)
-        ):
+        others = self._open_purchases().get(sku_key, ())
+        if exclude_po_id is not None:
+            others = [order for order in others if order.po_id != exclude_po_id]
+        current_qty = self._additional_limit(sku_key, others)
+        if current_qty is None or not 0 < qty <= current_qty or (exact_qty and qty != current_qty):
             raise PlanConflictError("Replenishment quantity changed")
 
     @contextmanager
@@ -1102,7 +1117,20 @@ class PurchasePlans:
                 if po is None:
                     raise PlanConflictError("Missing purchase order")
                 if po.status is not PurchaseOrderStatus.CONFIRMED:
-                    self._validate_standalone_order(po, run)
+                    from_draft = (
+                        run.draft_amount is not None
+                        or self.service.draft_repo.get_by_idempotency_key(run.idempotency_key)
+                        is not None
+                    )
+                    self._validate_standalone_terms(
+                        sku_key=po.sku_key,
+                        supplier_id=po.supplier_id,
+                        qty=po.qty,
+                        unit_price=po.unit_price,
+                        total=po.total,
+                        exclude_po_id=po.po_id,
+                        exact_qty=from_draft,
+                    )
             if (
                 run
                 and not run.po_id
@@ -1119,6 +1147,15 @@ class PurchasePlans:
                         limit = self._additional_limit(run.sku_key, active)
                         if limit is None or run.suggested_qty > limit:
                             raise OpenPurchaseConflictError
+                    self._validate_standalone_terms(
+                        sku_key=run.sku_key,
+                        supplier_id=run.selected_supplier_id,
+                        qty=run.suggested_qty,
+                        unit_price=run.supplier_unit_price,
+                        total=run.draft_amount,
+                        exclude_po_id=None,
+                        exact_qty=True,
+                    )
             if approval_id:
                 run = next(
                     (r for r in self.service.list_checkpoints() if r.approval_id == approval_id),

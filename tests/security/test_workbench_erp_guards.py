@@ -260,22 +260,24 @@ def test_cli_and_default_research_have_no_erp_fallback():
 
 
 @pytest.mark.parametrize(
-    "scenario",
+    ("stage", "scenario"),
     [
-        "simulation",
-        "removed",
-        "sufficient",
-        "reduced",
-        "increased",
-        "other_order",
-        "budget",
-        "stopped",
-        "expired",
-        "future",
-        "price",
-    ],
+        (stage, scenario)
+        for stage in ("draft", "order")
+        for scenario in (
+            "removed",
+            "sufficient",
+            "reduced",
+            "increased",
+            "budget",
+            "expired",
+            "future",
+            "price",
+        )
+    ]
+    + [("order", scenario) for scenario in ("simulation", "other_order", "stopped")],
 )
-def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, scenario):
+def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, stage, scenario):
     monkeypatch.delenv("JUN_COMMERCE_PROCUREMENT_DB", raising=False)
     monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
     monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-changed")
@@ -306,13 +308,16 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
             client.headers.update({"Authorization": "Bearer " + token})
             draft = client.post(runs, json={"sku": "MSE-WL-BK", "idempotency_key": key}).json()
             path = f"{runs}/{draft['run_id']}/resume"
-            for stage in ("draft", "order"):
-                line = draft if stage == "draft" else client.post(path, json={}).json()
+            for step in ("draft", "order"):
+                line = draft if step == "draft" else client.post(path, json={}).json()
                 decision = client.post(
                     f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
                 )
                 assert decision.json()["state"] == "approved"
-            assert line["suggested_qty"] == 280
+                assert line["suggested_qty"] == 280
+                if stage == "draft":
+                    assert line["po_id"] is None
+                    return path, line
             assert line["po_id"] and not line["erp_po_no"]
             return path, line
 
@@ -371,12 +376,12 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
         client.headers.update({"Authorization": "Bearer " + token})
         catalog = client.get("/api/v1/procurement/catalog").json()
         assert len(catalog) == {"simulation": 0, "removed": 1}.get(scenario, 2)
-        if scenario in ("reduced", "increased", "other_order"):
+        if scenario in ("reduced", "increased", "sufficient", "other_order"):
             plans = plan_service(build_default_container())
             try:
-                orders = plans.open_purchases()[item.sku]
+                orders = plans.open_purchases().get(item.sku, [])
                 others = [order for order in orders if order.po_id != line["po_id"]]
-                expected = {"reduced": 80, "increased": 300, "other_order": 0}
+                expected = {"reduced": 80, "increased": 300, "sufficient": 0, "other_order": 0}
                 assert plans._additional_limit(item.sku, others) == expected[scenario]
             finally:
                 plans.store.close()
@@ -385,10 +390,35 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
             clock.today.return_value = today + timedelta(days=1 if scenario == "expired" else -1)
             monkeypatch.setattr("jun_commerce.application.purchase_plans.date", clock)
         erp = client.app.state.container.erp_client
+        service = client.app.state.container.supply_chain_service
+        ledger = service.control_plane.ledger
+        approvals = [row.approval_id for row in ledger.query() if row.approval_id]
         for _ in range(2):
             assert client.post(path, json={}).status_code == 409
             assert erp.snapshot_state() == (0, {})
             remote.assert_not_called()
+            if stage == "draft":
+                assert [row.approval_id for row in ledger.query() if row.approval_id] == approvals
+                checkpoint = service.get_checkpoint(line["run_id"])
+                assert checkpoint is not None
+                assert checkpoint.po_id is None
+                assert checkpoint.approval_id == line["approval_id"]
+                assert (
+                    service.control_plane.get_approval(checkpoint.approval_id).state == "approved"
+                )
+                assert service.po_repo.get_by_idempotency_key(checkpoint.idempotency_key) is None
+                plans = plan_service(build_default_container())
+                try:
+                    (saved,) = plans.store.standalone_executions()
+                    assert saved.run.run_id == line["run_id"]
+                    assert (
+                        saved.draft is not None and saved.order is None and saved.run.po_id is None
+                    )
+                    assert saved.approval.approval_id == line["approval_id"]
+                    assert saved.approval.state == "approved"
+                    assert not plans.open_purchases()
+                finally:
+                    plans.store.close()
 
 
 def test_return_number_privacy_before_lookup():
