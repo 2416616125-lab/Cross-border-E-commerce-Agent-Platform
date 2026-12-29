@@ -75,10 +75,12 @@ def _run(
 def test_acc_001_classification(intent: str) -> None:
     """ACC-001 结构化分类和默认站点。"""
     stub = StubLLMAdapter(json.dumps({"intent": intent, "keyword": MOUSE.keyword}))
-    parsed = _service(stub).classify_intent("inspect " + MOUSE.keyword)
+    query = "inspect " + MOUSE.keyword
+    parsed = _service(stub).classify_intent(query)
     assert len(ResearchIntent) == 11 and len(stub.calls) == 1
     assert parsed.intent == ("qna" if intent == "invalid" else intent)
-    assert parsed.marketplace is Marketplace.US and parsed.keyword == MOUSE.keyword
+    assert parsed.marketplace is Marketplace.US
+    assert parsed.keyword == (query if intent == "invalid" else MOUSE.keyword)
 
 
 def test_acc_001_offline() -> None:
@@ -572,7 +574,7 @@ def test_acc_008_competitor_filter(offline: bool) -> None:
     reply = json.dumps(
         dict(intent="competitor", keyword=MOUSE.keyword, additional_params={"asins": "B0GOLD0000"})
     )
-    query = f"竞品 {MOUSE.keyword}" + (" asins=B0GOLD0000" if offline else "")
+    query = f"竞品 {MOUSE.keyword}" + (" asins=B0GOLD0000" if offline else " 只看 B0GOLD0000")
     response = _service(None if offline else StubLLMAdapter(reply)).handle_query(query)
     assert response.route == "single_tool" and response.tool_result
     data = response.tool_result.data

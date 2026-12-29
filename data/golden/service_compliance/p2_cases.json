@@ -54,7 +54,8 @@
         "region": "US",
         "category": "3C",
         "allowed_roles": [
-          "cs_agent"
+          "cs_agent",
+          "safety_officer"
         ],
         "sha256": "344ea8bec2690092fcb5bb007f8c2f4c8d8b626d576fcbaf01d7675540ba2c4e"
       },
@@ -71,7 +72,8 @@
         "region": "US",
         "category": "3C",
         "allowed_roles": [
-          "cs_agent"
+          "cs_agent",
+          "safety_officer"
         ],
         "sha256": "47a6853f1f22a09d9aca2fa84a03f848e81a280d0c856250ecc4cfc1ffdb51d8"
       }

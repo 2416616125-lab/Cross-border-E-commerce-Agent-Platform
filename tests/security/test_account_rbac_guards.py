@@ -120,7 +120,9 @@ def test_account_mutations_and_session_revocation() -> None:
         assert created.status_code == 200 and created.json()["account_type"] == "business"
         reader = client.post(LOGIN, json={"username": "reader", "password": body["password"]})
         credential = {"Authorization": "Bearer " + reader.json()["access_token"]}
-        assert client.get("/api/v1/audit/ledger", headers=credential).status_code == 200
+        assert client.get("/api/v1/audit/ledger", headers=credential).status_code == 403
+        dashboard = client.post("/api/v1/supply-chain/audit-dashboard", headers=credential, json={})
+        assert dashboard.status_code == 200
         assert (
             client.post("/api/v1/supply-chain/runs", headers=credential, json={}).status_code == 403
         )
@@ -405,6 +407,7 @@ def test_supply_chain_read_matrix(branch: str) -> None:
             == 200
         )
         without_view = _login(client, "finance_demo")
+        maintainer = _login(client, "maintainer")
         llm = Mock()
         with (
             patch.object(container.supply_chain_service, "llm", llm),
@@ -425,13 +428,10 @@ def test_supply_chain_read_matrix(branch: str) -> None:
             for role in ("ads_operator", "cs_agent", "finance", "safety_officer"):
                 check({"X-API-Key": role + "-key"}, 403)
                 check({"X-API-Key": role + "-key"}, 403, forge=True)
-            for headers in (
-                admin,
-                _login(client, "maintainer"),
-                without_view,
-                {**planner, **without_view},
-            ):
+            for headers in (admin, without_view, {**planner, **without_view}):
                 check(headers, 403)
+            if branch != "ledger":
+                check(maintainer, 403)
             for call in (query, dashboard, lookup, preview, llm.complete):
                 call.assert_not_called()
 
@@ -444,5 +444,7 @@ def test_supply_chain_read_matrix(branch: str) -> None:
             "approver_finance",
             "approver_director",
         ):
-            check({"X-API-Key": role + "-key"}, 200)
-        check(_login(client, "ops_demo"), 200)
+            check({"X-API-Key": role + "-key"}, 403 if branch == "ledger" else 200)
+        check(_login(client, "ops_demo"), 403 if branch == "ledger" else 200)
+        if branch == "ledger":
+            check(maintainer, 200)

@@ -133,6 +133,8 @@ def test_read_only_service_api() -> None:
         if not name.startswith("_") and callable(getattr(ProfitReconciliationService, name))
     } == {
         "compute_order_profit_bridge",
+        "sku_profit_bridges",
+        "preview_profit_bridge",
         "summarize_order_calibers",
         "reconcile_period",
         "compute_multi_sku_profit",
@@ -294,6 +296,26 @@ def test_mixed_store_selection_stops_before_llm() -> None:
             as_of=order.as_of,
         )
     assert not llm.calls
+
+
+def test_fenced_hypotheses_keep_finance_contact_out_of_the_prompt() -> None:
+    case = load_reconciliation_cases()["acc_041_missing_fee_rate_pending"]
+    service = build_profit_service_from_golden()
+    batch = (case.period, case.store_id)
+    pack = service.propose_discrepancy_hypotheses(*batch, as_of=case.as_of)
+    rows = [
+        {"discrepancy_id": key, "hypothesis": "是否跨期？", "evidence_checklist": ["结算日期"]}
+        for key in pack.ranked_discrepancy_ids
+    ]
+    spy = StubLLMAdapter(default_response=f"```json\n{json.dumps(rows)}\n```")
+    contact = "finance@example.org"
+    result = replace(service, llm=spy).propose_discrepancy_hypotheses(
+        *batch, as_of=case.as_of, finance_owner=contact
+    )
+    assert len(spy.calls) == 1 and result.hypotheses
+    assert all(contact not in message.content for message in spy.calls[0].messages)
+    for item in result.hypotheses:
+        assert item.finance_owner == contact and item.hypothesis == "是否跨期？"
 
 
 def test_invalid_model_hypotheses_fall_back_as_a_whole() -> None:

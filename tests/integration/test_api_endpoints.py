@@ -253,6 +253,17 @@ def test_supply_run_stop_and_rejection(client: TestClient) -> None:
     assert result["status"] == "rejected" and result["erp_po_no"] is None
 
 
+def _maintenance_ledger(client: TestClient) -> list[dict[str, object]]:
+    path = "/api/v1/audit/ledger"
+    assert client.get(path, headers=PLANNER).status_code == 403
+    login = client.post(
+        "/api/v1/auth/login", json={"username": "maintainer", "password": "maintainer-demo"}
+    )
+    records = client.get(path, headers={"Authorization": "Bearer " + login.json()["access_token"]})
+    assert records.status_code == 200
+    return records.json()
+
+
 def test_supply_and_ledger(client: TestClient) -> None:
     path = SUPPLY
     client.headers.update(PLANNER)
@@ -261,7 +272,7 @@ def test_supply_and_ledger(client: TestClient) -> None:
     ).json()
     assert Decimal(result["net_gap"]) == 230 and result["suggested_qty"] == 240
     assert result["stop_reason"] is None
-    records = client.get("/api/v1/audit/ledger", headers=PLANNER).json()
+    records = _maintenance_ledger(client)
     assert records and all(
         r["policy_version"] and r["action_type"] and r["decision"] for r in records
     )
@@ -281,7 +292,7 @@ def test_replenishment_identity_and_conflict(caplog: pytest.LogCaptureFixture) -
                 401 if auth.get("X-API-Key") in (None, "invalid") else 403
             )
             assert drafts.get_by_idempotency_key(key) is None
-        records = client.get("/api/v1/audit/ledger", headers=PLANNER).json()
+        records = _maintenance_ledger(client)
         assert [r["decision"] for r in records] == ["deny"]
 
         body["claimed_role"] = "admin"
@@ -1032,6 +1043,7 @@ def test_governance_audit_dashboard(client: TestClient) -> None:
     )
     headers = {"X-API-Key": "viewer-key"}
     records = client.post(DASHBOARD, headers=headers, json={}).json()["records"]
+    assert all("record_id" not in row and "idempotency_key" not in row for row in records)
     record = next(r for r in records if r["action_type"] == "draft")
     filters = {
         "action_type": "draft",
@@ -1315,6 +1327,16 @@ def test_ads_search_review(client: TestClient):
     (item,) = response.json()
     assert item["status"] == "handoff_no_applicable_rule"
     assert item["handoff_required"] and not item["auto_batch_negated"]
+    policy = {"source": "平台规则样例", "competitor_trademarks": ["Reading"]}
+    (missing,) = client.post(path, json=body | {"policy": policy}).json()
+    assert missing["handoff_required"] and not missing["matched_signals"]
+    assert "缺少规则版本" in missing["reason"]
+    policy.update(policy_version="v1", incompatible_attributes=["light"])
+    (flag,) = client.post(path, json=body | {"policy": policy}).json()
+    assert flag["source"] == "平台规则样例" and flag["policy_version"] == "v1"
+    assert flag["matched_trademarks"] == ["reading"]
+    assert flag["matched_incompatible_attributes"] == ["light"]
+    assert not flag["legal_verdict_declared"] and not flag["auto_batch_negated"]
     assert client.post(path, json={**body, "auto_batch_negated": True}).status_code == 422
 
 

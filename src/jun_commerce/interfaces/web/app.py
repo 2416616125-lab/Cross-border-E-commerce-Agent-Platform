@@ -1,35 +1,42 @@
 """Run with streamlit run src/jun_commerce/interfaces/web/app.py."""
 
-import json
-from collections.abc import Callable, Mapping
+import os
+from collections.abc import Mapping
 from hashlib import sha256
-from pathlib import Path
-from typing import Any
 
 import httpx
 import streamlit as st
 
-from jun_commerce.interfaces.api.schemas import RequestModel
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, validate_remote_base_url
+from jun_commerce.interfaces.web.presentation import (
+    ADMIN,
+    ADS,
+    ANALYSIS,
+    HOME,
+    LOG,
+    MAINTAINER,
+    MESSAGES,
+    PAGES,
+    PROFIT,
+    RESEARCH,
+    SERVICE,
+    SUPPLY,
+    apply_theme,
+    heading,
+    login_cover,
+    navigation,
+)
+from jun_commerce.interfaces.web.research_history import ResearchHistory
 from jun_commerce.interfaces.web.view_research import _research_chat as _research_chat
-from jun_commerce.interfaces.web.view_research import research as research_tabs
-from jun_commerce.interfaces.web.view_research import synchronous
+from jun_commerce.interfaces.web.view_research import (
+    clear_question,
+    clear_research_session,
+    synchronous,
+)
+from jun_commerce.interfaces.web.view_research import research as research_page
 
-PAGES = {
-    "选品调研": {"research:use"},
-    "供应链计划与审批审计": {
-        "supply_chain:plan",
-        "supply_chain:buy",
-        "supply_chain:view",
-        "approval:decide",
-    },
-    "利润与对账": {"profit:reconcile"},
-    "广告与经营": {"ads:operate"},
-    "客服、退货与合规": {"service:support", "service:safety_compliance"},
-}
-ADMIN = "账号与功能权限管理"
-MAINTAINER = "系统维护与策略治理"
 BADGES = {"admin": "管理员", "maintainer": "维护人员", "business": "业务账号"}
+DEFAULT_API_URL = "http://127.0.0.1:8000"
 
 
 def research(client: WorkbenchApiClient) -> None:
@@ -38,7 +45,13 @@ def research(client: WorkbenchApiClient) -> None:
 
 def features(account: Mapping[str, object]) -> set[str]:
     grants = account.get("granted_features")
-    return {item for item in grants if isinstance(item, str)} if isinstance(grants, list) else set()
+    allowed = (
+        {item for item in grants if isinstance(item, str)} if isinstance(grants, list) else set()
+    )
+    # The API requires a decision grant and an assigned approver role.
+    if not account.get("approver_roles"):
+        allowed.discard("approval:decide")
+    return allowed
 
 
 def build_navigation(account: Mapping[str, object]) -> list[str]:
@@ -50,72 +63,8 @@ def build_navigation(account: Mapping[str, object]) -> list[str]:
     if kind != "business":
         return []
     grants = features(account)
-    return [page for page, required in PAGES.items() if required & grants]
-
-
-def operation(
-    label: str,
-    model: type[RequestModel],
-    call: Callable[..., object],
-    defaults: Mapping[str, object] | None = None,
-) -> object:
-    """Render contract fields, keeping nested documents and fixed-point amounts lossless."""
-    schema = model.model_json_schema()
-    required = schema.get("required", [])
-    values: dict[str, Any] = {}
-    structured = set()
-    with st.expander(label), st.form(label):
-        st.caption("带 * 为必填项。日期格式 YYYY-MM-DD，金额使用十进制字符串。")
-        for name, field in schema["properties"].items():
-            key = f"{label}-{name}"
-            title = name + (" *" if name in required else "")
-            spec = field.get("anyOf", [field])[0]
-            if "$ref" in spec:
-                spec = schema["$defs"][spec["$ref"].split("/")[-1]]
-            default = (defaults or {}).get(name, field.get("default"))
-            if "enum" in spec:
-                options = spec["enum"]
-                values[name] = st.selectbox(
-                    title,
-                    options,
-                    index=options.index(default) if default in options else None,
-                    key=key,
-                )
-            elif spec.get("type") == "boolean":
-                values[name] = st.selectbox(
-                    title,
-                    [True, False],
-                    index=None if default is None else int(not default),
-                    key=key,
-                )
-            elif spec.get("type") in ("object", "array"):
-                structured.add(name)
-                values[name] = st.text_area(
-                    title + " · JSON",
-                    json.dumps(default, ensure_ascii=False) if default is not None else "",
-                    key=key,
-                )
-            else:
-                if spec.get("type") == "integer":
-                    structured.add(name)
-                values[name] = st.text_input(
-                    title, str(default) if default is not None else "", key=key
-                )
-        submitted = st.form_submit_button(label)
-    if structured:
-        with st.expander(f"{label} · 嵌套字段说明"):
-            st.json(schema, expanded=False)
-    if not submitted:
-        return None
-    body = {
-        k: json.loads(v) if k in structured else v
-        for k, v in values.items()
-        if v is not None and v != ""
-    }
-    model.model_validate(body)
-    result = call(**body)
-    st.json(result)
-    return result
+    pages = [page for page, required in PAGES.items() if required & grants]
+    return pages or ([ANALYSIS] if "management:view" in grants else [])
 
 
 @st.cache_resource(scope="session", on_release=WorkbenchApiClient.close)
@@ -123,91 +72,219 @@ def _session_client(endpoint: str | None) -> WorkbenchApiClient:
     return WorkbenchApiClient(endpoint)
 
 
-def _login() -> None:
-    st.title("登录工作台")
-    offline = st.sidebar.radio("后端", ["进程内离线金样", "远程 FastAPI"]) == "进程内离线金样"
-    endpoint = None if offline else st.sidebar.text_input("FastAPI URL", "http://127.0.0.1:8000")
-    if offline:
-        metadata = Path(__file__).resolve().parents[4] / "data/golden/accounts.json"
-        st.caption(
-            "离线演示账号 · "
-            + "、".join(row["username"] for row in json.loads(metadata.read_text(encoding="utf-8")))
-        )
+def _deployment_endpoint() -> str | None:
+    mode = os.environ.get("JUN_COMMERCE_WEB_MODE", "online")
+    if mode == "online":
+        return os.environ.get("JUN_COMMERCE_WEB_API_URL", DEFAULT_API_URL)
+    if mode == "offline" and "JUN_COMMERCE_WEB_API_URL" not in os.environ:
+        return None
+    raise ValueError("登录服务配置异常")
+
+
+def _clear_workspace() -> None:
+    """Discard widget state, reports and local history on logout or permission change."""
+    clear_research_session(st)
+    for name in list(st.session_state):
+        if name not in {"backend", "expired"}:
+            del st.session_state[name]
+
+
+def _expire_session() -> None:
+    _clear_workspace()
+    if "backend" in st.session_state:
+        # Release the cached client without creating a connection to the old service.
+        _session_client.clear(st.session_state.pop("backend"))
+        st.session_state["expired"] = True
+
+
+def _login(endpoint: str | None) -> None:
+    login_cover()
+    st.title("账号登录", anchor=False)
     scope = sha256(endpoint.encode()).hexdigest() if endpoint is not None else "local"
-    with st.form(f"login-{scope}", clear_on_submit=True):
-        username = st.text_input("用户名")
-        password = st.text_input("密码", type="password")
-        if st.form_submit_button("登录"):
+    with st.form(f"login-{scope}", clear_on_submit=True, border=False):
+        username = st.text_input(
+            "用户名",
+            placeholder="请输入用户名",
+            autocomplete="username",
+            icon=":material/person:",
+            label_visibility="collapsed",
+        )
+        password = st.text_input(
+            "密码",
+            type="password",
+            placeholder="请输入密码",
+            autocomplete="current-password",
+            icon=":material/lock:",
+            label_visibility="collapsed",
+        )
+        if st.form_submit_button("登录", type="primary", width="stretch"):
+            if not username.strip() or not password:
+                st.error("请填写用户名和密码。")
+                return
+            clear_research_session(st)
             st.session_state.pop("backend", None)
             if endpoint is not None:
                 try:
                     validate_remote_base_url(endpoint)
                 except ValueError:
-                    st.error("服务地址无效。远程服务必须使用 HTTPS，仅本机回环地址允许 HTTP。")
+                    st.error("登录服务配置异常，请联系管理员。")
                     return
-            client = _session_client(endpoint)
+            try:
+                client = _session_client(endpoint)
+            except Exception:
+                st.error("登录服务暂时不可用，请稍后重试或联系管理员。")
+                return
             try:
                 client.login(username, password)
+            except httpx.RequestError:
+                client.clear_token()
+                st.error("暂时无法连接登录服务，请稍后重试。")
+                return
             except Exception:
                 client.clear_token()
-                st.error("登录失败，请检查账号、密码和服务状态。")
+                st.error("登录失败，请检查用户名和密码，或稍后重试。")
                 return
             st.session_state["backend"] = endpoint
             st.rerun()
+        else:
+            st.empty()  # Clear the previous backend's login error.
+    st.html('<p class="jc-login-note">账号由管理员分配。如需开通权限，请联系管理员。</p>')
 
 
 def _workbench(client: WorkbenchApiClient) -> None:
-    from jun_commerce.interfaces.web.view_admin import admin
-    from jun_commerce.interfaces.web.view_ads import ads
-    from jun_commerce.interfaces.web.view_maintainer import maintainer
-    from jun_commerce.interfaces.web.view_profit import profit
-    from jun_commerce.interfaces.web.view_service import service
-    from jun_commerce.interfaces.web.view_supply import supply
-
     account = client.me()
-    st.sidebar.text(str(account["username"]))
-    st.sidebar.badge(BADGES[str(account["account_type"])])
-    if st.sidebar.button("退出登录"):
-        st.session_state.pop("backend", None)
-        client.logout()
-        st.rerun()
     pages = build_navigation(account)
+    grants = features(account)
+    roles = account.get("approver_roles")
+    identity = (
+        account["username"],
+        account["account_type"],
+        sorted(grants),
+        sorted(roles) if isinstance(roles, list) else [],
+        account.get("account_id"),
+    )
+    if st.session_state.get("jc_identity", identity) != identity:
+        _clear_workspace()
+    st.session_state["jc_identity"] = identity
+    name = str(account.get("display_name") or account["username"])
+    if st.sidebar.button("退出登录", icon=":material/logout:", key="jc_logout", help="退出登录"):
+        _clear_workspace()
+        st.session_state.pop("backend", None)
+        try:
+            client.logout()
+        except httpx.HTTPError:
+            # logout() has already cleared the local credential.
+            st.session_state["expired"] = True
+        st.rerun()
+    page = navigation(
+        pages,
+        username=name,
+        role=BADGES[str(account["account_type"])],
+        grants=grants,
+        offline=client.offline,
+    )
+    if RESEARCH not in pages:
+        clear_research_session(st)
+    if page != RESEARCH:
+        clear_question(st)
+        st.session_state.pop("rs_detail", None)
     if not pages:
         st.info("尚未分配功能，请联系管理员。")
         return
-    page = st.sidebar.radio("工作台", pages)
-    st.title(page)
-    if page == ADMIN:
+    if page is None:
+        return
+    heading(page)
+    if page in (HOME, LOG, MESSAGES):
+        from jun_commerce.interfaces.web.view_home import home, personal
+
+        if page == HOME:
+            home(client, pages, grants, name)
+        else:
+            personal(client, page, pages, grants)
+    elif page == ANALYSIS:
+        views = ["经营概览"] if "management:view" in grants else []
+        if "service:safety_compliance" in grants:
+            views.extend(["知识规则与版本复核", "客服效能统计"])
+        if not views:
+            return
+        view = (
+            st.radio(
+                "分析内容",
+                views,
+                horizontal=True,
+                label_visibility="collapsed",
+                key="jc_analysis_task",
+            )
+            if len(views) > 1
+            else views[0]
+        )
+        if view == "经营概览":
+            from jun_commerce.interfaces.web.view_management import management
+
+            management(client)
+        else:
+            from jun_commerce.interfaces.web.view_service import _history, _metrics
+
+            if view == "知识规则与版本复核":
+                _history(client)
+            else:
+                _metrics(client)
+    elif page == ADMIN:
+        from jun_commerce.interfaces.web.view_admin import admin
+
         admin(client)
     elif page == MAINTAINER:
+        from jun_commerce.interfaces.web.view_maintainer import maintainer
+
         maintainer(client)
-    elif page == "选品调研":
-        research_tabs(client)
-    elif page == "供应链计划与审批审计":
-        supply(client, features(account))
-    elif page == "利润与对账":
+    elif page == RESEARCH:
+        archive = None
+        if account.get("account_id"):
+            archive = ResearchHistory.for_account(
+                st.session_state["backend"], str(account["account_id"]), str(account["username"])
+            )
+        research_page(client, archive=archive)
+    elif page == SUPPLY:
+        from jun_commerce.interfaces.web.view_supply import supply
+
+        supply(client, grants)
+    elif page == PROFIT:
+        from jun_commerce.interfaces.web.view_profit import profit
+
         profit(client)
-    elif page == "广告与经营":
+    elif page == ADS:
+        from jun_commerce.interfaces.web.view_ads import ads
+
         ads(client)
-    elif page == "客服、退货与合规":
-        service(client, features(account))
+    elif page == SERVICE:
+        from jun_commerce.interfaces.web.view_service import service
+
+        service(client, grants)
 
 
 def main() -> None:
     st.set_page_config(page_title="Jun Commerce 工作台", layout="wide")
-    st.sidebar.title("Jun Commerce")
+    apply_theme()
     try:
+        endpoint = _deployment_endpoint()
+    except ValueError:
+        _expire_session()
+        st.error("登录服务配置异常，请联系管理员。")
+        return
+    try:
+        if "backend" in st.session_state and st.session_state["backend"] != endpoint:
+            _expire_session()
         if "backend" not in st.session_state:
+            notice = st.empty()
             if st.session_state.pop("expired", False):
-                st.warning("会话已过期，请重新登录。")
-            _login()
+                notice.warning("会话已过期，请重新登录。")
+            _login(endpoint)
         else:
-            _workbench(_session_client(st.session_state["backend"]))
+            _workbench(_session_client(endpoint))
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
         if code == 401 and "backend" in st.session_state:
-            _session_client(st.session_state.pop("backend")).clear_token()
-            st.session_state["expired"] = True
+            _expire_session()
             st.rerun()
         st.error(
             {
@@ -217,8 +294,13 @@ def main() -> None:
                 409: "请求冲突，请检查账号或操作记录。",
             }.get(code, "请求未完成，请检查服务状态。")
         )
+    except httpx.RequestError:
+        st.error("暂时无法连接工作台服务，请稍后重试。")
+        st.button("重新连接")
+    except ImportError:
+        st.error("工作台页面暂时不可用，请联系管理员。")
     except ValueError:
-        st.error("输入无效，请检查参数和服务地址。")
+        st.error("输入无效，请检查填写内容。")
     except Exception:
         st.error("请求未完成，请检查服务状态。")
 

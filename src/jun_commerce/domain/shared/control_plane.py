@@ -331,12 +331,17 @@ class AuditDashboardReport:
 class ActionLedger:
     def __init__(self) -> None:
         self._records: list[ActionLedgerRecord] = []
+        self.next_sequence = 1
 
     def __len__(self) -> int:
         return len(self._records)
 
     def append(self, record: ActionLedgerRecord) -> None:
         self._records.append(record)
+        # Restored purchase records may omit unrelated session-only actions.
+        suffix = record.record_id.removeprefix("record-")
+        seq = int(suffix) if suffix.isdecimal() else 0
+        self.next_sequence = max(seq + 1, self.next_sequence + 1)
 
     def query(
         self,
@@ -470,6 +475,12 @@ _APPROVERS = {
 }
 
 
+def approver_name(role: Role) -> str:
+    if role not in _APPROVERS:
+        raise PermissionDenied("No assigned approver")
+    return _APPROVERS[role]
+
+
 def _assess(
     intent: ActionIntent,
     policy: PolicyVersion,
@@ -576,6 +587,35 @@ class ControlPlane:
                 request.execution_locked,
             )
 
+    def restore_purchase_approval(
+        self, approval: ApprovalSnapshot, record: ActionLedgerRecord
+    ) -> None:
+        """Replay a persisted purchase decision through the same approval state machine."""
+        if (
+            record.action_type is not ActionType.PURCHASE_ORDER
+            or record.approval_id != approval.approval_id
+            or record.object_ref != approval.intent_id
+            or approval.execution_locked
+        ):
+            raise InvalidStateTransitionError("Invalid purchase approval snapshot")
+        restored = ApprovalRequest(
+            approval.approval_id, approval.intent_id, approval.required_approvers
+        )
+        restored.submit()
+        for actor in approval.approved_by:
+            restored.approve(actor)
+        if approval.state is ApprovalState.REJECTED:
+            restored.reject(approval.rejected_by or "", approval.reason or "")
+        elif approval.state is ApprovalState.EXECUTED:
+            restored.mark_executed()
+        if restored.state is not approval.state:
+            raise InvalidStateTransitionError("Incomplete purchase approval snapshot")
+        with self._state_lock:
+            if approval.approval_id in self._approvals:
+                raise InvalidStateTransitionError("Duplicate approval")
+            self._approvals[approval.approval_id] = restored
+            self.ledger.append(record)
+
     def approve_request(self, approval_id: str, actor_role: Role) -> None:
         with self._state_lock:
             RBACGuard.require(actor_role, "approve")
@@ -655,7 +695,7 @@ class ControlPlane:
         policy, mode = self.policy_snapshot()
         risk = policy.assess_risk(intent.amount, fx)
         timestamp = _aware(self._clock() if now is None else now)
-        seq = len(self.ledger) + 1
+        seq = self.ledger.next_sequence
 
         def record(outcome: PolicyOutcome, approval_id: str | None = None) -> None:
             self.ledger.append(

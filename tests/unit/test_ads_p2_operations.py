@@ -283,6 +283,28 @@ def test_review_priority_and_monitoring():
     assert all(not item.legal_verdict_declared and not item.auto_batch_negated for item in items)
 
 
+def test_review_preserves_combined_evidence_and_matches_literal_terms():
+    policy = SearchTermReviewPolicy(
+        ("Rival", "ＲＩＶＡＬ", "A+B"),
+        ("包治", "100% guaranteed"),
+        ("红色", "red"),
+        "v3",
+        "示例店政策",
+    )
+    raw = "ＲＩＶＡＬ 红色包治近视 100%   GUARANTEED"
+    combined, clean, literal = review_search_terms(
+        [raw, "arrival of one hundred AAB lights", "A+B-light"], policy=policy
+    )
+    assert combined.search_term == raw
+    assert (combined.policy_version, combined.source) == ("v3", "示例店政策")
+    assert combined.matched_trademarks == ("rival",)
+    assert combined.matched_prohibited_phrases == ("包治", "100% guaranteed")
+    assert combined.matched_incompatible_attributes == ("红色",)
+    assert combined.handoff_required and "商品适配" in combined.reason
+    assert not clean.matched_signals and not clean.handoff_required
+    assert literal.matched_trademarks == ("a+b",)
+
+
 @pytest.mark.parametrize(
     ("row", "expected", "issue"),
     [

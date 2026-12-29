@@ -166,12 +166,21 @@ def test_single_tool_and_replenishment_credentials() -> None:
         tool = client.research_chat(query)["tool_result"]
         assert tool and tool["source"] and tool["confidence"]
         assert isinstance(tool["data"], dict) and tool["data"]["trend_data"]
-        with patch.object(workbench, "st") as ui:
+        from jun_commerce.interfaces.web import view_research
+
+        with (
+            patch.object(workbench, "st") as ui,
+            patch.object(
+                view_research, "_tool_details", wraps=view_research._tool_details
+            ) as details,
+        ):
             ui.chat_input.return_value = query
             workbench.research(client)
-            assert ui.plotly_chart.call_args.args[0].data[0].type == "scatter"
-            rendered = ui.json.call_args.args[0]
-            assert rendered["data"] == tool["data"]
+            trace = ui.plotly_chart.call_args.args[0].data[0]
+            assert trace.type == "scatter"
+            assert list(trace.x) == [point["label"] for point in tool["data"]["trend_data"]]
+            details.assert_called_once_with(ui, tool["data"])
+            ui.json.assert_not_called()
             assert str(tool["source"]) in ui.text.call_args.args[0]
             assert str(tool["confidence"]) in ui.text.call_args.args[0]
         client.logout()
@@ -208,6 +217,11 @@ def test_workbench_session() -> None:
         assert tools and all(t["module"] == "service_compliance" for t in tools)
         plan = client.supply_chain_replenish()
         assert Decimal(str(plan["net_gap"])) == 230 and plan["suggested_qty"] == 240
+        with pytest.raises(httpx.HTTPStatusError) as denied:
+            client.audit_ledger()
+        assert denied.value.response.status_code == 403
+        client.logout()
+        client.login("maintainer", "maintainer-demo")
         records = client.audit_ledger()
         assert records and all(r["policy_version"] for r in records)
         client.logout()

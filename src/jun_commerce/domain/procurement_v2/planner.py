@@ -11,7 +11,9 @@ from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.fx import ExchangeRate, USDToCNYConverter
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
-from jun_commerce.domain.supply_chain.replenishment import deduct_in_transit
+from jun_commerce.domain.shared.text import unwrap_json_fence
+from jun_commerce.domain.supply_chain.models import OpenPurchase
+from jun_commerce.domain.supply_chain.replenishment import deduct_in_transit, purchase_coverage
 
 from .models import (
     DemandAssumption,
@@ -99,7 +101,7 @@ def _extract(llm: LLMPort, text: str) -> dict[str, object] | None:
             else llm.complete((LLMMessage("user", prompt),)).content
         )
         if isinstance(payload, str):
-            return _parse_flat_json(payload)
+            return _parse_flat_json(unwrap_json_fence(payload))
         return dict(payload) if isinstance(payload, dict) else None
     except Exception:
         return None
@@ -440,6 +442,8 @@ class _Demand:
     stockout: date | None
     baseline_fulfilled: Decimal
     arrivals: tuple[tuple[date, int], ...]
+    open_purchase_qty: int
+    deducted_shipments: tuple[tuple[str, int], ...]
 
 
 def _fulfillment(
@@ -472,7 +476,12 @@ def _fulfillment(
 
 
 def _demand(
-    f: SkuCrossModuleFact, sales: Decimal, days: int, currency: str, fx: ExchangeRate | None
+    f: SkuCrossModuleFact,
+    sales: Decimal,
+    days: int,
+    currency: str,
+    fx: ExchangeRate | None,
+    purchases: Sequence[OpenPurchase],
 ) -> _Demand:
     assert f.available_qty is not None and f.moq and f.carton_qty and f.unit_cost and f.unit_profit
     transit, ids = deduct_in_transit(f.in_transit, f.as_of + timedelta(days=days - 1))
@@ -483,7 +492,14 @@ def _demand(
         eta = max(f.as_of, s.eta_available)
         schedule[eta] = schedule.get(eta, 0) + s.qty
     arrivals = tuple(sorted(schedule.items()))
-    short = sales * (days + f.safety_days) - f.available_qty - transit
+    # Reserve the demand without guaranteeing stock or sales before PO approval.
+    # Retain only matched receipts so submission can repeat the same deduction.
+    receipts = {
+        ref for order in purchases if order.erp_po_no for ref in (order.po_id, order.erp_po_no)
+    }
+    deducted = tuple((ref, by_id[ref].qty) for ref in ids if ref in receipts)
+    open_qty, _ = purchase_coverage(purchases, deducted)
+    short = sales * (days + f.safety_days) - f.available_qty - transit - open_qty
     need = max(0, int(short.to_integral_value(rounding=ROUND_CEILING)))
     target = max(need, f.moq) if need else 0
     return _Demand(
@@ -496,6 +512,8 @@ def _demand(
         target + (-target % f.carton_qty),
         *_fulfillment(f, sales, arrivals, days),
         arrivals,
+        open_qty,
+        deducted,
     )
 
 
@@ -580,6 +598,9 @@ def _option(
                     f"cost={f.unit_cost}, profit={f.unit_profit}",
                     assumption.rationale,
                 ),
+                open_purchase_qty=item.open_purchase_qty,
+                additional_limit=item.target,
+                deducted_shipments=item.deducted_shipments,
             )
         )
         cost = new_cost
@@ -640,6 +661,15 @@ def _simulate(
     rounds = 0
     while True:
         errors = validate_plan_constraints(facts, allocation, budget, fx=fx)
+        if not errors:
+            errors = tuple(
+                RuleValidationIssue(
+                    item.fact.sku_key, "open_purchase_conflict", "Exceeds uncovered demand"
+                )
+                for item in ranked
+                if (item.open_purchase_qty or item.deducted_shipments)
+                and allocation.get(item.fact.sku_key, 0) > item.target
+            )
         if not errors and (any(allocation.values()) or not any(initial.values())):
             return _option(
                 name, assumption, ranked, allocation, budget, days, rounds, tuple(history), metric
@@ -747,6 +777,7 @@ def plan_procurement_v2(
     data_port: ProcurementV2DataPort | None = None,
     fx: ExchangeRate | None = None,
     proposed_allocations: Mapping[str, int] | None = None,
+    open_purchases: Mapping[str, Sequence[OpenPurchase]] | None = None,
     max_replan_rounds: int = 3,
 ) -> ProcurementV2Result:
     missing: list[str] = []
@@ -864,7 +895,17 @@ def plan_procurement_v2(
     options = []
     for scenario in assumptions:
         sales = dict(scenario.daily_sales_by_sku)
-        items = [_demand(f, sales[f.sku_key], days, budget.currency, fx) for f in complete]
+        items = [
+            _demand(
+                f,
+                sales[f.sku_key],
+                days,
+                budget.currency,
+                fx,
+                (open_purchases or {}).get(f.sku_key, ()),
+            )
+            for f in complete
+        ]
         if proposed_allocations is not None and scenario == assumptions[0]:
             options.append(
                 _simulate(

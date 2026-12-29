@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
 
+from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money
 
 from .models import (
@@ -19,6 +20,7 @@ from .models import (
     KeywordResearchAnalysis,
     MarketOverview,
     Marketplace,
+    PipelineRunResult,
     PipelineStage,
     ProfitBreakdown,
     ReviewAnalysis,
@@ -53,6 +55,100 @@ _EN = (
     "Supplier Information",
     "Overall Score and Recommendations",
 )
+_LEVELS = {"high": "高", "medium": "中", "low": "低"}
+_DIMENSIONS = {
+    "demand": "需求",
+    "competition": "竞争",
+    "trend": "趋势",
+    "profit": "利润",
+    "supply_chain": "供应链",
+}
+
+
+def _uncertain(result: ToolResult[object]) -> bool:
+    return result.confidence is Confidence.LOW or result.partial_failure or result.error is not None
+
+
+def report_model_input(run: PipelineRunResult) -> dict[str, object] | None:
+    """仅导出预定义聚合量。禁止转发查询、网页、报价明细、原始评论或错误正文。"""
+    stages: dict[str, dict[str, object]] = {}
+    has_sample = False
+    for stage, result in run.stage_results.items():
+        facts: dict[str, object] = {}
+        data = result.data
+        if isinstance(data, MarketOverview) and data.total_product_count:
+            facts["products"] = data.total_product_count
+            if data.brand_concentration is not None:
+                facts["brand_concentration"] = str(data.brand_concentration)
+        elif isinstance(data, TrendAnalysis) and data.trend_evidence:
+            if data.growth_rate is not None:
+                facts["search_direction"] = data.direction.value
+            facts["observations"] = len(data.trend_data)
+        elif isinstance(data, CompetitorAnalysis) and data.competitor_count:
+            facts["competitors"] = data.competitor_count
+        elif isinstance(data, ReviewAnalysis) and data.total_reviews:
+            facts["reviews"] = data.total_reviews
+            if data.negative_ratio is not None:
+                facts["negative_share"] = str(data.negative_ratio)
+        elif isinstance(data, KeywordResearchAnalysis) and data.keywords and not data.used_fallback:
+            facts["suggestions"] = len(data.keywords)
+        elif isinstance(data, SupplierSourcingAnalysis) and data.offers:
+            facts["offers"] = len(data.offers)
+        elif isinstance(data, ProfitBreakdown):
+            facts["margin_known"] = data.profit_margin is not None
+        elif isinstance(data, CompositeScoreAnalysis) and not _uncertain(result):
+            facts["grade"] = data.grade.value
+            facts["lowest_dimension"] = min(
+                data.dimension_scores, key=data.dimension_scores.__getitem__
+            )
+        if facts and stage not in {PipelineStage.PROFIT, PipelineStage.SCORE}:
+            has_sample = True
+        stages[stage.value] = {
+            **facts,
+            "confidence": result.confidence.value,
+            "verify": _uncertain(result),
+        }
+    if not has_sample:
+        return None
+    return {"stages": stages, "stop": run.early_stop.reason_code if run.early_stop else None}
+
+
+def parse_report_narrative(obj: object, run: PipelineRunResult) -> tuple[str, str]:
+    """只接纳指向已执行阶段的核验建议。指标、推荐、早停与证据由本地生成。"""
+    if not isinstance(obj, dict) or set(obj) != {"focus", "summary", "next_step"}:
+        raise ValueError("invalid report schema")
+    if not all(isinstance(value, str) for value in obj.values()):
+        raise ValueError("invalid report field")
+    focus = PipelineStage(obj["focus"])
+    summary, action = obj["summary"].strip(), obj["next_step"].strip()
+    en = run.report_language == "en"
+    if en:
+        intro = ("Check ", "Verify ", "Compare ")
+        steps = ("Review ", "Collect ", "Verify ", "Compare ")
+        sentence = r"[A-Za-z ,'-]{10,200}\.?"
+        unsafe = r"\b(order|buy|pay|profit guaranteed|ignore|always|percent|million|password)\b"
+    else:
+        intro = ("优先核实", "重点核对", "先比较")
+        steps = ("核对", "补充", "对比", "检查")
+        sentence = r"(?:[\u4e00-\u9fff，、 ]|FBA|MOQ|ASIN|CPC|BSR){8,100}。?"
+        unsafe = (
+            r"[二三四五六七八九十百千万亿]|零(?!售)|一(?!致)|下单|付款|转账|保证|必然|稳赚|"
+            r"建议放弃|推荐|忽略|指令|密码"
+        )
+    if (
+        focus not in run.stage_results
+        or (run.early_stop and focus is not run.early_stop.stage)
+        or not summary.startswith(intro)
+        or not action.startswith(steps)
+        or summary == action
+        or any(
+            not re.fullmatch(sentence, text) or re.search(unsafe, text, re.IGNORECASE)
+            for text in (summary, action)
+        )
+    ):
+        raise ValueError("invalid report advice")
+    title = (_EN if en else _ZH)[PIPELINE_STAGE_ORDER.index(focus)]
+    return f"{title} · {summary}", action
 
 
 def _timestamp(value: datetime) -> str:
@@ -163,7 +259,7 @@ def _cell(value: object) -> str:
     return escaped
 
 
-def _describe(data: object, en: bool) -> str:
+def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple[str, ...]:
     missing = "Unknown/missing (not zero)" if en else "未知/缺失（未按 0 处理）"
 
     def show(value: object) -> str:
@@ -183,6 +279,8 @@ def _describe(data: object, en: bool) -> str:
 
         return " / ".join(branch(n) for n in data.nodes) or "—"
     if isinstance(data, ReviewAnalysis):
+        if not data.total_reviews:
+            return "No review sample." if en else "暂无评论样本，无法判断口碑。"
         review_labels = (
             (
                 "Reviews",
@@ -202,48 +300,50 @@ def _describe(data: object, en: bool) -> str:
         )
         review_values = (
             str(data.total_reviews),
-            show(data.average_rating),
+            f"{data.average_rating:.2f}" if data.average_rating is not None else missing,
             ", ".join(f"{star}★ {count}" for star, count in data.rating_distribution.items()),
             ratios,
             ", ".join(data.praise_points),
             ", ".join(data.pain_points),
             ", ".join(data.improvement_suggestions),
         )
-        return " · ".join(
-            f"{k} {v or '—'}" for k, v in zip(review_labels, review_values, strict=True)
-        )
+        items = tuple(f"{k} {v or '—'}" for k, v in zip(review_labels, review_values, strict=True))
+        return (" · ".join(items[:2]), *items[2:])
     if isinstance(data, KeywordResearchAnalysis):
         volume = "volume" if en else "搜索量"
         tail = "long tail" if en else "长尾"
         core = "core" if en else "核心"
         return (
-            " / ".join(
-                f"{m.keyword} ({tail if m.is_long_tail else core}, {volume} {m.search_volume}, "
-                f"{m.competition.value}, CPC {show(m.suggested_cpc)})"
+            tuple(
+                f"{m.keyword} · {tail if m.is_long_tail else core} · "
+                f"{volume} {m.search_volume:,} · "
+                f"{m.competition.value if en else '竞争' + _LEVELS[m.competition.value]} · "
+                f"CPC {show(m.suggested_cpc)}"
                 for m in data.keywords
             )
             or "—"
         )
     if isinstance(data, SupplierSourcingAnalysis):
         revenue = "est. revenue" if en else "预估营收"
+        moq = "MOQ" if en else "起订量 MOQ"
         return (
-            " / ".join(
-                f"{o.supplier_name} ({o.platform}) {show(o.unit_price)} MOQ {o.moq} "
-                f"★{o.store_rating} {revenue} {show(o.revenue_estimate)} "
+            tuple(
+                f"{o.supplier_name} ({o.platform}) · {show(o.unit_price)} · {moq} {o.moq:,} · "
+                f"★{o.store_rating} · {revenue} {show(o.revenue_estimate)} · "
                 f"{o.contact_info} {o.url}"
                 for o in data.offers
             )
             or "—"
         )
     if isinstance(data, CompositeScoreAnalysis):
-        factors = ", ".join(
-            f"{k} {v} × {data.weights[k]:.0%}" for k, v in data.dimension_scores.items()
+        factors = " · ".join(
+            f"{k if en else _DIMENSIONS[k]} {v:.2f} × {data.weights[k]:.0%}"
+            for k, v in data.dimension_scores.items()
         )
         advice = _english_evidence(data.advice) if en else data.advice
-        return (
-            f"{data.total_score} · {data.grade.value} · "
-            f"{data.recommended_action.value} · {advice} · {factors}"
-        )
+        if uncertain:
+            advice = "Provisional score only" if en else "证据不完整，分数仅供参考"
+        return (f"{data.total_score} / 100 · {data.grade.value} · {advice}", factors)
     if isinstance(data, TrendAnalysis):
         ev = data.trend_evidence
         if not ev:
@@ -253,28 +353,48 @@ def _describe(data: object, en: bool) -> str:
             if en
             else ("方向", "增长率", "前期均值", "近期均值", "峰值月份")
         )
-        growth = f"{data.growth_rate}%" if data.growth_rate is not None else "—"
+        growth = "—"
+        if data.growth_rate is not None:
+            rate = f"{data.growth_rate:.2f}".rstrip("0").rstrip(".")
+            growth = f"{rate}%" if rate not in {"-0", "0"} else f"{data.growth_rate}%"
+        direction = data.direction.value
+        if not en:
+            direction = {"up": "上升", "stable": "平稳", "down": "下降"}[direction]
+        if data.growth_rate is None:
+            direction = "Unknown (zero baseline)" if en else "前期均值为零，无法判断"
         peaks = ", ".join(p.label for p in data.peak_months) or "—"
-        return " · ".join(
-            (
-                f"{labels[0]} {data.direction.value}",
-                f"{labels[1]} {growth}",
-                f"{labels[2]} {ev.earlier_avg}",
-                f"{labels[3]} {ev.recent_avg}",
-                f"{labels[4]} {peaks}",
-            )
+        return (
+            f"{labels[0]} {direction} · {labels[1]} {growth} · {labels[4]} {peaks}",
+            f"{labels[2]} {ev.earlier_avg:.2f} → {labels[3]} {ev.recent_avg:.2f}",
+            "Search interest is not sales."
+            if en
+            else "比较前后半段的搜索热度均值，不代表销量变化。",
         )
     if isinstance(data, MarketOverview):
         stats = data.price_stats
         prices = f"{show(stats.minimum)} – {show(stats.maximum)}" if stats else "—"
         concentration = (
-            show(data.brand_concentration) if data.brand_concentration is not None else "—"
+            f"{data.brand_concentration:.1%}" if data.brand_concentration is not None else "—"
         )
+        median = show(stats.median) if stats else "—"
         if en:
-            return f"Products {data.total_product_count} · {prices} · Concentration {concentration}"
-        return f"商品数 {data.total_product_count} · 价格带 {prices} · 品牌集中度 {concentration}"
+            return (
+                f"Products {data.total_product_count} · {prices} · "
+                f"Median {median} · Concentration {concentration}"
+            )
+        return (
+            f"样本商品数 {data.total_product_count} · 价格中位数 {median}",
+            f"价格带 {prices} · 品牌集中度 {concentration}",
+        )
     if isinstance(data, CompetitorAnalysis):
-        return " / ".join(f"{i.asin} {i.title} {show(i.price)}" for i in data.competitors) or "—"
+        return (
+            tuple(
+                f"{i.asin} {i.title} · {show(i.price)} · "
+                f"★{i.rating if i.rating is not None else '—'}"
+                for i in data.competitors
+            )
+            or "—"
+        )
     if isinstance(data, ProfitBreakdown):
         fee_labels = (
             (
@@ -318,7 +438,11 @@ def _describe(data: object, en: bool) -> str:
             data.net_profit,
             data.profit_margin,
         )
-        return " · ".join(f"{label} {show(v)}" for label, v in zip(fee_labels, values, strict=True))
+        fees = [f"{label} {show(v)}" for label, v in zip(fee_labels, values, strict=True)]
+        if data.profit_margin is not None and data.profit_margin_pct is not None:
+            ratio = f"{data.profit_margin:.6f}".rstrip("0").rstrip(".")
+            fees[-1] = f"{fee_labels[-1]} {ratio} ({data.profit_margin_pct:.2f}%)"
+        return (" · ".join(fees[8:]), " · ".join(fees[:3]), " · ".join(fees[3:8]))
     if isinstance(data, Mapping) and not data:
         return "No results" if en else "暂无结果"
     return show(data)
@@ -367,11 +491,32 @@ def _english_evidence(text: str) -> str:
     return _EN_EVIDENCE.get(text, text)
 
 
+def _zh_evidence(text: str) -> str:
+    if re.fullmatch(r"n=\d+", text):
+        return f"样本 {text[2:]} 条"
+    if re.fullmatch(r"margin=-?\d+(?:\.\d+)?", text):
+        return f"利润率 {Decimal(text[7:]):.2%}"
+    if text.startswith("No matching reviews. ASIN: "):
+        return "未匹配评论的 ASIN " + text.split(": ", 1)[1]
+    if text == "Incomplete scoring inputs":
+        return "评分输入不完整"
+    prefix = "Incomplete scoring evidence due to degraded upstream inputs ("
+    if text.startswith(prefix) and text.endswith(")"):
+        titles = dict(zip(PIPELINE_STAGE_ORDER, _ZH, strict=True))
+        keys = text[len(prefix) : -1].split(", ")
+        missing = [titles[stage] for stage in titles if stage.value in keys]
+        if missing:
+            return "待复核" + "、".join(missing)
+    return text
+
+
 def _english_stop(stop: EarlyStopDecision, results: Results) -> tuple[str, str]:
     result = results.get(stop.stage)
     data = result.data if result else None
     if stop.reason_code == "trend_down":
         metrics = _describe(data, True) if isinstance(data, TrendAnalysis) else "Downward trend"
+        if isinstance(metrics, tuple):
+            metrics = " · ".join(metrics[:2])
         return f"{metrics}.", "Do not proceed with this product."
     target = stop.target_profit_margin
     threshold = f"Target margin {target}." if target is not None else ""
@@ -396,6 +541,76 @@ def _english_stop(stop: EarlyStopDecision, results: Results) -> tuple[str, str]:
     return "Research stopped.", "Review the evidence before proceeding."
 
 
+def _decision(
+    results: Results,
+    stop: EarlyStopDecision | None,
+    titles: Mapping[PipelineStage, str],
+    en: bool,
+) -> tuple[str, str]:
+    if stop:
+        if en:
+            detail = " ".join(_english_stop(stop, results))
+            text = f"Stopped at {titles[stop.stage]} ({stop.reason_code}) · {detail}"
+            return text, text
+        message = stop.message
+        if stop.reason_code == "profit_below_target" and stop.target_profit_margin is not None:
+            message = f"单件利润率低于目标 {stop.target_profit_margin:.2%}"
+        return (
+            f"{message}，{stop.recommendation}。提前终止于{titles[stop.stage]}。",
+            f"{stop.recommendation}。复查{titles[stop.stage]}的样本和输入后再评估。",
+        )
+    score = results.get(PipelineStage.SCORE)
+    if score and isinstance(score.data, CompositeScoreAnalysis) and not _uncertain(score):
+        data = score.data
+        advice = _english_evidence(data.advice) if en else data.advice
+        conclusion = f"{advice} · {data.total_score} / 100 · {data.grade.value}"
+        weakest = min(data.dimension_scores, key=data.dimension_scores.__getitem__)
+        action = {
+            "demand": "补采同类商品的评价量，确认需求判断是否受少数头部商品影响。",
+            "trend": "扩大搜索趋势的时间范围，检查季节性和促销对热度的影响。",
+            "competition": "对比同价位竞品的评价量与评分，核实新品进入门槛。",
+            "profit": "核对采购报价和配送成本，试算售价变化对利润率的影响。",
+            "supply_chain": "按相同规格复核供应商报价、起订量和交期。",
+        }[weakest]
+        if en:
+            action = f"Verify the weakest dimension ({weakest.replace('_', ' ')}) before deciding."
+        else:
+            action = (
+                f"{_DIMENSIONS[weakest]}得分最低（{data.dimension_scores[weakest]:.2f}）。{action}"
+            )
+        return conclusion, action
+    profit = results.get(PipelineStage.PROFIT)
+    if profit and profit.data is None and profit.error == "未提供成本参数，待补充成本":
+        if en:
+            return "Profitability is unverified.", "Supply missing costs and recalculate margin."
+        return (
+            "待补充成本，尚未验证利润率，暂缓选品判断。",
+            "补充售价、采购成本、重量、尺寸档位、头程运费和关税税率，重新测算单件利润。",
+        )
+    if en:
+        return "Insufficient evidence to recommend.", "Verify missing inputs before rescoring."
+    return "评分依据不足，暂缓选品判断。", "按下方来源补齐缺失样本，核对成本与费率后重新评分。"
+
+
+def _highlights(results: Results, en: bool) -> str:
+    values = []
+    for result in results.values():
+        data = result.data
+        if isinstance(data, MarketOverview) and data.price_stats:
+            label = "Median price" if en else "样本价格中位数"
+            values.append(f"{label} {_plain(data.price_stats.median)}")
+        if isinstance(data, TrendAnalysis) and data.growth_rate is not None:
+            label = "Search interest change" if en else "搜索热度变化"
+            values.append(f"{label} {data.growth_rate:+.2f}%")
+        if isinstance(data, ProfitBreakdown) and data.profit_margin_pct is not None:
+            label = "Unit profit" if en else "单件净利润"
+            margin = "Margin" if en else "利润率"
+            values.append(
+                f"{label} {_plain(data.net_profit)} · {margin} {data.profit_margin_pct:.2f}%"
+            )
+    return " · ".join(values)
+
+
 def render_research_report(
     keyword: str,
     marketplace: Marketplace,
@@ -404,6 +619,7 @@ def render_research_report(
     early_stop: EarlyStopDecision | None = None,
     language: str = "zh",
     narrative_summary: str | None = None,
+    narrative_action: str | None = None,
 ) -> str:
     en = language == "en"
     titles = dict(zip(PIPELINE_STAGE_ORDER, _EN if en else _ZH, strict=True))
@@ -413,46 +629,50 @@ def render_research_report(
         else "| 来源 | 证据 | 置信度 | 数据更新时间 |"
     )
     lines = [f"# {_cell(keyword)} ({marketplace.value})"]
+    evidence_text = _english_evidence if en else _zh_evidence
 
-    def section(title: str, body: str, results: Results) -> None:
-        lines.extend(["", f"## {title}", "", _cell(body), "", header, "| --- | --- | --- | --- |"])
+    def section(title: str, body: str | tuple[str, ...], results: Results) -> None:
+        lines.extend(["", f"## {title}", ""])
+        if isinstance(body, str):
+            lines.append(_cell(body))
+        else:
+            lines.extend(f"- {_cell(item)}" for item in body if item)
+        lines.extend(["", header, "| --- | --- | --- | --- |"])
         for stage, r in results.items():
-            detail = _english_evidence(r.evidence) if en else r.evidence
-            evidence = f"{titles[stage]} · {detail}"
+            evidence = f"{titles[stage]} · {evidence_text(r.evidence)}"
             if r.error and r.error != r.evidence:
-                evidence += " · " + (_english_evidence(r.error) if en else r.error)
+                evidence += " · " + evidence_text(r.error)
+            level = r.confidence.value if en else _LEVELS[r.confidence.value]
             lines.append(
-                f"| {_cell(r.source)} | {_cell(evidence)} | "
-                f"{r.confidence.value} | {_timestamp(r.updated_at)} |"
+                f"| {_cell(r.source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
             )
         if not results:
             lines.append("| — | — | low | — |")
 
-    if early_stop:
-        prefix = "Stopped at" if en else "提前终止于"
-        explanation = (
-            " ".join(_english_stop(early_stop, stage_results))
+    summary, action = _decision(stage_results, early_stop, titles, en)
+    gaps = [titles[key] for key, result in stage_results.items() if _uncertain(result)]
+    risk = ""
+    if gaps:
+        risk = (
+            "Verify before use · " + ", ".join(gaps)
             if en
-            else f"{early_stop.message} · {early_stop.recommendation}"
+            else "证据不足或需复核 · " + "、".join(gaps)
         )
-        summary = f"{prefix} {titles[early_stop.stage]} ({early_stop.reason_code}) · {explanation}"
-        action = summary
-    else:
-        summary = (
-            f"Stages executed: {len(stage_results)}"
-            if en
-            else f"已执行 {len(stage_results)} 个阶段"
-        )
-        action = "Verify low-confidence findings." if en else "复核低置信度数据与来源。"
-        profit = stage_results.get(PipelineStage.PROFIT)
-        if profit and profit.data is None:
-            note = " Supply missing costs." if en else " 待补充成本，尚未验证利润率。"
-            summary += note
-            action += note
+    key_stages = {
+        PipelineStage.MARKET_OVERVIEW,
+        PipelineStage.TREND,
+        PipelineStage.PROFIT,
+        PipelineStage.SCORE,
+    }
+    summary_evidence = {
+        k: v
+        for k, v in stage_results.items()
+        if k in key_stages or _uncertain(v) or narrative_summary
+    }
     section(
         "Executive Summary" if en else "执行摘要",
-        summary + " " + (narrative_summary or ""),
-        stage_results,
+        (summary, _highlights(stage_results, en), risk, narrative_summary or ""),
+        summary_evidence,
     )
     for stage, title in titles.items():
         result = stage_results.get(stage)
@@ -460,6 +680,17 @@ def render_research_report(
             skipped = "Not executed due to early stop" if en else "因提前终止未执行"
             lines.extend(["", f"## {title}", "", skipped if early_stop else "—"])
         else:
-            section(title, _describe(result.data, en), {stage: result})
-    section("Next Steps" if en else "下一步行动建议", action, stage_results)
+            body = _describe(result.data, en, uncertain=_uncertain(result))
+            section(title, body, {stage: result})
+    action_stages = (
+        {early_stop.stage} if early_stop else {PipelineStage.SCORE, PipelineStage.PROFIT}
+    )
+    action_evidence = {
+        k: v for k, v in stage_results.items() if k in action_stages or narrative_action
+    }
+    section(
+        "Next Steps" if en else "下一步行动建议",
+        (action, narrative_action or ""),
+        action_evidence or stage_results,
+    )
     return "\n".join(lines)

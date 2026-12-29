@@ -49,6 +49,7 @@ from jun_commerce.domain.service_compliance import (
     verify_multilingual_fact_preservation,
 )
 from jun_commerce.domain.service_compliance import p1_workflows as workflows
+from jun_commerce.domain.service_compliance.buyer_language import ReplyLanguage, policy_query
 from jun_commerce.domain.service_compliance.knowledge_and_guards import draft_matches_claims
 from jun_commerce.domain.service_compliance.outbound_policy import outbound_rejection
 from jun_commerce.domain.service_compliance.p2_governance import requires_safety_notice
@@ -64,6 +65,7 @@ from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.evidence import StopReason
 from jun_commerce.domain.shared.phone import InternationalNumberCheck
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
+from jun_commerce.domain.shared.text import unwrap_json_fence
 
 
 def _display(text: str) -> str:
@@ -235,7 +237,7 @@ class ServiceComplianceService:
                 response = self.llm.complete(
                     build_service_intent_messages(isolated), temperature=0.0
                 )
-                payload = json.loads(response.content)
+                payload = json.loads(unwrap_json_fence(response.content))
                 if isinstance(payload, dict) and any(
                     i.value == payload.get("intent", payload.get("primary_intent"))
                     for i in ServiceIntent
@@ -245,7 +247,7 @@ class ServiceComplianceService:
                 pass
         return replace(state, parsed_intent=parse_service_intent_rule_based(raw))
 
-    def _choose_greeting(self, action: ReplyAction, language: SupportedLanguage) -> bool:
+    def _choose_greeting(self, action: ReplyAction, language: ReplyLanguage) -> bool:
         if self.llm is None:
             return False
         # 只发送已批准的表达类别，无金额、客户原话、交易标识或订单事实。
@@ -256,7 +258,8 @@ class ServiceComplianceService:
             LLMMessage("user", json.dumps({"action": action.value, "language": language.value})),
         )
         try:
-            choice: object = json.loads(self.llm.complete(messages, temperature=0.0).content)
+            response = self.llm.complete(messages, temperature=0.0)
+            choice: object = json.loads(unwrap_json_fence(response.content))
             return choice == {"tone": "warm"}
         except Exception:
             return False
@@ -266,7 +269,7 @@ class ServiceComplianceService:
         state: ServiceWorkflowState,
         *,
         api_key: str,
-        language: SupportedLanguage = SupportedLanguage.ZH,
+        language: ReplyLanguage = SupportedLanguage.ZH,
         order_status: str = "",
     ) -> ServiceWorkflowState:
         intent = state.parsed_intent
@@ -557,7 +560,7 @@ class ServiceComplianceService:
         *,
         order_facts: workflows.OrderFactSnapshot,
         return_no: str | None = None,
-        language: SupportedLanguage = SupportedLanguage.ZH,
+        language: ReplyLanguage = SupportedLanguage.ZH,
         api_key: str,
         as_of: date,
         region: str | None = None,
@@ -569,6 +572,7 @@ class ServiceComplianceService:
         candidate_claims: Sequence[CitationClaim] = (),
         claimed_role: str | None = None,
         limit: int = 5,
+        observe: Callable[[ServiceWorkflowState], None] | None = None,
     ) -> workflows.CustomerDraftResult:
         role = self.api_key_resolver.resolve_role(api_key)
         state = self.node_isolate_and_safety(
@@ -594,6 +598,8 @@ class ServiceComplianceService:
                 order_status=order_facts.order_status,
             )
         if state.handoff_reason:
+            if observe:
+                observe(state)
             if state.route is ServiceRoute.SAFETY:
                 path = "立即停止自动建议，升级产品安全负责人。"
             elif state.route is ServiceRoute.PRIVACY:
@@ -637,8 +643,12 @@ class ServiceComplianceService:
         intent = state.parsed_intent
         region = state.region or (intent.extracted_region if intent else None)
         category = state.category or (intent.extracted_category if intent else None)
+        rewritten = self._rewrite(state.raw_customer_message)
         trace = self._search(
-            self._rewrite(state.isolated_message),
+            replace(
+                rewritten,
+                semantic_query=policy_query(state.raw_customer_message, rewritten.semantic_query),
+            ),
             role,
             as_of,
             region,
@@ -646,6 +656,8 @@ class ServiceComplianceService:
             limit,
             workflows.CustomerDraftQuery,
         )
+        if observe:
+            observe(replace(state, retrieval_trace=trace))
         if trace.rule_conflicts:
             return _display_draft(
                 workflows.customer_handoff(

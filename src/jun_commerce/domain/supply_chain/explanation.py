@@ -83,6 +83,10 @@ def render_deterministic_explanation(
         if target.calculation is not None:
             calc = target.calculation
             add("净缺口", str(calc.net_gap))
+            if calc.open_purchase_qty:
+                add("采购中", str(calc.open_purchase_qty))
+                add("其中待审批", str(calc.pending_approval_qty))
+                add("剩余缺口", str(calc.remaining_gap))
             add("建议补货数量", str(calc.suggested_qty))
             amount("货值", calc.cargo_value)
         if target.stop_reason is not None:

@@ -46,6 +46,28 @@ class SupplierScoreBreakdown:
 
 
 @dataclass(frozen=True)
+class SupplierExclusion:
+    supplier_id: str
+    name: str
+    reason: str
+
+
+def compliance_issue(status: object) -> str | None:
+    """Only the supplier master's explicit approval permits ranking."""
+    if status == "ok":
+        return None
+    if status is None or (isinstance(status, str) and not status.strip()):
+        return "缺少供应商合规状态，请补充资质核验结果"
+    if status in ("pending", "review"):
+        return "供应商资质待审核"
+    if status == "expired":
+        return "供应商资质已过期"
+    if status in ("blocked", "failed", "rejected"):
+        return "供应商未通过合规审核"
+    return "无法识别供应商合规状态，请核实"
+
+
+@dataclass(frozen=True)
 class SupplierSelectionResult:
     selected: SupplierScoreBreakdown | None
     rankings: tuple[SupplierScoreBreakdown, ...]
@@ -53,6 +75,7 @@ class SupplierSelectionResult:
     stop_reason: StopReason | None
     rationale: str
     trade_off_note: str | None = None
+    exclusions: tuple[SupplierExclusion, ...] = ()
 
 
 def _score(
@@ -83,21 +106,27 @@ def _score(
     )
 
 
-def select_supplier(candidates: Sequence[SupplierCandidate]) -> SupplierSelectionResult:
+def select_supplier(
+    candidates: Sequence[SupplierCandidate],
+    *,
+    exclusions: Sequence[SupplierExclusion] = (),
+) -> SupplierSelectionResult:
     eligible = []
-    excluded = []
+    excluded = list(exclusions)
     for candidate in candidates:
-        if candidate.compliance == "ok":
-            eligible.append(candidate)
+        if issue := compliance_issue(candidate.compliance):
+            excluded.append(SupplierExclusion(candidate.supplier_id, candidate.name, issue))
         else:
-            excluded.append(candidate.supplier_id)
+            eligible.append(candidate)
+    excluded_ids = tuple(row.supplier_id for row in excluded)
     if not eligible:
         return SupplierSelectionResult(
             None,
             (),
-            tuple(excluded),
+            excluded_ids,
             StopReason.NO_COMPLIANT_SUPPLIER,
             "没有合规供应商，停止推荐。",
+            exclusions=tuple(excluded),
         )
     if len({c.unit_price.currency for c in eligible}) != 1:
         raise ValueError("Supplier quotes must use the same currency")
@@ -124,4 +153,6 @@ def select_supplier(candidates: Sequence[SupplierCandidate]) -> SupplierSelectio
             f"但交期缩短 {days_saved} 天，可降缺货风险。"
         )
         rationale += note
-    return SupplierSelectionResult(winner, tuple(scores), tuple(excluded), None, rationale, note)
+    return SupplierSelectionResult(
+        winner, tuple(scores), excluded_ids, None, rationale, note, tuple(excluded)
+    )

@@ -194,6 +194,7 @@ def test_service_public_methods_exclude_external_writes():
         "audit_data_quality",
         "evaluate_search_term_guard",
         "propose_adjustment",
+        "preview_experiment",
         "design_experiment",
         "read_dimension_facts",
         "drilldown_anomaly",

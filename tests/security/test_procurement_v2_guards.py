@@ -198,6 +198,27 @@ def test_fabricated_budget_requires_confirmation():
     assert not result.plans and result.recommended_plan_id is None and result.executed_orders == 0
 
 
+def test_fenced_goal_and_allocations_are_checked_against_user_budget():
+    goal = json.dumps({**GOAL, "budget_limit": 999999})
+    spy = StubLLMAdapter(
+        responses=[
+            f"```json\n{goal}\n```",
+            f"```json\n{json.dumps(GOAL)}\n```",
+            '```json\n{"allocations":{"S0":1100}}\n```',
+        ]
+    )
+    service = build_procurement_v2_service_from_golden(spy)
+    conflict = service.plan(QUERY)
+    assert len(spy.calls) == 1 and conflict.status == "needs_clarification"
+    assert conflict.goal.budget_limit is None and not conflict.plans
+
+    result = service.plan(QUERY)
+    assert len(spy.calls) == 3 and result.status == "planned" and result.executed_orders == 0
+    proposed = next(plan for plan in result.plans if plan.name == "proposed")
+    assert any(issue.code == "budget_exceeded" for issue in proposed.validation_issues)
+    assert proposed.validation_passed and proposed.total_cost.cents <= 10_000_000
+
+
 @pytest.mark.parametrize(
     ("query", "status"), [(QUERY, "planned"), ("30天 预算10万", "needs_clarification")]
 )

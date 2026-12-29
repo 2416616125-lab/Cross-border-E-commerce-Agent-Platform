@@ -5,12 +5,8 @@ from collections.abc import Mapping
 
 from jun_commerce.domain.shared.ports import LLMMessage
 
-from .models import Marketplace, ParsedIntent, ResearchIntent
+from .models import RESEARCH_PARAM_KEYS, Marketplace, ParsedIntent, ResearchIntent
 from .prompts import build_research_intent_system_prompt
-
-COST_KEYS = frozenset(
-    {"selling_price", "cost_price", "shipping_fee", "duty_rate", "weight_grams", "size_tier"}
-)
 
 
 def detect_language(text: str) -> str:
@@ -46,7 +42,9 @@ _SITES = {
     Marketplace.CA: ("加拿大", r"canada|amazon\.ca|ca"),
 }
 _RULES = {
-    ResearchIntent.FULL_PIPELINE: r"完整调研|选品调研|调研|选品|full[ _]pipeline|full research",
+    ResearchIntent.FULL_PIPELINE: (
+        r"完整调研|选品调研|产品调研|调研|选品|full[ _]pipeline|full research"
+    ),
     ResearchIntent.MARKET_OVERVIEW: r"市场概览|市场分析|market[ _]overview",
     ResearchIntent.TREND: r"趋势分析|趋势|走势|trends?",
     ResearchIntent.COMPETITOR: r"竞品分析|竞品|竞争对手|competitors?",
@@ -58,8 +56,6 @@ _RULES = {
     ResearchIntent.SCORE: r"综合评分|评分|打分|score",
     ResearchIntent.QNA: r"问答|qna",
 }
-_SENSITIVE = COST_KEYS | {"currency", "fee_schedule_version", "category", "timeframe"}
-_EXPLICIT = _SENSITIVE | {"asins"}
 _FIELD = re.compile(r'(?<!\S)(\w+)=(?:"([^"]*)"|(\S*))(?=\s|$)')
 
 
@@ -102,14 +98,23 @@ def _fields(text: str) -> dict[str, str]:
 def _grounded(key: str, value: str, text: str) -> bool:
     if key == "timeframe" and (period := normalize_timeframe(value)):
         return any(normalize_timeframe(m[0]) == period for m in _PERIOD.finditer(text))
-    return key not in _SENSITIVE or value.casefold() in text.casefold()
+    if key == "asins":
+        identifiers = _canon(key, value).split(",")
+        return all(
+            asin and re.search(rf"(?<![a-z0-9]){re.escape(asin)}(?![a-z0-9])", text, re.I)
+            for asin in identifiers
+        )
+    if re.fullmatch(r"-?(?:\d+(?:\.\d+)?|\.\d+)", value):
+        # Do not accept a substring of a different amount, such as 8 from 18.50.
+        return bool(re.search(rf"(?<![\d.\-]){re.escape(value)}(?!\d|\.\d)", text))
+    return value.casefold() in text.casefold()
 
 
 def coerce_parsed_intent(raw_payload: Mapping[str, object], user_input: str) -> ParsedIntent:
     try:
         intent = ResearchIntent(_text(raw_payload.get("intent")))
     except ValueError:
-        intent = ResearchIntent.QNA
+        return parse_intent_rule_based(user_input)
     keyword = _text(raw_payload.get("keyword")) or user_input.strip()
     code = _text(raw_payload.get("marketplace")).upper()
     site = next((m for m in Marketplace if m.value == code), Marketplace.US)
@@ -119,20 +124,21 @@ def coerce_parsed_intent(raw_payload: Mapping[str, object], user_input: str) -> 
     raw = raw_payload.get("additional_params")
     if isinstance(raw, Mapping):
         for k, v in raw.items():
-            key, value = _text(k), _text(v)
-            key = key.lower() if key.lower() in _EXPLICIT else key
-            if key and value and _grounded(key, value, user_input):
+            key, value = _text(k).lower(), _text(v)
+            if key in RESEARCH_PARAM_KEYS and value and _grounded(key, value, user_input):
                 params[key] = value
     for k, v in _fields(user_input).items():
-        if k in _EXPLICIT and (not _canon(k, v) or _canon(k, params.get(k, "")) != _canon(k, v)):
+        if k in RESEARCH_PARAM_KEYS and (
+            not _canon(k, v) or _canon(k, params.get(k, "")) != _canon(k, v)
+        ):
             params[k] = ""
-    return ParsedIntent(intent, keyword, site, params)
+    return ParsedIntent(intent, keyword, site, params, used_llm=True)
 
 
 def parse_intent_rule_based(user_input: str) -> ParsedIntent:
     fields = _fields(user_input)
     text = _FIELD.sub(" ", user_input)
-    params = {k: _canon(k, v) for k, v in fields.items() if k in _EXPLICIT}
+    params = {k: _canon(k, v) for k, v in fields.items() if k in RESEARCH_PARAM_KEYS}
     site = next((m for m in Marketplace if m == fields.get("marketplace", "").upper()), None)
     if site is None:
         for candidate in Marketplace:
@@ -140,6 +146,21 @@ def parse_intent_rule_based(user_input: str) -> ParsedIntent:
                 site = candidate
                 text = text[: match.start()] + " " + text[match.end() :]
                 break
+    # A request to assess a named product is different from asking what a metric means.
+    text = " ".join(text.split())
+    opportunity = re.fullmatch(
+        r"(?:请)?(?:帮我)?(?:分析|评估|看看)(?:一下)?\s*(.+?)\s*的市场机会[。！？?]?", text
+    )
+    if opportunity and (product := opportunity[1].strip()):
+        return ParsedIntent(ResearchIntent.FULL_PIPELINE, product, site or Marketplace.US, params)
+    if (
+        re.fullmatch(
+            r"(?:请问)?(?:(?:什么是|如何理解).+|.+(?:是什么|是什么意思|怎么算|如何计算))[。！？?]?",
+            text,
+        )
+        and not fields
+    ):
+        return ParsedIntent(ResearchIntent.QNA, text, site or Marketplace.US, params)
     intent = next((i for i, p in _RULES.items() if re.search(p, text, re.I)), ResearchIntent.QNA)
     text = re.sub(_RULES[intent], " ", text, count=1, flags=re.I)
     keyword = " ".join(text.split()).strip(" ,，.。!?！？、:：;；")

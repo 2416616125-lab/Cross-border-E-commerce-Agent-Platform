@@ -11,6 +11,7 @@ from jun_commerce.domain.supply_chain.models import (
     ApprovalRoute,
     InTransitShipment,
     InventorySnapshot,
+    OpenPurchase,
     ReplenishmentDraft,
     ReplenishmentRule,
     ReplenishmentStatus,
@@ -95,6 +96,44 @@ def test_tee_reconciliation():
     assert summary["inventory"]["unavailable"] == 114
     assert summary["calculation"]["cargo_value"] == {"cents": 280800, "currency": "CNY"}
     assert summary["approval_route"] == "auto"
+
+
+@pytest.mark.parametrize(
+    ("pending", "remaining", "suggested"), [(24, 27, 48), (48, 3, 24), (51, 0, 0), (72, 0, 0)]
+)
+def test_pending_purchases_reduce_demand_before_moq_and_carton(pending, remaining, suggested):
+    calc = decide(open_purchases=[OpenPurchase("pending", pending, True)]).calculation
+    assert calc.net_gap == 51 and calc.effective_in_transit == 0
+    assert calc.open_purchase_qty == calc.pending_approval_qty == pending
+    assert calc.remaining_gap == remaining and calc.suggested_qty == suggested
+    assert calc.cargo_value == RULE.unit_cost.multiply(suggested)
+
+
+def test_confirmed_shipment_and_its_order_do_not_cover_the_same_units_twice():
+    shipment = InTransitShipment("ERP-1", 24, ARRIVAL, True)
+    order = OpenPurchase("po", 24, False, "ERP-1")
+    result = decide(shipments=[shipment, shipment], open_purchases=[order])
+    calc = result.calculation
+    assert calc.effective_in_transit == 24 and result.deducted_shipment_ids == ("ERP-1",)
+    assert calc.open_purchase_qty == 0 and calc.remaining_gap == calc.net_gap == 27
+    assert calc.suggested_qty == 48
+
+
+def test_only_matched_receipts_offset_a_purchase_and_each_po_counts_once():
+    order = OpenPurchase("po", 24, False, "ERP-1")
+    approved = OpenPurchase("other", 5, False)
+    pending = OpenPurchase("pending", 10, True)
+    shipments = [
+        InTransitShipment("ERP-1", 12, ARRIVAL, True),
+        InTransitShipment("unrelated", 6, ARRIVAL, True),
+    ]
+    result = decide(shipments=shipments, open_purchases=[order, approved, pending, pending])
+    calc = result.calculation
+    assert calc.net_gap == 33 and calc.effective_in_transit == 18
+    assert calc.open_purchase_qty == 27 and calc.pending_approval_qty == 10
+    assert calc.remaining_gap == 6 and calc.suggested_qty == 24
+    with pytest.raises(ValueError, match="same open PO"):
+        decide(open_purchases=[pending, replace(pending, qty=20)])
 
 
 def test_stock_fallback():

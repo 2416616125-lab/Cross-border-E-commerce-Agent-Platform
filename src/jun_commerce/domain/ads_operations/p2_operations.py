@@ -1,3 +1,4 @@
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -6,6 +7,7 @@ from enum import Enum
 
 from ..shared.evidence import StopReason
 from ..shared.money import Money, format_percentage
+from ..shared.text import normalize_width
 from .funnel_and_grouping import group_and_aggregate_funnel
 from .models import (
     AdTrafficFact,
@@ -404,6 +406,7 @@ class SearchTermReviewPolicy:
     prohibited_phrases: tuple[str, ...] = ()
     incompatible_attributes: tuple[str, ...] = ()
     policy_version: str = ""
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -415,32 +418,63 @@ class SearchTermReviewItem:
     handoff_required: bool
     legal_verdict_declared: bool = False
     auto_batch_negated: bool = False
+    policy_version: str = ""
+    source: str = ""
+    matched_trademarks: tuple[str, ...] = ()
+    matched_prohibited_phrases: tuple[str, ...] = ()
+    matched_incompatible_attributes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.legal_verdict_declared is not False or self.auto_batch_negated is not False:
             raise ValueError("禁止自动下法律结论或批量否定搜索词")
 
 
+def _review_text(value: str) -> str:
+    return " ".join(normalize_width(value).casefold().split())
+
+
+def _review_rules(values: Sequence[str]) -> dict[str, re.Pattern[str]]:
+    # Match literal terms, including punctuation. Keep Chinese substring matching
+    # while avoiding English false positives such as "rival" inside "arrival".
+    rules = {}
+    for value in values:
+        term = _review_text(value)
+        if not term or term in rules:
+            continue
+        left = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
+        right = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
+        rules[term] = re.compile(left + re.escape(term) + right)
+    return rules
+
+
 def review_search_terms(
     search_terms: Sequence[str], *, policy: SearchTermReviewPolicy | None
 ) -> tuple[SearchTermReviewItem, ...]:
-    compliance: tuple[str, ...] = ()
-    attributes: tuple[str, ...] = ()
-    if policy and policy.policy_version.strip():
-        compliance = _terms(policy.competitor_trademarks + policy.prohibited_phrases)
-        attributes = _terms(policy.incompatible_attributes)
+    version = policy.policy_version.strip() if policy else ""
+    active = policy if version else None
+    trademarks = _review_rules(active.competitor_trademarks if active else ())
+    prohibited = _review_rules(active.prohibited_phrases if active else ())
+    attributes = _review_rules(active.incompatible_attributes if active else ())
     items = []
     for term in search_terms:
         _required(search_term=term)
-        text = term.lower()
-        flags = tuple(rule for rule in compliance if rule in text)
-        mismatch = tuple(rule for rule in attributes if rule in text)
-        if not (compliance or attributes):
+        text = _review_text(term)
+        brands = tuple(rule for rule, pattern in trademarks.items() if pattern.search(text))
+        phrases = tuple(rule for rule, pattern in prohibited.items() if pattern.search(text))
+        mismatch = tuple(rule for rule, pattern in attributes.items() if pattern.search(text))
+        if not (trademarks or prohibited or attributes):
             status = SearchTermReviewStatus.HANDOFF_NO_APPLICABLE_RULE
-            reason = "无适用规则，转人工审核。"
-        elif flags:
+            reason = (
+                "缺少规则版本，转人工审核。"
+                if policy and not version
+                else "无适用规则，转人工审核。"
+            )
+        elif brands or phrases:
             status = SearchTermReviewStatus.FLAG_TRADEMARK_OR_POLICY
-            reason = "涉及竞品商标或禁限用表述，请合规或法务人工复核。"
+            issues = [
+                label for label, hits in (("竞品商标", brands), ("禁限用表述", phrases)) if hits
+            ]
+            reason = "请人工复核" + "、".join(issues) + ("，并核对商品适配。" if mismatch else "。")
         elif mismatch:
             status = SearchTermReviewStatus.FIT_MISMATCH_REVIEW
             reason = "语言相似不代表业务合适，请运营核对商品适配。"
@@ -451,9 +485,14 @@ def review_search_terms(
             SearchTermReviewItem(
                 term,
                 status,
-                flags + mismatch,
+                tuple(dict.fromkeys(brands + phrases + mismatch)),
                 reason,
                 handoff_required=status != SearchTermReviewStatus.ALLOW_WITH_MONITOR,
+                policy_version=version,
+                source=policy.source.strip() if policy else "",
+                matched_trademarks=brands,
+                matched_prohibited_phrases=phrases,
+                matched_incompatible_attributes=mismatch,
             )
         )
     return tuple(items)

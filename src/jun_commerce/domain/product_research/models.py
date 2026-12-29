@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from math import isfinite
-from typing import Generic, TypeVar
+from typing import Generic, Literal, TypeVar
 
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import CurrencyMismatchError, Money
@@ -30,6 +30,29 @@ class ResearchIntent(str, Enum):  # noqa: UP042
     CATEGORY = "category"
     SCORE = "score"
     QNA = "qna"
+
+
+COST_KEYS = frozenset(
+    {"selling_price", "cost_price", "shipping_fee", "duty_rate", "weight_grams", "size_tier"}
+)
+SCORE_DIMENSIONS = ("demand", "trend", "competition", "profit", "supply_chain")
+RESEARCH_PARAM_KEYS = COST_KEYS | {
+    "currency",
+    "fee_schedule_version",
+    "category",
+    "timeframe",
+    "asins",
+    "category_name",
+    "max_depth",
+    "max_reviews",
+    "max_keywords",
+    "platforms",
+    "min_price",
+    "max_price",
+    "max_moq",
+    *SCORE_DIMENSIONS,
+    *(name + "_score" for name in SCORE_DIMENSIONS),
+}
 
 
 class Marketplace(str, Enum):  # noqa: UP042
@@ -134,6 +157,7 @@ class ParsedIntent:
     keyword: str
     marketplace: Marketplace = Marketplace.US
     additional_params: Mapping[str, str] = field(default_factory=_Snapshot)
+    used_llm: bool = False
 
     def __post_init__(self) -> None:
         entries = tuple(self.additional_params.items())
@@ -625,6 +649,10 @@ class PipelineRunResult:
     report_markdown: str = ""
     report_fallback_used: bool = False
     report_language: str = "zh"
+    report_source: Literal["llm", "rules", "fallback"] = "rules"
+    report_reason: str = "未启用报告模型，使用规则生成。"
+    narrative_summary: str = ""
+    narrative_action: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "executed_stages", tuple(self.executed_stages))

@@ -9,7 +9,7 @@ RUN uv sync --frozen --no-dev
 
 FROM python:3.12-slim
 WORKDIR /app
-RUN useradd --create-home juncommerce
+RUN useradd --create-home juncommerce && install -d -m 0700 -o juncommerce /home/juncommerce/research /home/juncommerce/operations
 COPY --from=build /app/.venv .venv/
 COPY --from=build --chown=0:juncommerce --chmod=0550 /app/src src/
 COPY --from=build --chown=0:juncommerce --chmod=0550 /app/data/golden data/golden/

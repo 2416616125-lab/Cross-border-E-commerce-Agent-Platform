@@ -20,6 +20,7 @@ class FeatureCode(str, Enum):  # noqa: UP042
     APPROVAL_DECIDE = "approval:decide"
     PROFIT_RECONCILE = "profit:reconcile"
     ADS_OPERATE = "ads:operate"
+    MANAGEMENT_VIEW = "management:view"
     SERVICE_SUPPORT = "service:support"
     SERVICE_SAFETY_COMPLIANCE = "service:safety_compliance"
 

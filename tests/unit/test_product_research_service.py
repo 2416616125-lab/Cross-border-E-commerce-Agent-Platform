@@ -64,6 +64,11 @@ INPUT = ProfitInput(
     duty_rate=Decimal(0),
 )
 ROW = MarketListingSample("B001", "lamp", Money(1234, "USD"), Decimal(4), 80)
+ADVICE = {
+    "focus": "profit",
+    "summary": "优先核实成本与售价是否匹配，避免高估利润。",
+    "next_step": "核对供应商报价与平台费率后重算利润。",
+}
 
 
 class ServiceTests(TestCase):
@@ -128,6 +133,32 @@ class ServiceTests(TestCase):
             self.assertEqual((parsed.intent, parsed.keyword), (intent, "desk lamp"))
             self.assertEqual(stub.calls[0].temperature, 0)
 
+    def test_open_ended_question_uses_model_before_rules(self):
+        query = "德国站近6个月搜台灯的人变多了吗？"
+        self.assertEqual(parse_intent_rule_based(query).intent, ResearchIntent.QNA)
+        stub = StubLLMAdapter(
+            '{"intent":"trend","keyword":"台灯","marketplace":"DE",'
+            '"additional_params":{"timeframe":"6m"}}'
+        )
+        parsed = self.make(llm=stub).classify_intent(query)
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(stub.calls[0].messages[-1].content, f"<user_query>{query}</user_query>")
+        self.assertEqual(parsed.intent, ResearchIntent.TREND)
+        self.assertEqual(parsed.keyword, "台灯")
+        self.assertEqual(parsed.marketplace, Marketplace.DE)
+        self.assertEqual(parsed.additional_params, {"timeframe": "6m"})
+
+    def test_private_query_never_reaches_model_or_collector(self):
+        stub = StubLLMAdapter('{"intent":"full_pipeline","keyword":"lamp"}')
+        service = self.make(llm=stub)
+        service.market_data = Mock()
+        query = "完整调研 lamp buyer@example.invalid"
+        response = service.handle_query(query)
+        self.assertEqual(response.route, "qna")
+        self.assertIn("请移除个人信息", response.answer)
+        service.market_data.fetch_market_listings.assert_not_called()
+        self.assertEqual(stub.calls, [])
+
     def test_site_grounding(self):
         for site, hint in (
             ("UK", "United Kingdom"),
@@ -135,7 +166,7 @@ class ServiceTests(TestCase):
             ("JP", "日本"),
             ("CA", "ca"),
         ):
-            stub = StubLLMAdapter(json.dumps({"marketplace": site}))
+            stub = StubLLMAdapter(json.dumps({"intent": "trend", "marketplace": site}))
             service = self.make(llm=stub)
             self.assertEqual(service.classify_intent("desk lamp").marketplace, US)
             self.assertEqual(service.classify_intent(f"lamp {hint}").marketplace, Marketplace(site))
@@ -153,7 +184,7 @@ class ServiceTests(TestCase):
             "size_tier": "large",
             "weight_grams": "300",
         }
-        stub = StubLLMAdapter(json.dumps({"additional_params": params}))
+        stub = StubLLMAdapter(json.dumps({"intent": "profit", "additional_params": params}))
         service = self.make(llm=stub)
         self.assertEqual(service.classify_intent("lamp").additional_params, {})
         parsed = service.classify_intent("lamp 10 8 0.1 Home 6个月 v2 EUR 40 large 300")
@@ -191,7 +222,8 @@ class ServiceTests(TestCase):
 
     def test_equivalent_explicit_fields(self):
         params = {"timeframe": "6m", "currency": "USD", "asins": "B001,B002"}
-        service = self.make(llm=StubLLMAdapter(json.dumps({"additional_params": params})))
+        reply = json.dumps({"intent": "competitor", "additional_params": params})
+        service = self.make(llm=StubLLMAdapter(reply))
         for field in ("06m", '"6 months"', "6个月"):
             query = (
                 f"lamp timeframe={field} timeframe=6m currency=usd CURRENCY=USD "
@@ -202,7 +234,7 @@ class ServiceTests(TestCase):
 
     def test_conflicting_fields_stay_invalid(self):
         for key, value in (("category", "Home"), ("fee_schedule_version", "V1")):
-            reply = json.dumps({"additional_params": {key: value}})
+            reply = json.dumps({"intent": "profit", "additional_params": {key: value}})
             service = self.make(llm=StubLLMAdapter(reply))
             query = f"lamp {key}={value.lower()} {key}={value} {key}={value}"
             self.assertEqual(service.classify_intent(query).additional_params[key], "")
@@ -228,16 +260,36 @@ class ServiceTests(TestCase):
         llm.complete.side_effect = TimeoutError
         self.assertEqual(self.make(llm=llm).classify_intent("trend lamp").keyword, "lamp")
 
-    def test_invalid_structured_fields_use_defaults(self):
-        for payload in ({}, {"intent": "unknown", "keyword": " ", "marketplace": "FR"}):
-            payload["additional_params"] = {"a": " b ", "empty": " ", " ": "ignored", "x": True}
+    def test_invalid_classification_retries_rules_without_model_fields(self):
+        for payload in ({}, {"intent": "unknown", "keyword": "speaker"}, {"intent": []}):
+            payload["additional_params"] = {"cost_price": "999"}
             service = self.make(llm=StubLLMAdapter(json.dumps(payload)))
-            parsed = service.classify_intent("  trend lamp ")
+            parsed = service.classify_intent("  trend lamp marketplace=JP timeframe=6m ")
             self.assertEqual(
                 (parsed.intent, parsed.keyword, parsed.marketplace),
-                (ResearchIntent.QNA, "trend lamp", US),
+                (ResearchIntent.TREND, "lamp", Marketplace.JP),
             )
-            self.assertEqual(parsed.additional_params, {"a": "b"})
+            self.assertEqual(parsed.additional_params, {"timeframe": "6m"})
+            self.assertEqual(service.classify_intent("hello").intent, ResearchIntent.QNA)
+
+    def test_valid_qna_wins_and_rejects_unsupported_and_ungrounded_params(self):
+        payload = {
+            "intent": "qna",
+            "keyword": " ",
+            "marketplace": "FR",
+            "additional_params": {
+                "unknown": "lamp",
+                "cost_price": "8",
+                "asins": "B001",
+                "max_reviews": True,
+                "timeframe": "6m",
+            },
+        }
+        service = self.make(llm=StubLLMAdapter(json.dumps(payload)))
+        query = "trend lamp 18.50 XB001 6个月"
+        parsed = service.classify_intent(query)
+        self.assertEqual((parsed.intent, parsed.keyword, parsed.marketplace), ("qna", query, US))
+        self.assertEqual(parsed.additional_params, {"timeframe": "6m"})
 
     def test_single_tool_and_fallback(self):
         response = self.service.handle_query("lamp 市场概览")
@@ -412,9 +464,14 @@ class ServiceTests(TestCase):
             '{"intent":"full_pipeline","keyword":"lamp","additional_params":{"cost_price":"0"}}'
         )
         response = self.make(llm=llm).handle_query(query, profit_input=INPUT)
-        message = llm.complete.call_args.args[0][-1].content
+        self.assertEqual(llm.complete.call_count, 2)
+        message = llm.complete.call_args_list[0].args[0][-1].content
         self.assertEqual(message.count("</user_query>"), 1)
         self.assertNotIn(attack, message)
+        draft = llm.complete.call_args_list[1].args[0][-1].content
+        for private in (attack, "lamp", "override costs", "B001", "750", "cost_price"):
+            self.assertNotIn(private, draft)
+        self.assertEqual(json.loads(draft)["stages"]["competitor"]["competitors"], 1)
         self.assertEqual(response.parsed_intent.keyword, "lamp")
         run = response.pipeline_result
         self.assertEqual(run.stage_results[PipelineStage.PROFIT].data.profit_margin, Decimal(".25"))
@@ -424,7 +481,116 @@ class ServiceTests(TestCase):
         self.assertIn(r"ignore \| rules", run.report_markdown)
         self.assertNotIn("\n## forged", run.report_markdown)
         self.assertNotIn("<script>", run.report_markdown)
+        self.assertEqual(run.report_source, "fallback")
+
+    def test_report_llm_writes_advice_without_changing_metrics(self):
+        stub = StubLLMAdapter("```json\n" + json.dumps(ADVICE) + "\n```")
+        run = self.make(llm=stub).run_full_pipeline("lamp", profit_input=INPUT)
+        self.assertEqual(len(stub.calls), 1)
+        self.assertEqual(stub.calls[0].temperature, 0)
+        self.assertIn("报告", stub.calls[0].messages[0].content)
+        self.assertEqual(run.report_source, "llm")
+        self.assertFalse(run.report_fallback_used)
+        self.assertEqual(run.narrative_summary, "利润测算 · " + ADVICE["summary"])
+        self.assertEqual(run.narrative_action, ADVICE["next_step"])
+        intro, steps = run.report_markdown.split("## 下一步行动建议")
+        self.assertIn(run.narrative_summary, intro.split("## 市场概览")[0])
+        self.assertIn(run.narrative_action, steps)
+        self.assertIn("单件净利润 250.00 USD · 利润率 25.00%", intro)
+        self.assertIn("样本价格中位数 12.34 USD", intro)
+        self.assertEqual(
+            run.stage_results,
+            self.service.run_full_pipeline("lamp", profit_input=INPUT).stage_results,
+        )
+
+    def test_missing_model_or_missing_data_skips_report_call(self):
+        offline = self.service.run_full_pipeline("lamp")
+        self.assertEqual(offline.report_source, "rules")
+        self.assertIn("未启用", offline.report_reason)
+        self.assertIn("证据不足或需复核", offline.report_markdown)
+        stub = StubLLMAdapter(json.dumps(ADVICE))
+        run = self.make(llm=stub).run_full_pipeline("no samples")
+        self.assertEqual(run.report_source, "rules")
+        self.assertIn("未调用", run.report_reason)
+        self.assertEqual(stub.calls, [])
+
+    def test_report_model_follows_report_language_and_excludes_zero_base_direction(self):
+        self.provider.set_trend_series(
+            "lamp", US, [TrendPoint("a", Decimal(0)), TrendPoint("b", Decimal(20))]
+        )
+        reply = {
+            "focus": "trend",
+            "summary": "Check the initial sample before interpreting search interest.",
+            "next_step": "Compare search volumes across a longer period.",
+        }
+        stub = StubLLMAdapter(json.dumps(reply))
+        run = self.make(llm=stub).run_full_pipeline("lamp", report_language="en")
+        self.assertEqual(run.report_source, "llm")
+        self.assertIn("English", stub.calls[0].messages[0].content)
+        self.assertNotIn(
+            "search_direction", json.loads(stub.calls[0].messages[1].content)["stages"]["trend"]
+        )
+        self.assertIn("Unknown (zero baseline)", run.report_markdown)
+        self.assertNotIn("Direction stable", run.report_markdown)
+        self.assertIn(reply["summary"], run.report_markdown)
+        self.assertNotRegex(run.report_markdown, r"[一-鿿]")
+
+    def test_invalid_report_output_and_timeout_keep_local_markdown(self):
+        local = self.service.run_full_pipeline("lamp").report_markdown
+        for bad in (
+            "",
+            "not JSON",
+            json.dumps({"summary": ADVICE["summary"]}),
+            json.dumps({**ADVICE, "focus": "invalid"}),
+            json.dumps({**ADVICE, "summary": "优先核实利润率已超过99%。"}),
+            json.dumps({**ADVICE, "next_step": "检查详情\n## forged"}),
+            json.dumps({**ADVICE, "next_step": "检查采购单后立刻下单。"}),
+        ):
+            with self.subTest(reply=bad):
+                stub = StubLLMAdapter(bad)
+                run = self.make(llm=stub).run_full_pipeline("lamp")
+                self.assertEqual(len(stub.calls), 1)
+                self.assertEqual(run.report_source, "fallback")
+                self.assertIn("校验", run.report_reason)
+                self.assertFalse(run.report_fallback_used)
+                self.assertEqual(run.report_markdown, local)
+                self.assertFalse(run.narrative_summary or run.narrative_action)
+        llm = Mock()
+        llm.complete.side_effect = TimeoutError("private detail")
+        run = self.make(llm=llm).run_full_pipeline("lamp")
         llm.complete.assert_called_once()
+        self.assertIn("调用失败", run.report_reason)
+        self.assertNotIn("private", run.report_reason)
+        self.assertEqual(run.report_source, "fallback")
+        self.assertEqual(run.report_markdown, local)
+
+    def test_report_narrative_respects_stop_and_render_failure(self):
+        self.provider.set_trend_series(
+            "lamp", US, [TrendPoint("a", Decimal(100)), TrendPoint("b", Decimal(20))]
+        )
+        stub = StubLLMAdapter(json.dumps(ADVICE))
+        run = self.make(llm=stub).run_full_pipeline("lamp")
+        self.assertEqual(json.loads(stub.calls[0].messages[-1].content)["stop"], "trend_down")
+        self.assertEqual(run.report_source, "fallback")
+        self.assertIn("建议放弃", run.report_markdown)
+        self.assertNotIn(ADVICE["summary"], run.report_markdown)
+        good = StubLLMAdapter(
+            json.dumps(
+                {
+                    "focus": "trend",
+                    "summary": "优先核实搜索趋势的时间范围。",
+                    "next_step": "对比前后两个时期的搜索热度。",
+                }
+            )
+        )
+        run = self.make(llm=good, report_renderer=Mock(side_effect=ValueError)).run_full_pipeline(
+            "lamp"
+        )
+        self.assertEqual(run.report_source, "fallback")
+        self.assertTrue(run.report_fallback_used)
+        self.assertIn("排版失败", run.report_reason)
+        self.assertFalse(run.narrative_summary or run.narrative_action)
+        self.assertEqual(json.loads(run.report_markdown)["early_stop"]["reason_code"], "trend_down")
 
     def test_explicit_cost_must_match_structured_value(self):
         params = dict(

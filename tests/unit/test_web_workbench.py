@@ -389,25 +389,80 @@ def test_redirect_never_receives_credentials(status: int, stream: bool) -> None:
     assert [request.url.host for request in calls] == ["workbench.test"]
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_login_switch_replaces_previous_form_and_clears_credentials(
+    expired: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    from jun_commerce.interfaces.web import app
+
+    monkeypatch.delenv("JUN_COMMERCE_WEB_API_URL", raising=False)
+    monkeypatch.setenv("JUN_COMMERCE_WEB_MODE", "offline")
+    page = AppTest.from_file(app.__file__)
+    page.session_state["expired"] = expired
+    page.run()
+    assert len(page.warning) == int(expired)
+
+    # Without a new-session event, the browser keeps slots that are not overwritten.
+    main: dict[int, str] = {}
+
+    def check_page() -> None:
+        assert not page.exception
+        main.update((i, node.type) for i, node in page.main.children.items())
+        assert list(main.values()).count("form") == 1
+        assert "caption" not in main.values() and "text_input" not in main.values()
+        assert not page.radio and not page.sidebar.text_input
+        assert len(page.text_input) == 2
+        assert [(w.label, w.value) for w in page.form[0].text_input] == [
+            ("用户名", ""),
+            ("密码", ""),
+        ]
+        assert [b.label for b in page.form_submit_button] == ["登录"]
+        page.form[0].text_input[0].input("user-marker")
+        page.form[0].text_input[1].input("password-marker")
+
+    check_page()
+    monkeypatch.delenv("JUN_COMMERCE_WEB_MODE")
+    page.run()
+    check_page()
+    monkeypatch.setenv("JUN_COMMERCE_WEB_API_URL", "https://workbench.test")
+    page.run()
+    check_page()
+    monkeypatch.setenv("JUN_COMMERCE_WEB_API_URL", "http://127.0.0.1:0")
+    page.run()
+    check_page()
+    page.form_submit_button[0].click().run()
+    assert len(page.error) == 1 and "登录服务配置异常" in page.error[0].value
+    form = {i: node.type for i, node in page.form[0].children.items()}
+    monkeypatch.delenv("JUN_COMMERCE_WEB_API_URL")
+    page.run()
+    check_page()
+    form.update((i, node.type) for i, node in page.form[0].children.items())
+    assert "error" not in form.values()
+
+
 @pytest.mark.parametrize(
     "endpoint",
     ["http://user:pass@workbench.test", "http://workbench.test", "https://workbench.test"],
 )
-def test_login_failure_discards_backend_and_credentials(endpoint: str) -> None:
+def test_login_failure_discards_backend_and_credentials(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from unittest.mock import MagicMock, patch
 
     from jun_commerce.interfaces.web import app
 
     ui = MagicMock()
     ui.session_state = {}
-    ui.sidebar.radio.return_value = "远程 FastAPI"
-    ui.sidebar.text_input.return_value = endpoint
+    monkeypatch.delenv("JUN_COMMERCE_WEB_MODE", raising=False)
+    monkeypatch.setenv("JUN_COMMERCE_WEB_API_URL", endpoint)
     ui.text_input.side_effect = ["user-marker", "password-marker"]
     ui.form_submit_button.return_value = True
     with patch.object(app, "st", ui), patch.object(app, "_session_client") as factory:
         client = factory.return_value
         client.login.side_effect = ValueError("user-marker password-marker token-marker")
-        app._login()
+        app._login(app._deployment_endpoint())
         if endpoint.startswith("https"):
             factory.assert_called_once_with(endpoint)
             client.clear_token.assert_called_once_with()
@@ -464,14 +519,18 @@ def test_procurement_v2_transport():
 
 
 @pytest.mark.parametrize("grant", ["supply_chain:plan", "supply_chain:buy", "supply_chain:view"])
-def test_procurement_v2_tab(grant):
-    with patch.object(view_supply, "st") as ui:
-        ui.tabs.side_effect = lambda titles: [MagicMock() for _ in titles]
-        ui.form_submit_button.return_value = False
-        ui.button.return_value = False
-        ui.columns.return_value = (MagicMock(), MagicMock())
-        with patch.object(view_supply, "operation", return_value=None):
-            view_supply.supply(MagicMock(), {grant})
+def test_procurement_v2_page(grant):
+    from jun_commerce.interfaces.web.presentation import SUPPLY, sections
+
+    grants = {grant}
     visible = grant == "supply_chain:plan"
-    assert ("V2 智能采购规划" in ui.tabs.call_args.args[0]) == visible
-    assert ui.text_area.called == visible
+    assert "智能采购规划" not in sections(SUPPLY, grants)
+    assert ("补货计划" in sections(SUPPLY, grants)) == (visible or grant == "supply_chain:view")
+    with (
+        patch.object(view_supply, "active_section", return_value="补货计划"),
+        patch.object(view_supply, "_procurement_v2") as planning,
+        patch.object(view_supply, "_plan") as stock,
+    ):
+        view_supply.supply(MagicMock(), grants)
+        assert planning.called == visible
+        assert stock.called == (grant == "supply_chain:view")

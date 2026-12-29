@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -25,13 +26,19 @@ from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.shared.control_plane import ControlPlane, Role
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
+from jun_commerce.domain.supply_chain.models import ReplenishmentDraft
+from jun_commerce.domain.supply_chain.supplier_scoring import (
+    SupplierExclusion,
+    SupplierSelectionResult,
+    select_supplier,
+)
 from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter, build_erp_adapter
 from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     build_service_compliance_from_golden,
     load_golden_service_cases,
 )
-from jun_commerce.infrastructure.llm.openai_compatible import build_llm_adapter
+from jun_commerce.infrastructure.llm.openai_compatible import LLMProviderError, build_llm_adapter
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.accounts_golden import load_golden_accounts
 from jun_commerce.infrastructure.repositories.accounts_memory import (
@@ -90,7 +97,7 @@ class ConcurrencySlotLimiter:
 
 
 # The application owns the loop and early stops. Observe completed stages per request.
-stage_listener: ContextVar[Callable[[PipelineStage], None] | None] = ContextVar(
+stage_listener: ContextVar[Callable[[PipelineStage, ToolResult[object]], None] | None] = ContextVar(
     "stage_listener", default=None
 )
 
@@ -106,7 +113,7 @@ class StreamingResearchService(ProductResearchService):
         result = super()._execute(stage, request, profit, previous)
         listener = stage_listener.get()
         if listener is not None:
-            listener(stage)
+            listener(stage, result)
         return result
 
 
@@ -116,6 +123,18 @@ class SupplyScenario:
     sku: str
     as_of: date
     key: str
+    initial_draft: ReplenishmentDraft | None = None
+    product_name: str = ""
+    stock_source: str = "演示案例"
+    unverified_inbound: int | None = None
+    excluded_suppliers: tuple[SupplierExclusion, ...] = ()
+
+    def screen_suppliers(self) -> SupplierSelectionResult:
+        catalog = self.service.supplier_catalog
+        return select_supplier(
+            catalog.list_candidates(self.sku) if catalog else (),
+            exclusions=self.excluded_suppliers,
+        )
 
 
 @dataclass(frozen=True)
@@ -181,6 +200,25 @@ def build_procurement_v2_service_from_golden(llm: LLMPort | None = None) -> Proc
     )
 
 
+def build_research_service(settings: Settings, llm: LLMPort | None) -> StreamingResearchService:
+    provider = build_research_data_provider(settings)
+    if isinstance(provider, InMemoryResearchDataProvider):
+        fees = provider
+    else:
+        fees = InMemoryResearchDataProvider()
+        for schedule in load_golden_fee_schedules():
+            fees.set_fee_schedule(schedule)
+    return StreamingResearchService(
+        provider,
+        provider,
+        provider,
+        fees,
+        llm,
+        cache=ResearchTTLCache(ttl_seconds=settings.cache_ttl_hours * 3600),
+        target_profit_margin=settings.default_target_profit_margin,
+    )
+
+
 def build_default_container(
     settings: Settings | None = None,
     *,
@@ -191,19 +229,14 @@ def build_default_container(
     if settings is None:
         # Only trusted defaults here. Skip environment and dotenv sources for offline use.
         settings = Settings.model_construct(llm_provider="stub")
+    offline = llm is None and settings.llm_provider == "stub"
     if llm is None:
         llm = (
             StubLLMAdapter(record_calls=False)
             if settings.llm_provider == "stub"
             else build_llm_adapter(settings)
         )
-    provider = build_research_data_provider(settings)
-    if isinstance(provider, InMemoryResearchDataProvider):
-        fees = provider
-    else:
-        fees = InMemoryResearchDataProvider()
-        for schedule in load_golden_fee_schedules():
-            fees.set_fee_schedule(schedule)
+    research = build_research_service(settings, llm)
     main_scenarios = load_main_scenarios()
     main = main_scenarios[0]
     supply = build_service_from_golden(main)
@@ -230,11 +263,16 @@ def build_default_container(
                 supplier_catalog=supply.supplier_catalog,
                 control_plane=plane,
                 policy_registry=plane.policy_registry,
+                purchase_policy_lock=supply.purchase_policy_lock,
             )
         )
         inputs = case.inputs
         cases[case.id] = SupplyScenario(
-            service, inputs.sku_key, inputs.as_of, inputs.idempotency_key
+            service,
+            inputs.sku_key,
+            inputs.as_of,
+            inputs.idempotency_key,
+            case.existing_draft if isinstance(case, GoldenStopCase) else None,
         )
     ads = {
         name: AdsScenario(
@@ -260,13 +298,19 @@ def build_default_container(
         )
         if settings.erp_mode == "http"
         else ERPStubAdapter(
-            candidate.supplier_id
-            for candidate in suppliers.candidates
-            if candidate.compliance == "ok"
+            {row.supplier_id for row in suppliers.candidates if row.compliance == "ok"}
+            | {
+                fact.supplier_id
+                for scenario in load_procurement_v2_cases().values()
+                for fact in scenario.port.facts
+                if fact.supplier_id and fact.supplier_compliant
+            }
         )
     )
     for scenario in cases.values():
         scenario.service.erp_port = erp
+        if not offline:
+            scenario.service.llm = llm
     return AppContainer(
         erp_client=erp if isinstance(erp, JunCommerceERPAdapter) else None,
         settings=settings,
@@ -286,18 +330,10 @@ def build_default_container(
         llm=llm,
         tool_registry=build_default_tool_registry(),
         control_plane=plane,
-        product_research_service=StreamingResearchService(
-            provider,
-            provider,
-            provider,
-            fees,
-            llm,
-            cache=ResearchTTLCache(ttl_seconds=settings.cache_ttl_hours * 3600),
-            target_profit_margin=settings.default_target_profit_margin,
-        ),
+        product_research_service=research,
         procurement_v2_service=build_procurement_v2_service_from_golden(llm),
         supply_chain_service=supply,
-        profit_service=build_profit_service_from_golden(),
+        profit_service=replace(build_profit_service_from_golden(), llm=None if offline else llm),
         ads_service=ads[DEFAULT_ADS_CASE].service,
         service_compliance_service=build_service_compliance_from_golden(llm),
         knowledge_limiter=ConcurrencySlotLimiter(
@@ -309,3 +345,63 @@ def build_default_container(
         region=knowledge.region,
         category=knowledge.category,
     )
+
+
+def build_workbench_container(
+    configured: Settings,
+    *,
+    knowledge_max_concurrent: int,
+    knowledge_queue_timeout_seconds: float,
+) -> AppContainer:
+    """Enable online models and collection only for the local workbench.
+
+    Keep separate in-memory accounts, ERP and knowledge repositories. In particular
+    never attach production ERP credentials to the workbench's demo accounts.
+    """
+    provider = configured.llm_provider
+    if (
+        "llm_provider" not in configured.model_fields_set
+        and configured.research_data_mode == "http"
+    ):
+        provider = "deepseek"
+    llm = None
+    if provider != "stub":
+        try:
+            llm = build_llm_adapter(configured.model_copy(update={"llm_provider": provider}))
+        except (ValueError, NotImplementedError, LLMProviderError):
+            logging.getLogger(__name__).warning(
+                "Cannot configure %s. Using local rules for the workbench.", provider
+            )
+            provider = "stub"
+    runtime = build_default_container(
+        llm=llm,
+        knowledge_max_concurrent=knowledge_max_concurrent,
+        knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
+    )
+    runtime.settings = runtime.settings.model_copy(
+        update={
+            "llm_provider": provider,
+            "deepseek_model": configured.deepseek_model,
+            "openai_model": configured.openai_model,
+        }
+    )
+    if configured.research_data_mode == "http":
+        runtime.settings = runtime.settings.model_copy(
+            update=configured.model_dump(
+                include={
+                    "research_data_mode",
+                    "research_max_paid_requests",
+                    "searchapi_api_key",
+                    "serpapi_api_key",
+                    "trends_proxy",
+                    "supplier_catalog_path",
+                    "cache_ttl_hours",
+                    "scraper_delay_seconds",
+                    "scraper_max_retries",
+                    "scraper_timeout_seconds",
+                    "default_target_profit_margin",
+                }
+            )
+        )
+        runtime.product_research_service = build_research_service(runtime.settings, llm)
+    return runtime

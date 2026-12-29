@@ -23,7 +23,6 @@ from jun_commerce.domain.product_research.calculators import (
     evaluate_stage,
 )
 from jun_commerce.domain.product_research.intent import (
-    COST_KEYS,
     build_intent_messages,
     coerce_parsed_intent,
     detect_language,
@@ -33,7 +32,9 @@ from jun_commerce.domain.product_research.intent import (
     query_message,
 )
 from jun_commerce.domain.product_research.models import (
+    COST_KEYS,
     PIPELINE_STAGE_ORDER,
+    SCORE_DIMENSIONS,
     CompetitorAnalysis,
     CompositeScoreInput,
     EarlyStopDecision,
@@ -63,31 +64,25 @@ from jun_commerce.domain.product_research.ports import (
     SupplierSourcingPort,
     TrendDataPort,
 )
-from jun_commerce.domain.product_research.prompts import build_research_qna_system_prompt
+from jun_commerce.domain.product_research.prompts import (
+    build_research_qna_system_prompt,
+    build_research_report_system_prompt,
+)
 from jun_commerce.domain.product_research.report import (
     build_report_fallback_payload,
+    parse_report_narrative,
     render_research_report,
+    report_model_input,
 )
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.evidence import Confidence
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
+from jun_commerce.domain.shared.text import unwrap_json_fence
 
 if TYPE_CHECKING:
     from jun_commerce.infrastructure.scrapers.cache import ResearchTTLCache
 
-_DIMENSIONS = ("demand", "trend", "competition", "profit", "supply_chain")
-_TOOL_PARAMS = {
-    "category_name",
-    "max_depth",
-    "max_reviews",
-    "max_keywords",
-    "platforms",
-    "min_price",
-    "max_price",
-    "max_moq",
-    *_DIMENSIONS,
-    *(name + "_score" for name in _DIMENSIONS),
-}
 _EN_IMPROVEMENTS = {
     "增加连接稳定性与断线重连测试": "Test connection stability and reconnection",
     "调整握持曲线并开展长时试用": "Adjust grip contours and run extended trials",
@@ -228,32 +223,26 @@ class ProductResearchService:
         return self.cache.clear() if self.cache else 0
 
     def classify_intent(self, user_input: str) -> ParsedIntent:
+        # CLI and direct callers do not pass through the HTTP privacy check.
+        if not analyze_privacy(user_input).original_export_allowed:
+            return ParsedIntent(ResearchIntent.QNA, "")
         if self.llm:
             try:
                 content = self.llm.complete(
                     build_intent_messages(user_input), temperature=0.0
-                ).content.strip()
-                match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content, re.I | re.S)
-                payload = json.loads(match[1] if match else content, parse_float=Decimal)
+                ).content
+                payload = json.loads(unwrap_json_fence(content), parse_float=Decimal)
                 if isinstance(payload, dict):
                     parsed = coerce_parsed_intent(payload, user_input)
-                    grounded = {
-                        k: v
-                        for k, v in parsed.additional_params.items()
-                        if k not in _TOOL_PARAMS or v.casefold() in user_input.casefold()
-                    }
-                    return replace(parsed, additional_params=grounded)
+                    if analyze_privacy(parsed.keyword).original_export_allowed:
+                        return parsed
             except Exception:
                 pass
-        parsed = parse_intent_rule_based(user_input)
-        params = dict(parsed.additional_params)
-        for token in user_input.split():
-            name, sep, value = token.partition("=")
-            if sep and name in _TOOL_PARAMS:
-                params[name] = value
-        return replace(parsed, additional_params=params)
+        return parse_intent_rule_based(user_input)
 
     def answer_qna(self, user_input: str) -> str:
+        if not analyze_privacy(user_input).original_export_allowed:
+            return "请移除个人信息后再调研。"
         lang = detect_language(user_input)
         if self.llm:
             try:
@@ -263,11 +252,46 @@ class ProductResearchService:
                     return answer
             except Exception:
                 pass
+        if lang == "zh":
+            if "fba" in user_input.casefold():
+                return (
+                    "FBA 是亚马逊物流。卖家备货到亚马逊仓库，由亚马逊负责拣货、包装和配送。"
+                    "在「专项调研」中填写尺寸档位和重量，可按适用费率核对配送费和仓储费。"
+                )
+            if "利润" in user_input:
+                return (
+                    "选品测算的单件净利润为售价减去采购成本、佣金、配送费、仓储费、"
+                    "头程运费和关税。利润率是净利润除以售价。请用同一站点币种填写金额。"
+                )
+            if "趋势" in user_input:
+                return (
+                    "趋势分析比较前后两个时段的平均搜索热度，热度变化不能直接当作销量变化。"
+                    "建议同时核对峰值月份、促销和样本完整性。"
+                )
         return {
             "zh": "选品时可先核查需求趋势和竞品，再核对成本。请提供商品关键词与目标站点。",
             "en": "Check demand and costs. Please share a keyword and marketplace.",
             "ja": "商品のキーワードと対象のマーケットを教えてください。",
         }[lang]
+
+    def estimate_profit(
+        self, marketplace: Marketplace, params: Mapping[str, str]
+    ) -> ToolResult[object]:
+        """Run only the deterministic fee calculation, without intent parsing or collection."""
+        request = ParsedIntent(ResearchIntent.PROFIT, "FBA", marketplace, params)
+        return self._execute(PipelineStage.PROFIT, request, None)
+
+    def run_single_tool(
+        self,
+        stage: PipelineStage,
+        keyword: str,
+        marketplace: Marketplace,
+        params: Mapping[str, str],
+    ) -> ResearchResponse:
+        request = ParsedIntent(ResearchIntent(stage.value), keyword, marketplace, params)
+        return ResearchResponse(
+            request, "single_tool", tool_result=self._execute(stage, request, None)
+        )
 
     def handle_query(
         self,
@@ -363,15 +387,33 @@ class ProductResearchService:
             stop,
             report_language=report_language,
         )
-        fallback = False
+        run = self._report_narrative(run)
+        narrative = {}
+        if run.report_source == "llm":
+            narrative = {
+                "narrative_summary": run.narrative_summary,
+                "narrative_action": run.narrative_action,
+            }
         try:
             report = self.renderer(
-                keyword, marketplace, run.stage_results, early_stop=stop, language=report_language
+                keyword,
+                marketplace,
+                run.stage_results,
+                early_stop=stop,
+                language=report_language,
+                **narrative,
             )
             if not isinstance(report, str) or not report.strip():
                 raise ValueError("empty report")
         except Exception as exc:
-            fallback = True
+            run = replace(
+                run,
+                report_source="fallback",
+                report_reason=run.report_reason + "报告排版失败，已返回原始数据汇总。",
+                report_fallback_used=True,
+                narrative_summary="",
+                narrative_action="",
+            )
             payload = build_report_fallback_payload(
                 keyword,
                 marketplace,
@@ -391,9 +433,39 @@ class ProductResearchService:
             else:
                 payload_review["reviews"] = ()
             results[PipelineStage.REVIEW] = replace(review, data=payload_review)
-        return replace(
-            run, stage_results=results, report_markdown=report, report_fallback_used=fallback
+        return replace(run, stage_results=results, report_markdown=report)
+
+    def _report_narrative(self, run: PipelineRunResult) -> PipelineRunResult:
+        if self.llm is None:
+            return run
+        try:
+            payload = report_model_input(run)
+        except (ValueError, ArithmeticError, TypeError):
+            return replace(run, report_reason="无法整理调研样本，未调用报告模型，使用规则生成。")
+        if not payload:
+            return replace(run, report_reason="可用样本不足，未调用报告模型，使用规则生成。")
+        messages = (
+            LLMMessage("system", build_research_report_system_prompt(run.report_language)),
+            LLMMessage("user", json.dumps(payload)),
         )
+        try:
+            reply = self.llm.complete(messages, temperature=0.0, max_tokens=320).content
+        except Exception:
+            reason = "报告模型调用失败，已改用规则生成。"
+        else:
+            try:
+                summary, action = parse_report_narrative(json.loads(unwrap_json_fence(reply)), run)
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                reason = "模型输出未通过格式或内容校验，已改用规则生成。"
+            else:
+                return replace(
+                    run,
+                    report_source="llm",
+                    report_reason="模型已生成摘要解读与核验建议，数值和结论来自调研工具。",
+                    narrative_summary=summary,
+                    narrative_action=action,
+                )
+        return replace(run, report_source="fallback", report_reason=reason)
 
     def _execute(
         self,
@@ -705,7 +777,7 @@ class ProductResearchService:
                 supply = replace(supply, error=supply.evidence)
             return _collection_result(supply, original_offers, len(supply.data.offers))
         if score is None:
-            if not all(name in params or name + "_score" in params for name in _DIMENSIONS):
+            if not all(name in params or name + "_score" in params for name in SCORE_DIMENSIONS):
                 return ToolResult(
                     "score",
                     {},
@@ -716,7 +788,8 @@ class ProductResearchService:
                     error="Incomplete scoring inputs",
                 )
             values = [
-                Decimal(params.get(name + "_score", params.get(name, ""))) for name in _DIMENSIONS
+                Decimal(params.get(name + "_score", params.get(name, "")))
+                for name in SCORE_DIMENSIONS
             ]
             score = CompositeScoreInput(key, *values)
             return compute_composite_score(score, source="用户评分参数", updated_at=self.clock())

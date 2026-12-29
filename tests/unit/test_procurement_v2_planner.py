@@ -15,7 +15,7 @@ from jun_commerce.domain.procurement_v2.planner import (
 from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.ports import LLMResponse
-from jun_commerce.domain.supply_chain.models import InTransitShipment
+from jun_commerce.domain.supply_chain.models import InTransitShipment, OpenPurchase
 from jun_commerce.domain.supply_chain.replenishment import (
     InTransitConflictError,
     NegativeInTransitError,
@@ -37,6 +37,21 @@ FACT = SkuCrossModuleFact(
     2,
     supplier_id="S",
 )
+
+
+def test_proposal_cannot_buy_outstanding_units_again_or_count_them_as_stock():
+    result = plan_procurement_v2(
+        parse_procurement_goal(QUERY),
+        [FACT],
+        open_purchases={"A": [OpenPurchase("po", 50, True)]},
+        proposed_allocations={"A": 56},
+    )
+    assert result.plans[0].validation_issues[0].code == "open_purchase_conflict"
+    for plan in result.plans:
+        (line,) = plan.lines
+        assert line.open_purchase_qty == 50 and line.order_qty == 6
+        assert line.days_of_cover_before == 2 and line.deferred_qty == 0
+        assert line.line_cost.cents == 1200
 
 
 def test_goal_units_and_clarifications():

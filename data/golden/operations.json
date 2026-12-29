@@ -1,0 +1,535 @@
+{
+  "stores": [
+    {
+      "store_id": "US-DEMO",
+      "name": "美国示例店",
+      "currency": "USD",
+      "caliber_version": "v1",
+      "as_of": "2026-12-22",
+      "start": "2026-12-08",
+      "end": "2026-12-14",
+      "coverage_from": "2026-12-01",
+      "coverage_to": "2026-12-14",
+      "access": [],
+      "products": {
+        "TEE-WH-M": "白色 T 恤 · M",
+        "TEE-RD-S": "红色 T 恤 · S"
+      },
+      "orders": [
+        {
+          "id": "US-1780-TEE-WH-M",
+          "order_no": "US-1780",
+          "sku_key": "TEE-WH-M",
+          "business_date": "2026-12-02",
+          "quantity": 20,
+          "source": "订单明细 / US-1780",
+          "gross_sales": "2000",
+          "discount": "0",
+          "refund": "0",
+          "cogs_usd": "900",
+          "platform_fee": "250",
+          "fulfillment_fee": "150",
+          "ad_fee": "400"
+        },
+        {
+          "id": "US-1780-TEE-RD-S",
+          "order_no": "US-1780",
+          "sku_key": "TEE-RD-S",
+          "business_date": "2026-12-02",
+          "quantity": 30,
+          "source": "订单明细 / US-1780",
+          "gross_sales": "3000",
+          "discount": "0",
+          "refund": "0",
+          "cogs_usd": "1100",
+          "platform_fee": "400",
+          "fulfillment_fee": "200",
+          "ad_fee": "350"
+        },
+        {
+          "id": "US-1815-TEE-WH-M",
+          "order_no": "US-1815",
+          "sku_key": "TEE-WH-M",
+          "business_date": "2026-12-06",
+          "quantity": 20,
+          "source": "订单明细 / US-1815",
+          "gross_sales": "2000",
+          "discount": "0",
+          "refund": "0",
+          "cogs_usd": "900",
+          "platform_fee": "250",
+          "fulfillment_fee": "150",
+          "ad_fee": "400"
+        },
+        {
+          "id": "US-1816-TEE-RD-S",
+          "order_no": "US-1816",
+          "sku_key": "TEE-RD-S",
+          "business_date": "2026-12-06",
+          "quantity": 30,
+          "source": "订单明细 / US-1816",
+          "gross_sales": "3000",
+          "discount": "0",
+          "refund": "0",
+          "cogs_usd": "1100",
+          "platform_fee": "400",
+          "fulfillment_fee": "200",
+          "ad_fee": "350"
+        },
+        {
+          "id": "US-1842-TEE-WH-M",
+          "order_no": "US-1842",
+          "sku_key": "TEE-WH-M",
+          "business_date": "2026-12-09",
+          "quantity": 1,
+          "source": "订单明细 / US-1842",
+          "gross_sales": "100",
+          "discount": "0",
+          "refund": "100",
+          "cogs_usd": "46",
+          "platform_fee": "12",
+          "fulfillment_fee": "8",
+          "ad_fee": "38",
+          "refund_evidence": {
+            "return_id": "RMA-1842",
+            "refund_type": "damaged",
+            "inspection_record_id": "QC-742",
+            "inventory_disposal_record_id": "WH-410"
+          }
+        },
+        {
+          "id": "US-1843-TEE-WH-M",
+          "order_no": "US-1843",
+          "sku_key": "TEE-WH-M",
+          "business_date": "2026-12-09",
+          "quantity": 24,
+          "source": "订单明细 / US-1843",
+          "gross_sales": "2600",
+          "discount": "100",
+          "refund": "100",
+          "cogs_usd": "1104",
+          "platform_fee": "288",
+          "fulfillment_fee": "192",
+          "refund_evidence": {
+            "return_id": "RMA-1843",
+            "refund_type": "refund_only"
+          }
+        },
+        {
+          "id": "US-1843-TEE-RD-S",
+          "order_no": "US-1843",
+          "sku_key": "TEE-RD-S",
+          "business_date": "2026-12-09",
+          "quantity": 30,
+          "source": "订单明细 / US-1843",
+          "gross_sales": "3100",
+          "discount": "100",
+          "refund": "0",
+          "cogs_usd": "1100",
+          "platform_fee": "400",
+          "fulfillment_fee": "200"
+        },
+        {
+          "id": "US-1912-TEE-WH-M",
+          "order_no": "US-1912",
+          "sku_key": "TEE-WH-M",
+          "business_date": "2026-12-13",
+          "quantity": 25,
+          "source": "订单明细 / US-1912",
+          "gross_sales": "2700",
+          "discount": "100",
+          "refund": "0",
+          "cogs_usd": "1150",
+          "platform_fee": "300",
+          "fulfillment_fee": "200",
+          "ad_fee": "950"
+        },
+        {
+          "id": "US-1916-TEE-RD-S",
+          "order_no": "US-1916",
+          "sku_key": "TEE-RD-S",
+          "business_date": "2026-12-13",
+          "quantity": 30,
+          "source": "订单明细 / US-1916",
+          "gross_sales": "3100",
+          "discount": "100",
+          "refund": "0",
+          "cogs_usd": "1100",
+          "platform_fee": "400",
+          "fulfillment_fee": "200",
+          "ad_fee": "250"
+        }
+      ],
+      "batches": [
+        {
+          "id": "ST-1208",
+          "start": "2026-12-08",
+          "end": "2026-12-10",
+          "due": "2026-12-30",
+          "expected": [
+            {
+              "record_id": "A-81",
+              "order_no": "US-1843",
+              "transaction_type": "销售",
+              "amount": "4600",
+              "sign": "receivable",
+              "evidence_ref": "US-202612/A-81",
+              "fee_rate_version": "v1"
+            },
+            {
+              "record_id": "A-82",
+              "order_no": "US-1843",
+              "transaction_type": "仓储",
+              "amount": "60",
+              "sign": "deduction",
+              "evidence_ref": "US-202612/A-82",
+              "fee_rate_version": "v1"
+            }
+          ],
+          "actual": [
+            {
+              "record_id": "P-81",
+              "order_no": "US-1843",
+              "transaction_type": "销售",
+              "amount": "4600",
+              "sign": "receivable",
+              "evidence_ref": "US-202612/P-81",
+              "fee_rate_version": "v1"
+            },
+            {
+              "record_id": "P-82",
+              "order_no": "US-1843",
+              "transaction_type": "仓储",
+              "amount": "140",
+              "sign": "deduction",
+              "evidence_ref": "US-202612/P-82",
+              "fee_rate_version": "v1"
+            }
+          ],
+          "bank": [
+            {
+              "id": "BANK-8920",
+              "date": "2026-12-16",
+              "amount": "4460"
+            }
+          ]
+        },
+        {
+          "id": "ST-1211",
+          "start": "2026-12-11",
+          "end": "2026-12-14",
+          "due": "2027-01-05",
+          "expected": [
+            {
+              "record_id": "A-117",
+              "order_no": "US-1916",
+              "transaction_type": "销售",
+              "amount": "4720",
+              "sign": "receivable",
+              "evidence_ref": "US-202612/A-117",
+              "fee_rate_version": "v1"
+            }
+          ],
+          "actual": [
+            {
+              "record_id": "P-117",
+              "order_no": "US-1916",
+              "transaction_type": "销售",
+              "amount": "4720",
+              "sign": "receivable",
+              "evidence_ref": "US-202612/P-117",
+              "fee_rate_version": "v1"
+            },
+            {
+              "record_id": "P-118",
+              "order_no": "US-1916",
+              "transaction_type": "退款",
+              "amount": "40",
+              "sign": "deduction",
+              "evidence_ref": "US-202612/P-118",
+              "fee_rate_version": null
+            }
+          ],
+          "bank": [
+            {
+              "id": "BANK-8921",
+              "date": "2026-12-21",
+              "amount": "4680"
+            }
+          ]
+        }
+      ],
+      "fee_schedules": [
+        {
+          "version": "v1",
+          "region": "US",
+          "fee_type": "仓储",
+          "spec": "20cm 1kg",
+          "start": "2026-01-01"
+        }
+      ],
+      "brand_terms": [
+        "jun "
+      ],
+      "search_policy": {
+        "source": "示例店投放规则",
+        "policy_version": "demo-v1",
+        "competitor_trademarks": ["Rival"],
+        "prohibited_phrases": ["100% guaranteed"],
+        "incompatible_attributes_by_sku": {
+          "TEE-WH-M": ["red", "红色"],
+          "TEE-RD-S": ["white", "白色"]
+        }
+      },
+      "approval_fx": {
+        "rate": "7",
+        "day": "2026-12-22",
+        "source": "演示折算"
+      },
+      "expected_campaigns": [
+        "campaign-A",
+        "campaign-B"
+      ],
+      "targets": {
+        "profit_rate_bps": 2200,
+        "acos_bps": 3000
+      },
+      "plans": {
+        "TEE-WH-M": {
+          "mode": "boutique",
+          "goal": "保利润",
+          "inventory": 100,
+          "daily_units": "20",
+          "incoming": 500,
+          "eta": "2027-01-06"
+        },
+        "TEE-RD-S": {
+          "mode": "brand",
+          "goal": "稳步放量",
+          "inventory": 130,
+          "daily_units": "5",
+          "incoming": 120,
+          "eta": "2027-01-01"
+        }
+      },
+      "ads": [
+        {
+          "fact_id": "AD-1",
+          "business_date": "2026-12-02",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 15000,
+          "clicks": 300,
+          "attributed_orders": 20,
+          "spend_cents": 24000,
+          "attributed_sales_cents": 80000,
+          "keyword_text": "white t shirt",
+          "search_term": "white t shirt",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-2",
+          "business_date": "2026-12-02",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 8000,
+          "clicks": 200,
+          "attributed_orders": 20,
+          "spend_cents": 16000,
+          "attributed_sales_cents": 80000,
+          "keyword_text": "jun white tee",
+          "search_term": "jun white tee",
+          "placement": "商品详情",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-3",
+          "business_date": "2026-12-02",
+          "campaign_id": "campaign-B",
+          "sku": "TEE-RD-S",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 12000,
+          "clicks": 250,
+          "attributed_orders": 25,
+          "spend_cents": 35000,
+          "attributed_sales_cents": 125000,
+          "keyword_text": "jun red tee",
+          "search_term": "jun red tee",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-4",
+          "business_date": "2026-12-06",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 15000,
+          "clicks": 300,
+          "attributed_orders": 20,
+          "spend_cents": 24000,
+          "attributed_sales_cents": 80000,
+          "keyword_text": "white t shirt",
+          "search_term": "white t shirt",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-5",
+          "business_date": "2026-12-06",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 8000,
+          "clicks": 200,
+          "attributed_orders": 20,
+          "spend_cents": 16000,
+          "attributed_sales_cents": 80000,
+          "keyword_text": "jun white tee",
+          "search_term": "jun white tee",
+          "placement": "商品详情",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-6",
+          "business_date": "2026-12-06",
+          "campaign_id": "campaign-B",
+          "sku": "TEE-RD-S",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 12000,
+          "clicks": 250,
+          "attributed_orders": 25,
+          "spend_cents": 35000,
+          "attributed_sales_cents": 125000,
+          "keyword_text": "jun red tee",
+          "search_term": "jun red tee",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-7",
+          "business_date": "2026-12-09",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 30000,
+          "clicks": 600,
+          "attributed_orders": 20,
+          "spend_cents": 60000,
+          "attributed_sales_cents": 80000,
+          "keyword_text": "white t shirt",
+          "search_term": "white t shirt",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-8",
+          "business_date": "2026-12-09",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 14000,
+          "clicks": 350,
+          "attributed_orders": 28,
+          "spend_cents": 35000,
+          "attributed_sales_cents": 112000,
+          "keyword_text": "jun white tee",
+          "search_term": "jun white tee",
+          "placement": "商品详情",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-9",
+          "business_date": "2026-12-09",
+          "campaign_id": "campaign-B",
+          "sku": "TEE-RD-S",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 12500,
+          "clicks": 250,
+          "attributed_orders": 25,
+          "spend_cents": 25000,
+          "attributed_sales_cents": 125000,
+          "keyword_text": "jun red tee",
+          "search_term": "jun red tee",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-10",
+          "business_date": "2026-12-13",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 30000,
+          "clicks": 600,
+          "attributed_orders": 20,
+          "spend_cents": 60000,
+          "attributed_sales_cents": 80000,
+          "keyword_text": "white t shirt",
+          "search_term": "white t shirt",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-11",
+          "business_date": "2026-12-13",
+          "campaign_id": "campaign-A",
+          "sku": "TEE-WH-M",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 14000,
+          "clicks": 350,
+          "attributed_orders": 27,
+          "spend_cents": 35000,
+          "attributed_sales_cents": 108000,
+          "keyword_text": "jun white tee",
+          "search_term": "jun white tee",
+          "placement": "商品详情",
+          "match_type": "精确"
+        },
+        {
+          "fact_id": "AD-12",
+          "business_date": "2026-12-13",
+          "campaign_id": "campaign-B",
+          "sku": "TEE-RD-S",
+          "currency": "USD",
+          "attribution_window_days": 7,
+          "impressions": 12500,
+          "clicks": 250,
+          "attributed_orders": 25,
+          "spend_cents": 25000,
+          "attributed_sales_cents": 125000,
+          "keyword_text": "jun red tee",
+          "search_term": "jun red tee",
+          "placement": "搜索顶部",
+          "match_type": "精确"
+        }
+      ],
+      "shared_fees": [
+        {
+          "reference": "ADS-1209",
+          "field": "ad_fee",
+          "amount": "1162.00",
+          "basis": "平台分商品计费权重",
+          "weights": {
+            "US-1843-TEE-WH-M": 456,
+            "US-1843-TEE-RD-S": 125
+          }
+        }
+      ]
+    }
+  ]
+}

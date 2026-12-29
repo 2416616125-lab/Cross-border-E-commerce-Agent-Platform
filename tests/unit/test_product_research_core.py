@@ -943,3 +943,15 @@ class ProductResearchP1Tests(TestCase):
                 self.stamp.isoformat(),
             ):
                 self.assertIn(token, section)
+
+    def test_partial_score_is_not_a_recommendation(self) -> None:
+        score = compute_composite_score(
+            CompositeScoreInput(self.seed, *([Decimal(80)] * 5)),
+            source="scores",
+            updated_at=self.stamp,
+        )
+        result = replace(score, confidence=Confidence.LOW, partial_failure=True)
+        report = render_research_report(self.seed, US, {PipelineStage.SCORE: result})
+        self.assertIn("暂缓选品判断", report)
+        self.assertIn("分数仅供参考", report)
+        self.assertNotIn("强烈推荐", report)

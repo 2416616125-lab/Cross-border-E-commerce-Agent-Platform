@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+MAX_PAID_RESEARCH_REQUESTS = 4
+
 
 def validate_trends_proxy(raw: str | None) -> None:
     if raw is None:
@@ -89,6 +91,9 @@ class Settings(BaseSettings):
     default_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
     default_target_profit_margin: Decimal = Field(default=Decimal("0.25"), ge=0, le=1)
     cache_ttl_hours: int = Field(default=6, gt=0)
+    research_max_paid_requests: int = Field(
+        default=MAX_PAID_RESEARCH_REQUESTS, ge=0, le=MAX_PAID_RESEARCH_REQUESTS
+    )
     scraper_delay_seconds: float = Field(default=1.5, ge=0)
     scraper_max_retries: int = Field(default=3, ge=0)
     scraper_timeout_seconds: float = Field(default=15.0, gt=0)
@@ -133,6 +138,7 @@ class Settings(BaseSettings):
                 "openai_model",
                 "erp_mode",
                 "research_data_mode",
+                "research_max_paid_requests",
                 "erp_safety_days",
                 "erp_budget_cny",
                 "erp_demo_as_of",
