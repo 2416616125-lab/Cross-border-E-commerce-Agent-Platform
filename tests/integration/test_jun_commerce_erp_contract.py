@@ -343,13 +343,19 @@ def test_local_receipt() -> None:
 @pytest.mark.parametrize(
     ("item", "accepted"),
     [
+        ({"id": 123}, False),
+        ({"id": 123, "supplier_code": None}, False),
+        ({"id": "123", "supplier_code": None}, False),
+        ({"id": "123", "supplier_id": ""}, False),
+        ({"id": "123", "code": " "}, False),
         ({"id": 123, "supplier_code": "OTHER"}, False),
         ({"id": "123", "code": "OTHER", "supplier_id": " "}, False),
         ({"id": 123, "supplier_id": 0}, False),
         ({"id": 999, "supplier_code": "123"}, True),
-        ({"id": 999, "supplier_code": "OTHER", "code": 123}, True),
+        ({"id": 999, "supplier_code": "OTHER", "code": 123}, False),
         ({"id": "123"}, True),
-        ({"id": 123, "code": None, "supplier_id": "  "}, True),
+        ({"id": 999, "supplier_code": None, "code": "123"}, True),
+        ({"id": 123, "code": None, "supplier_id": "  "}, False),
     ],
 )
 def test_supplier_identity_namespace(item: dict[str, object], accepted: bool) -> None:

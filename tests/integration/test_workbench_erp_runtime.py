@@ -3,6 +3,7 @@ from datetime import date, timedelta
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -60,7 +61,8 @@ def purchase(client, sku, expected):
     return body, resume
 
 
-def test_workbench_restart_and_read_only_erp(account_database, monkeypatch):
+@pytest.fixture
+def erp_runtime(account_database, monkeypatch):
     monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
     monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-rotated-pass")
     monkeypatch.setenv("MAINTAINER_INITIAL_PASSWORD", "maintainer-rotated-pass")
@@ -111,8 +113,49 @@ def test_workbench_restart_and_read_only_erp(account_database, monkeypatch):
             assert body == {"appId": "test-client-id", "appSecret": "test-client-secret"}
             return 200, json.dumps({"data": {"access_token": "test-token", "expires_in": 3600}})
         assert body is None and headers["Authorization"] == "Bearer test-token"
-        return 200, json.dumps({"items": [{"supplier_id": "ERP-01A"}]})
+        return 200, json.dumps({"items": [{"supplier_id": "ERP-01A"}, {"supplier_id": "ERP-01B"}]})
 
+    return sample, settings, calls, transport
+
+
+def approve_standalone(client, sku):
+    runs = "/api/v1/supply-chain/runs"
+    draft = client.post(runs, json={"sku": sku, "idempotency_key": sku}).json()
+    standalone = f"{runs}/{draft['run_id']}/resume"
+    for stage in ("draft", "order"):
+        line = draft if stage == "draft" else client.post(standalone, json={}).json()
+        decision = client.post(
+            f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
+        )
+        assert decision.json()["state"] == "approved"
+    assert line["po_id"] and not line["erp_po_no"]
+    return standalone, line
+
+
+def test_standalone_unchanged_quantity_and_replay(erp_runtime):
+    _, settings, calls, transport = erp_runtime
+    with (
+        patch("jun_commerce.interfaces.api.app.get_settings", return_value=settings),
+        patch("jun_commerce.infrastructure.erp.jun_commerce_erp._transport", transport),
+        TestClient(create_app(research_from_env=True)) as client,
+    ):
+        login(client)
+        path, line = approve_standalone(client, "MSE-WL-BK")
+        assert line["suggested_qty"] == 280
+        assert not calls
+        erp = client.app.state.container.erp_client
+        assert client.post(path, json={}).json()["erp_po_no"] == "LOCAL-PO-000001"
+        assert calls == READS
+        before = erp.snapshot_state()
+        replay = client.post(path, json={}).json()
+        assert replay["erp_po_no"] == "LOCAL-PO-000001"
+        assert replay["suggested_qty"] == 280
+        assert erp.snapshot_state() == before
+        assert calls == READS
+
+
+def test_workbench_restart_and_read_only_erp(erp_runtime):
+    sample, settings, calls, transport = erp_runtime
     with (
         patch("jun_commerce.interfaces.api.app.get_settings", return_value=settings) as config,
         patch("jun_commerce.infrastructure.erp.jun_commerce_erp._transport", transport),
@@ -173,16 +216,7 @@ def test_workbench_restart_and_read_only_erp(account_database, monkeypatch):
             plans.store.close()
         with TestClient(create_app(research_from_env=True)) as client:
             login(client)
-            runs = "/api/v1/supply-chain/runs"
-            draft = client.post(runs, json={"sku": hub.sku, "idempotency_key": "hub"}).json()
-            standalone = f"{runs}/{draft['run_id']}/resume"
-            for stage in ("draft", "order"):
-                line = draft if stage == "draft" else client.post(standalone, json={}).json()
-                decision = client.post(
-                    f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
-                )
-                assert decision.json()["state"] == "approved"
-            assert line["po_id"] and not line["erp_po_no"]
+            standalone, _ = approve_standalone(client, hub.sku)
             assert calls == READS * 2
             receipt = client.post(standalone, json={}).json()["erp_po_no"]
             assert receipt == "LOCAL-PO-000003"

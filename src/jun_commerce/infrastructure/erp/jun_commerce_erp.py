@@ -31,6 +31,8 @@ from jun_commerce.domain.supply_chain.purchase_order import (
 
 from .stub import ERPStubAdapter, _confirmation
 
+_CODE_FIELDS = ("supplier_code", "supplier_id", "code")
+
 Transport = Callable[[str, str, dict[str, str], dict[str, object] | None, float], tuple[int, str]]
 ERP_ENDPOINTS: dict[str, tuple[str, str]] = {
     "health": ("GET", "/api/health"),
@@ -362,14 +364,10 @@ class JunCommerceERPAdapter:
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                codes = [
-                    value
-                    for field in ("supplier_code", "supplier_id", "code")
-                    if (value := item.get(field)) is not None
-                    and (not isinstance(value, str) or value.strip())
-                ]
-                for value in codes or [item.get("id")]:
-                    if value == supplier_id or (type(value) is int and str(value) == supplier_id):
+                fields = _CODE_FIELDS if any(key in item for key in _CODE_FIELDS) else ("id",)
+                for field in fields:
+                    value = item.get(field)
+                    if isinstance(value, str) and value.strip() and value == supplier_id:
                         return True
             offset += len(items)
             total = page.get("total")

@@ -261,7 +261,19 @@ def test_cli_and_default_research_have_no_erp_fallback():
 
 @pytest.mark.parametrize(
     "scenario",
-    ["simulation", "removed", "sufficient", "budget", "stopped", "expired", "future", "price"],
+    [
+        "simulation",
+        "removed",
+        "sufficient",
+        "reduced",
+        "increased",
+        "other_order",
+        "budget",
+        "stopped",
+        "expired",
+        "future",
+        "price",
+    ],
 )
 def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, scenario):
     monkeypatch.delenv("JUN_COMMERCE_PROCUREMENT_DB", raising=False)
@@ -287,18 +299,24 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
     )
     credentials = {"username": "operator1", "password": "operator-test-pass"}
     runs = "/api/v1/supply-chain/runs"
-    with TestClient(create_app()) as client:
-        token = client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
-        client.headers.update({"Authorization": "Bearer " + token})
-        draft = client.post(runs, json={"sku": "MSE-WL-BK", "idempotency_key": "old"}).json()
-        path = f"{runs}/{draft['run_id']}/resume"
-        for stage in ("draft", "order"):
-            line = draft if stage == "draft" else client.post(path, json={}).json()
-            decision = client.post(
-                f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
-            )
-            assert decision.json()["state"] == "approved"
-        assert line["po_id"] and not line["erp_po_no"]
+
+    def approve_order(key):
+        with TestClient(create_app()) as client:
+            token = client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
+            client.headers.update({"Authorization": "Bearer " + token})
+            draft = client.post(runs, json={"sku": "MSE-WL-BK", "idempotency_key": key}).json()
+            path = f"{runs}/{draft['run_id']}/resume"
+            for stage in ("draft", "order"):
+                line = draft if stage == "draft" else client.post(path, json={}).json()
+                decision = client.post(
+                    f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
+                )
+                assert decision.json()["state"] == "approved"
+            assert line["suggested_qty"] == 280
+            assert line["po_id"] and not line["erp_po_no"]
+            return path, line
+
+    path, line = approve_order("old")
     today = date.today()
     if scenario != "simulation":
         plans = plan_service(build_default_container())
@@ -312,6 +330,16 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
             assert len(remaining) == 1
             if scenario == "sufficient":
                 item.local_available = 10**8
+            elif scenario == "reduced":
+                item.local_available += 200
+            elif scenario == "increased":
+                item.fba_available -= 20
+            elif scenario == "other_order":
+                # A temporary sales spike leaves another 280 units after the first reservation.
+                surge = item.model_copy(update={"daily_sales": item.daily_sales + 18})
+                plans.store.import_stock(sample.model_copy(update={"products": [surge]}))
+                _, other = approve_order("other")
+                assert other["po_id"] != line["po_id"]
             elif scenario == "budget":
                 item.budget_cents = 1
             elif scenario == "stopped":
@@ -343,6 +371,15 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
         client.headers.update({"Authorization": "Bearer " + token})
         catalog = client.get("/api/v1/procurement/catalog").json()
         assert len(catalog) == {"simulation": 0, "removed": 1}.get(scenario, 2)
+        if scenario in ("reduced", "increased", "other_order"):
+            plans = plan_service(build_default_container())
+            try:
+                orders = plans.open_purchases()[item.sku]
+                others = [order for order in orders if order.po_id != line["po_id"]]
+                expected = {"reduced": 80, "increased": 300, "other_order": 0}
+                assert plans._additional_limit(item.sku, others) == expected[scenario]
+            finally:
+                plans.store.close()
         if scenario in ("expired", "future"):
             clock = Mock()
             clock.today.return_value = today + timedelta(days=1 if scenario == "expired" else -1)
