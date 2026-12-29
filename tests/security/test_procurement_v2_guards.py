@@ -90,6 +90,7 @@ def test_management_accounts(client, name):
         "service:support",
     ],
 )
+@pytest.mark.usefixtures("account_database")
 def test_single_feature_and_revocation(client, feature):
     created = client.post(
         "/api/v1/admin/accounts",

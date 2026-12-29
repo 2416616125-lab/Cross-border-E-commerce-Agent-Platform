@@ -78,9 +78,11 @@ from jun_commerce.domain.shared.accounts import (
     Account,
     AccountAlreadyExistsError,
     AccountNotFoundError,
+    AccountStorageError,
     AccountType,
     AuthenticationError,
     FeatureCode,
+    LoginThrottledError,
     derive_service_role,
     derive_supply_chain_role,
     require_account_type,
@@ -127,6 +129,7 @@ from .deps import (
     SupplyScenario,
     build_default_container,
     build_workbench_container,
+    runtime_accounts,
     stage_listener,
 )
 from .operations import POLICIES as OPERATIONS_POLICIES
@@ -185,6 +188,8 @@ _ROUTE_POLICIES = {
     **OPERATIONS_POLICIES,
     ("POST", "/api/v1/auth/login"): "public",
     ("POST", "/api/v1/auth/logout"): "auth",
+    ("POST", "/api/v1/auth/change-password"): "auth",
+    ("POST", "/api/v1/admin/accounts/{account_id}/password"): "admin",
     ("GET", "/api/v1/auth/me"): "auth",
     ("GET", "/api/v1/admin/accounts"): "admin",
     ("POST", "/api/v1/admin/accounts"): "admin",
@@ -536,6 +541,17 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
+    configured_service = bool(c.settings.service_api_key) or (
+        container is not None
+        and (
+            c.settings.erp_mode != "stub"
+            or c.settings.llm_provider != "stub"
+            or c.settings.research_data_mode != "golden"
+            or c.settings.service_knowledge_mode != "golden"
+        )
+    )
+    if not research_from_env:
+        c.bind_accounts(runtime_accounts("service" if configured_service else "embedded"))
     demo_store = c.service_compliance_service.knowledge_store if container is None else None
     inquiry_cache: tuple[ServiceComplianceService, ServiceComplianceGraphRunner] | None = None
     inquiry_lock = Lock()
@@ -554,11 +570,13 @@ def create_app(
         previous, previous_store = c, demo_store
         offline_purchases = purchases
         offline_operations_db = operations_db
+        accounts = runtime_accounts("workbench")
         c = build_workbench_container(
             get_settings(),
             knowledge_max_concurrent=knowledge_max_concurrent,
             knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
         )
+        c.bind_accounts(accounts)
         server.state.container = c
         purchases = plan_service(c, workbench=True)
         operations_db = journal(workbench=True)
@@ -606,6 +624,13 @@ def create_app(
     ) -> None:
         path: str = request.scope["route"].path
         policy, body = rule
+        if research_from_env:
+            # An ASGI host that skipped startup must not expose the placeholder services.
+            _ = c.account_service
+        if configured_service and (
+            "authorization" in request.headers or path == "/api/v1/auth/login"
+        ):
+            raise AuthenticationError
         if policy == "public":
             return
         if research_from_env and (
@@ -665,6 +690,18 @@ def create_app(
     bind_purchase_plans(api, lambda: purchases)
     bind_operations(api, lambda: c, lambda: operations_db)
 
+    @api.exception_handler(AccountStorageError)
+    async def unavailable(request: Request, exc: AccountStorageError) -> JSONResponse:
+        return JSONResponse({"detail": "Account storage unavailable"}, 503)
+
+    @api.exception_handler(LoginThrottledError)
+    async def throttled(request: Request, exc: LoginThrottledError) -> JSONResponse:
+        return JSONResponse(
+            {"detail": "Too many requests"},
+            429,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
+
     @api.exception_handler(AuthenticationError)
     async def unauthorized(request: Request, exc: AuthenticationError) -> JSONResponse:
         return JSONResponse({"detail": "Unauthorized"}, 401)
@@ -681,6 +718,26 @@ def create_app(
     def login(body: s.LoginRequest) -> s.LoginResponse:
         token, account = c.account_service.login(body.username, body.password.get_secret_value())
         return s.LoginResponse(access_token=token, account=s.AccountSummary.model_validate(account))
+
+    @api.post("/api/v1/auth/change-password")
+    def change_password(request: Request, body: s.ChangePassword) -> dict[str, bool]:
+        c.account_service.change_password(
+            _actor(request),
+            body.current_password.get_secret_value(),
+            body.new_password.get_secret_value(),
+            token=_bearer(request),
+        )
+        return {"ok": True}
+
+    @api.post("/api/v1/admin/accounts/{account_id}/password")
+    def reset_password(request: Request, account_id: str, body: s.ResetPassword) -> dict[str, bool]:
+        c.account_service.reset_password(
+            _actor(request),
+            account_id,
+            body.new_password.get_secret_value(),
+            token=_bearer(request),
+        )
+        return {"ok": True}
 
     @api.post("/api/v1/auth/logout")
     def logout(request: Request) -> dict[str, bool]:
@@ -710,20 +767,27 @@ def create_app(
             body.password.get_secret_value(),
             body.granted_features,
             body.approver_roles,
+            token=_bearer(request),
         )
         return s.AccountSummary.model_validate(account)
 
     @api.post("/api/v1/admin/accounts/{account_id}/features")
     def features(request: Request, account_id: str, body: s.FeatureAssignment) -> s.AccountSummary:
         account = c.account_service.assign_features(
-            _actor(request), account_id, body.granted_features, body.approver_roles
+            _actor(request),
+            account_id,
+            body.granted_features,
+            body.approver_roles,
+            token=_bearer(request),
         )
         return s.AccountSummary.model_validate(account)
 
     @api.post("/api/v1/admin/accounts/{account_id}/status")
     def status(request: Request, account_id: str, body: s.AccountStatus) -> s.AccountSummary:
         return s.AccountSummary.model_validate(
-            c.account_service.set_account_active(_actor(request), account_id, body.is_active)
+            c.account_service.set_account_active(
+                _actor(request), account_id, body.is_active, token=_bearer(request)
+            )
         )
 
     @api.get("/api/v1/maintainer/overview")
@@ -762,6 +826,7 @@ def create_app(
         return s.HealthResponse(
             settings=c.settings.safe_summary()
             | {
+                "database_configured": True,
                 "llm_enabled": c.settings.llm_provider != "stub",
                 "research_controls": True,
                 "paid_search_available": bool(

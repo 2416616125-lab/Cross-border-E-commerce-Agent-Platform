@@ -192,3 +192,14 @@ def test_trends_proxy_invalid(proxy):
     with pytest.raises(ValidationError, match="http://") as error:
         Settings(trends_proxy=proxy)
     assert "private-marker" not in str(error.value)
+
+
+def test_bootstrap_settings_do_not_appear_in_summary(monkeypatch):
+    monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "synthetic-marker")
+    monkeypatch.setenv("MAINTAINER_INITIAL_PASSWORD", "synthetic-other")
+    monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
+    settings = get_settings()
+    assert not settings.seed_demo_accounts
+    assert isinstance(settings.admin_initial_password, SecretStr)
+    assert isinstance(settings.maintainer_initial_password, SecretStr)
+    assert "synthetic-" not in str(settings.safe_summary()) + repr(settings)

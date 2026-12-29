@@ -52,6 +52,18 @@
 uv sync
 ```
 
+工作台 API、内嵌 API、两种 `serve` 模式和 `init-db` 都需要 PostgreSQL 16 与 pgvector。在本机启动数据库，等健康检查通过后，通过进程环境或本地 `.env` 设置 `DATABASE_URL`。使用与 Compose 一致的用户名、密码、端口和数据库名。不要将带密码的连接串放到命令行、日志或版本库中。
+
+```sh
+docker compose up -d --wait postgres
+uv run jun-commerce init-db
+uv run python scripts/smoke_stack.py --check-database
+```
+
+自检脚本从进程环境读取连接串。仅使用本地配置文件时可运行 `uv run --env-file .env python scripts/smoke_stack.py --check-database`。初始化按顺序执行 001、002 迁移，并补齐缺失的账号。重复执行会保留已有密码、权限和停用状态。服务启动时也会检查迁移。缺少连接串、连接失败或初始化失败时，服务拒绝启动。
+
+本地演示默认启用 `SEED_DEMO_ACCOUNTS=true`，包含下表中的管理员、维护员和业务账号。首次初始化可用 `ADMIN_INITIAL_PASSWORD` 和 `MAINTAINER_INITIAL_PASSWORD` 分别指定初始口令。正式环境应使用全新数据库、关闭演示账号初始化并设置这两个独立的强口令。关闭种子导入不会停用已存在的账号，更换环境变量也不会重置已有口令。配置客服入口 `uv run jun-commerce serve --service-from-env` 另需 `SERVICE_API_KEY`，该入口不导入演示账号，也不接受工作台会话。
+
 ### 2. 在线联调（FastAPI + Streamlit）
 
 在本地 `.env` 或 API 进程环境中设置 `LLM_PROVIDER=deepseek` 和 `DEEPSEEK_API_KEY`。如需使用 OpenAI，设置 `LLM_PROVIDER=openai` 和 `OPENAI_API_KEY`。密钥仅供 API 使用。模型调用和在线采集可能分别产生费用。
@@ -92,7 +104,7 @@ PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" uv run streamlit run src/jun_co
 
 ### 3. 离线验收（显式开启）
 
-先停止占用 `8501` 的在线工作台，并确保未设置 `JUN_COMMERCE_WEB_API_URL`。[离线配置](config/web-offline.env) 将 `JUN_COMMERCE_WEB_MODE` 设为 `offline`，使用进程内金样，无需启动独立 API。
+先停止占用 `8501` 的在线工作台，并确保未设置 `JUN_COMMERCE_WEB_API_URL`。[离线配置](config/web-offline.env) 将 `JUN_COMMERCE_WEB_MODE` 设为 `offline`，使用进程内金样，无需启动独立 API。账号与会话仍使用 PostgreSQL，请保持数据库可用。
 
 ```sh
 PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" uv run --env-file config/web-offline.env streamlit run src/jun_commerce/interfaces/web/app.py --server.address 127.0.0.1 --server.port 8501
@@ -108,6 +120,12 @@ PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" uv run --env-file config/web-of
 | 经营负责人 | `owner_demo` | `owner_demo-demo` | 只读经营概览，可核对订单、回款、投放和任务依据 |
 
 > 以上账号仅供本地演示，请勿在生产环境使用这些凭据。
+
+#### 密码与会话
+
+在侧栏选择「修改密码」，输入当前密码和两遍新密码。新密码为 8 至 1024 个字符，不能全为空白或与原密码相同。改密后仅保留当前会话。管理员可在「账号启停」选择业务账号，核对目标后重置密码。重置会撤销该账号的全部会话并解除登录锁定，保留原有授权和启停状态。工作台与内嵌 API 共用账号，分别校验会话来源。
+
+登录和改密时的当前密码校验共用失败计数。任意连续 15 分钟内，同一用户名第 5 次失败会触发 15 分钟锁定。锁定期间接口返回 HTTP 429，并通过 `Retry-After` 提示剩余秒数。成功登录后计数清零。密码操作与会话撤销、审计在同一事务中完成。
 
 #### 工作台使用
 
@@ -244,7 +262,7 @@ docker compose --profile app ps
 
 脚本只收集 Git 已跟踪且未被忽略的文件。新增运行时文件须先用 `git add` 纳入跟踪，再构建镜像。脚本仅收集构建元数据、校验脚本、应用源码、工作台封面与样式、金样 JSON 与迁移 SQL，跳过符号链接，并生成 SHA-256 清单。构建阶段在安装依赖前核对整个上下文。清单只能检测文件变化，请保管好构建目录，勿直接使用工作区构建。每次更改源码后重新生成上下文。脚本拒绝覆盖非空目录，重复构建时可将 `DOCKER_BUILD_CONTEXT` 导出为仓库外的新目录，并将同一路径传给 `--output`。凭据仅通过环境变量提供，勿写入构建目录或命令行参数。
 
-应用配置默认启用在线调研，工作台与 API 共享容器网络，通过回环地址通信。所有宿主机端口仅绑定到 `127.0.0.1`。默认端口为 PostgreSQL `5432`、API `8000`、工作台 `8501`，可分别通过 `POSTGRES_PORT`、`API_PORT`、`WEB_PORT` 调整。首次初始化空数据卷时自动执行 `migrations/` 中的 SQL。已有卷不会自动重跑初始化脚本。API 等待数据库健康，工作台等待 API 健康。
+应用配置默认启用在线调研，工作台与 API 共享容器网络，通过回环地址通信。所有宿主机端口仅绑定到 `127.0.0.1`。默认端口为 PostgreSQL `5432`、API `8000`、工作台 `8501`，可分别通过 `POSTGRES_PORT`、`API_PORT`、`WEB_PORT` 调整。首次初始化空数据卷时自动执行 `migrations/` 中的 SQL。已有卷由应用启动时按迁移记录补齐缺失的版本。API 等待数据库健康，工作台等待 API 健康。
 
 ## 部署前检查
 
@@ -256,13 +274,15 @@ docker compose --profile app ps
 
 ## 真实 PostgreSQL 与 pgvector 集成测试
 
-仅将 `DATABASE_URL` 指向独立测试库。使用与 Compose 一致的用户、密码、数据库名和宿主机端口。未设置或为空时整组跳过。
+仅将 `DATABASE_URL` 指向独立测试库。测试用户需有创建临时 schema 和启用 vector 扩展的权限。仅运行单元测试时可省略数据库，执行 `uv run pytest tests/unit`。
 
 ```sh
-uv run pytest tests/integration/test_pgvector_live.py -v
+uv run jun-commerce init-db
+uv run pytest tests/integration/test_pgvector_live.py tests/integration/test_accounts_postgres_live.py -v
+uv run python scripts/smoke_stack.py --check-database
 ```
 
-测试会执行 `migrations/001_init_schema.sql`，保留扩展、表和索引。测试数据在事务结束时回滚。覆盖 BR-007、双路召回与 RRF、截断前规则冲突、只读事务拒写，以及草稿、采购单、动作账本与退货记录的存取。
+账号测试在独立 schema 中验证多连接并发、重启、登录限流、改密、撤销、审计和失败回滚。向量测试保留扩展、表和索引，测试数据在事务结束时回滚。覆盖 BR-007、双路召回与 RRF、截断前规则冲突、只读事务拒写，以及草稿、采购单、动作账本与退货记录的存取。
 
 ---
 
@@ -301,7 +321,7 @@ uv run python scripts/smoke_stack.py --api-url http://127.0.0.1:8000 \
 
 ## CI 质量门禁
 
-默认离线任务不设置 `DATABASE_URL`，按顺序执行以下四项。真实数据库任务单独启动 `pgvector/pgvector:pg16`，等待健康检查通过后设置测试库连接串，执行上述集成测试。
+CI 先独立运行静态检查与无库单元测试，再启动 PostgreSQL 进行完整回归、实库集成测试与只读自检。本地执行完整门禁前，请先在进程环境中将 `DATABASE_URL` 指向独立测试库。
 
 ```sh
 uv run ruff check .

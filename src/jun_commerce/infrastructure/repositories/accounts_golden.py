@@ -1,4 +1,4 @@
-"""Offline golden mode only. Each synthetic demo password is its username plus '-demo'."""
+"""Demo accounts for initial bootstrap and offline unit tests."""
 
 import json
 from datetime import UTC, datetime
@@ -16,10 +16,10 @@ def _demo_hash(username: str) -> str:
     return ScryptPasswordHasher().hash(username + "-demo")
 
 
-def load_golden_accounts() -> InMemoryAccountRepository:
+def golden_accounts() -> tuple[Account, ...]:
     path = Path(__file__).resolve().parents[4] / "data/golden/accounts.json"
     created = datetime(2026, 1, 1, tzinfo=UTC)
-    return InMemoryAccountRepository(
+    return tuple(
         Account(
             account_id=row["username"],
             username=row["username"],
@@ -34,3 +34,7 @@ def load_golden_accounts() -> InMemoryAccountRepository:
         )
         for row in json.loads(path.read_text(encoding="utf-8"))
     )
+
+
+def load_golden_accounts() -> InMemoryAccountRepository:
+    return InMemoryAccountRepository(golden_accounts())

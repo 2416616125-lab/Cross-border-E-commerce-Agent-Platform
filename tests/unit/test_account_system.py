@@ -16,6 +16,7 @@ from jun_commerce.domain.shared.accounts import (
 from jun_commerce.domain.shared.control_plane import PermissionDenied, RBACGuard, Role
 from jun_commerce.infrastructure.repositories.accounts_golden import load_golden_accounts
 from jun_commerce.infrastructure.repositories.accounts_memory import (
+    InMemoryAccountWork,
     InMemorySessionRepository,
     ScryptPasswordHasher,
 )
@@ -37,8 +38,7 @@ def test_session_digest_expiry_and_logout() -> None:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     sessions = InMemorySessionRepository()
     service = AccountService(
-        load_golden_accounts(),
-        sessions,
+        InMemoryAccountWork(load_golden_accounts(), sessions),
         ScryptPasswordHasher(),
         clock=lambda: now,
         session_ttl=timedelta(seconds=10),
@@ -58,7 +58,9 @@ def test_session_digest_expiry_and_logout() -> None:
 
 def test_grants_and_role_boundaries() -> None:
     repo = load_golden_accounts()
-    service = AccountService(repo, InMemorySessionRepository(), ScryptPasswordHasher())
+    service = AccountService(
+        InMemoryAccountWork(repo, InMemorySessionRepository()), ScryptPasswordHasher()
+    )
     admin = repo.get("admin")
     buyer = repo.get("buyer_demo")
     assert not has_feature(admin, FeatureCode.PROFIT_RECONCILE)

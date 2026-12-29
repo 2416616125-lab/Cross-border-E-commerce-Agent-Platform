@@ -25,6 +25,8 @@ _ACTIONS = {
     "assign_features": "更新权限",
     "enable": "启用账号",
     "disable": "停用账号",
+    "change_password": "修改密码",
+    "reset_password": "重置密码",
 }
 _GRANT_GROUPS = {**PAGES, "管理分析": {"management:view"}}
 _OPTIONS = [code for codes in _GRANT_GROUPS.values() for code in sorted(codes)]
@@ -327,3 +329,33 @@ def _status(client: WorkbenchApiClient, business: dict[str, Account]) -> None:
         ):
             client.admin_set_account_status(target["account_id"], not target["is_active"])
             _changed("已更新业务账号状态。", target["username"])
+
+    with panel("password_reset", "重置业务账号密码", "重置后该账号的全部会话将失效，启停状态不变"):
+        identifier = target["account_id"]
+        st.write("当前账号", target["username"])
+        with st.form(
+            "reset-" + identifier, clear_on_submit=True, border=False, enter_to_submit=False
+        ):
+            password = st.text_input(
+                "新密码",
+                type="password",
+                autocomplete="new-password",
+                key="reset-new-" + identifier,
+            )
+            confirm = st.text_input(
+                "确认新密码",
+                type="password",
+                autocomplete="new-password",
+                key="reset-confirm-" + identifier,
+            )
+            approved = st.checkbox("我已核对账号并确认重置密码", key="reset-ok-" + identifier)
+            if st.form_submit_button("重置密码"):
+                if not approved:
+                    st.warning("请先核对账号并确认重置。")
+                elif password != confirm:
+                    st.warning("两次输入的新密码不一致。")
+                elif not password.strip() or not 8 <= len(password) <= 1024:
+                    st.warning("新密码需为 8 至 1024 个字符。")
+                else:
+                    client.admin_reset_password(identifier, password)
+                    _changed("已重置密码并撤销该账号的全部会话。", target["username"])

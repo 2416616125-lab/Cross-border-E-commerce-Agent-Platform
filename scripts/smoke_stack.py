@@ -13,6 +13,10 @@ from jun_commerce.interfaces.web.api_client import validate_remote_base_url
 
 TABLES = {
     "knowledge_rules",
+    "accounts",
+    "account_sessions",
+    "account_audit_entries",
+    "account_login_attempts",
     "supply_chain_drafts",
     "purchase_orders",
     "control_plane_ledger",

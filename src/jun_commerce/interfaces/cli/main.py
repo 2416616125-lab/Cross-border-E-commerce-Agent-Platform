@@ -14,9 +14,10 @@ from rich.table import Table
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.config import get_settings
 from jun_commerce.domain.product_research.models import ProfitBreakdown
+from jun_commerce.domain.shared.accounts import AccountStorageError
 from jun_commerce.domain.shared.tools import build_default_tool_registry
 from jun_commerce.infrastructure.scrapers.http_scrapers import research_request
-from jun_commerce.interfaces.api.deps import build_default_container
+from jun_commerce.interfaces.api.deps import build_default_container, runtime_accounts
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, golden_service_key
 
 app = typer.Typer(
@@ -144,6 +145,9 @@ def _offline() -> Iterator[WorkbenchApiClient]:
     try:
         with WorkbenchApiClient() as client:
             yield client
+    except AccountStorageError:
+        console.print("PostgreSQL 不可用，请检查 DATABASE_URL。")
+        raise typer.Exit(1) from None
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 403:
             console.print("无权限，请检查访问凭据。")
@@ -238,6 +242,21 @@ def service(query: str, api_key: Option = None) -> None:
     )
 
 
+def _prepare_database(service_only: bool = False) -> None:
+    try:
+        runtime_accounts("service" if service_only else "workbench")
+    except AccountStorageError:
+        console.print("PostgreSQL 初始化失败，请检查 DATABASE_URL、迁移和初始账号配置。")
+        raise typer.Exit(1) from None
+
+
+@app.command()
+def init_db() -> None:
+    """应用数据库迁移并初始化缺失的账号。"""
+    _prepare_database()
+    console.print("PostgreSQL 初始化完成。")
+
+
 @app.command()
 def serve(
     host: str = "127.0.0.1",
@@ -247,6 +266,7 @@ def serve(
         typer.Option("--service-from-env", help="仅客服模块使用环境配置，需要 SERVICE_API_KEY"),
     ] = False,
 ) -> None:
+    _prepare_database(service_from_env)
     if service_from_env:
         uvicorn.run(
             "jun_commerce.interfaces.api.app:create_service_app", factory=True, host=host, port=port

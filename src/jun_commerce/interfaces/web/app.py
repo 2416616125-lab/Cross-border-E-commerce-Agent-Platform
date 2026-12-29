@@ -97,6 +97,44 @@ def _expire_session() -> None:
         st.session_state["expired"] = True
 
 
+def _rate_limit(exc: httpx.HTTPStatusError) -> None:
+    wait = exc.response.headers.get("Retry-After")
+    st.error(f"尝试次数过多，请在 {wait} 秒后重试。" if wait else "尝试次数过多，请稍后重试。")
+
+
+@st.dialog("修改密码")
+def _password_dialog(client: WorkbenchApiClient) -> None:
+    st.caption("修改后，此账号在其他设备上的会话将失效。")
+    with st.form("change_password", clear_on_submit=True, border=False, enter_to_submit=False):
+        current = st.text_input("当前密码", type="password", autocomplete="current-password")
+        new = st.text_input(
+            "新密码",
+            type="password",
+            autocomplete="new-password",
+            help="8 至 1024 个字符，不能与当前密码相同。",
+        )
+        confirm = st.text_input("确认新密码", type="password", autocomplete="new-password")
+        if st.form_submit_button("保存新密码", type="primary"):
+            if not current or not new.strip() or not 8 <= len(new) <= 1024 or new == current:
+                st.error("请填写当前密码，并设置 8 至 1024 个字符的不同新密码。")
+            elif new != confirm:
+                st.error("两次输入的新密码不一致。")
+            else:
+                try:
+                    client.change_password(current, new)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 429:
+                        _rate_limit(exc)
+                    elif exc.response.status_code == 401:
+                        st.error("当前密码不正确或会话已过期。")
+                    else:
+                        st.error("密码未修改，请检查输入或稍后重试。")
+                except (httpx.RequestError, ValueError):
+                    st.error("无法确认修改结果，请重新登录核实。")
+                else:
+                    st.success("密码已修改，其他会话已退出。")
+
+
 def _login(endpoint: str | None) -> None:
     login_cover()
     st.title("账号登录", anchor=False)
@@ -136,6 +174,13 @@ def _login(endpoint: str | None) -> None:
                 return
             try:
                 client.login(username, password)
+            except httpx.HTTPStatusError as exc:
+                client.clear_token()
+                if exc.response.status_code == 429:
+                    _rate_limit(exc)
+                else:
+                    st.error("登录失败，请检查用户名和密码，或稍后重试。")
+                return
             except httpx.RequestError:
                 client.clear_token()
                 st.error("暂时无法连接登录服务，请稍后重试。")
@@ -176,6 +221,8 @@ def _workbench(client: WorkbenchApiClient) -> None:
             # logout() has already cleared the local credential.
             st.session_state["expired"] = True
         st.rerun()
+    if st.sidebar.button("修改密码", icon=":material/key:", key="jc_password"):
+        _password_dialog(client)
     page = navigation(
         pages,
         username=name,

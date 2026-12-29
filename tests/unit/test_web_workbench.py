@@ -534,3 +534,21 @@ def test_procurement_v2_page(grant):
         view_supply.supply(MagicMock(), grants)
         assert planning.called == visible
         assert stock.called == (grant == "supply_chain:view")
+
+
+def test_retry_after_preserved_without_sending_secrets_to_errors():
+    def transport(request):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "42", "X-Private": "private-marker"},
+            json={"detail": "private-marker"},
+        )
+
+    with WorkbenchApiClient(
+        "https://demo.invalid", transport=httpx.MockTransport(transport)
+    ) as api:
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            api.login("demo", "private-marker")
+        assert exc.value.response.headers["Retry-After"] == "42"
+        assert not exc.value.request.content and not exc.value.response.content
+        assert "X-Private" not in exc.value.response.headers and api.bearer_token is None

@@ -2468,6 +2468,7 @@ def test_business_id_and_contact_are_distinct_in_inquiry(client, headers, prefix
     )
 
 
+@pytest.mark.usefixtures("account_database")
 def test_live_bearer_grants_and_logout(client: TestClient) -> None:
     def login(name: str) -> dict[str, str]:
         response = client.post(

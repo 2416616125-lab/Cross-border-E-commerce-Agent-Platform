@@ -1,6 +1,8 @@
+import typing
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
+from math import ceil
 from typing import Protocol
 
 from .control_plane import _APPROVERS, ApprovalSnapshot, PermissionDenied, Role
@@ -32,6 +34,14 @@ class AuthenticationError(AccountError): ...
 
 
 class InvalidCredentialsError(AuthenticationError): ...
+
+
+class AccountStorageError(AccountError): ...
+
+
+class LoginThrottledError(AuthenticationError):
+    def __init__(self, seconds: int):
+        self.retry_after_seconds = seconds
 
 
 class AccountDisabledError(AuthenticationError): ...
@@ -106,7 +116,47 @@ class SessionRepositoryPort(Protocol):
     def save(self, session: AccountSession) -> None: ...
     def get(self, token_hash: str) -> AccountSession | None: ...
     def revoke(self, token_hash: str) -> None: ...
-    def revoke_all(self, account_id: str) -> None: ...
+    def revoke_all(self, account_id: str, *, keep: str | None = None) -> None: ...
+
+
+_WINDOW = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class LoginAttempts:
+    failures: tuple[datetime, ...] = ()
+    locked_until: datetime | None = None
+
+    def retry_after(self, now: datetime) -> int:
+        if self.locked_until and self.locked_until > now:
+            return ceil((self.locked_until - now).total_seconds())
+        return 0
+
+    def failed(self, now: datetime) -> "LoginAttempts":
+        recent = tuple(t for t in self.failures if t > now - _WINDOW) + (now,)
+        return LoginAttempts(recent, now + _WINDOW if len(recent) >= 5 else None)
+
+
+class LoginAttemptsPort(Protocol):
+    def load(self, key: str) -> LoginAttempts: ...
+    def record(self, key: str, state: LoginAttempts) -> None: ...
+    def clear(self, key: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class AccountWork:
+    accounts: AccountRepositoryPort
+    sessions: SessionRepositoryPort
+    attempts: LoginAttemptsPort
+
+
+class AccountUnitOfWork(Protocol):
+    def transaction(self, *, write: bool = True) -> typing.ContextManager[AccountWork]: ...
+
+
+def validate_new_password(password: str) -> None:
+    if not 8 <= len(password) <= 1024 or not password.strip():
+        raise ValueError("Invalid password")
 
 
 def has_feature(account: Account, feature: FeatureCode) -> bool:
