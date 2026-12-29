@@ -19,6 +19,7 @@ from jun_commerce.interfaces.web.presentation import (
     ADS,
     PROFIT,
     active_section,
+    copy_field,
     download,
     grid,
     numbers,
@@ -121,7 +122,9 @@ def _manual_bridge(client: WorkbenchApiClient) -> Bridge | None:
 def _show_order(bridge: Bridge, *, manual: bool = False) -> None:
     suffix = "_preview" if manual else ""
     with panel("order" + suffix):
-        st.text(f"订单 {bridge['order_no']}　 /　 SKU {bridge.get('sku_key', '未提供')}")
+        with st.container(horizontal=True, vertical_alignment="center"):
+            copy_field("订单号", bridge["order_no"])
+            st.text(f"SKU {bridge.get('sku_key', '未提供')}")
         st.caption(
             f"币种 {bridge['currency']}　 /　 "
             f"口径版本 {bridge['caliber_version']}　 /　 "
@@ -130,10 +133,17 @@ def _show_order(bridge: Bridge, *, manual: bool = False) -> None:
         profit = bridge["contribution_profit"]
         costs = Decimal(bridge["net_sales"]) - Decimal(profit) if profit is not None else None
         with st.container(key="bridge_kpis" + suffix, horizontal=True):
-            st.metric("净销售", bridge["net_sales"])
-            st.html(numbers([("成本与扣费", f"{costs:,.2f}" if costs is not None else None)]))
-            st.metric("贡献利润", profit or "N/A")
-            st.metric("贡献率", bridge["contribution_rate_display"] or "N/A")
+            st.html(
+                numbers(
+                    [
+                        ("净销售", bridge["net_sales"]),
+                        ("成本与扣费", f"{costs:,.2f}" if costs is not None else None),
+                        ("贡献利润", profit if profit is not None else "N/A"),
+                        ("贡献率", bridge["contribution_rate_display"] or "N/A"),
+                    ],
+                    accent=2,
+                )
+            )
         if fx := bridge.get("fx_metadata"):
             source = fx["fx_source"]
             if source == "historical":
