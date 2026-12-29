@@ -4,6 +4,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
+from uuid import RFC_4122, UUID, uuid4
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -36,9 +37,13 @@ def _open_rows(page):
     return [b.key.removeprefix("rs_open_") for b in page.button if b.label == "查看详情"]
 
 
+def _record_id(index: int) -> str:
+    return f"{index:012x}40008000{index:012x}"
+
+
 def _snapshot(index, market="US"):
     return Snapshot(
-        record_id=f"record-{index:03d}",
+        record_id=_record_id(index),
         query="smart desk lamp",
         created=datetime(2026, 1, 15, 12, 30),
         stream=True,
@@ -60,10 +65,74 @@ def _snapshot(index, market="US"):
     )
 
 
+@pytest.mark.parametrize(
+    "record_id",
+    [
+        "4155550123",
+        "00000000000010008000000000000000",
+        _record_id(10).upper(),
+        "record-001",
+        "0000000000004000c000000000000000",
+        str(UUID(hex=_record_id(1))),
+        "g" * 32,
+    ],
+)
+def test_invalid_record_id_never_reaches_sqlite(tmp_path, record_id):
+    archive = ResearchHistory(tmp_path, "me")
+    item = _snapshot(1).model_copy(update={"record_id": record_id})
+    with pytest.raises(ValueError):
+        archive.save(item, "完整调研", "调研完成")
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (0,)
+
+
+def test_uuid4_history_reopens_and_merges_before_pagination(tmp_path):
+    archive = ResearchHistory(tmp_path, "me")
+    ids = [uuid4().hex for _ in range(2)]
+    for i, record_id in enumerate(ids):
+        item = _snapshot(i).model_copy(update={"record_id": record_id})
+        archive.save(item, "完整调研", "调研完成")
+
+    reopened = ResearchHistory(tmp_path, "me")
+    live = reopened.records("", "")[0].model_copy(update={"status": "进行中"})
+    pages = [reopened.search("", "", number=n, page_size=1, current=[live]) for n in (1, 2)]
+    assert all(p.total == p.pages == 2 for p in pages)
+    assert [p.rows[0].record_id for p in pages] == sorted(ids, reverse=True)
+    assert pages[0].rows[0].status == "进行中"
+    for record_id in ids:
+        assert reopened.read(record_id).record_id == record_id
+
+
+def test_legacy_stream_id_is_readable_but_cannot_be_resaved(tmp_path):
+    archive = ResearchHistory(tmp_path, "me")
+    item = _snapshot(1).model_copy(update={"record_id": "record-001"})
+    with archive._connect() as db:
+        db.execute(
+            "INSERT INTO research_v1 VALUES (?,?,?,?,?,?,?,?)",
+            (
+                archive.owner,
+                item.record_id,
+                item.created.isoformat(),
+                item.query,
+                "完整调研",
+                "调研完成",
+                item.market,
+                item.model_dump_json(),
+            ),
+        )
+    assert archive.search("", "").rows[0].record_id == item.record_id
+    restored = archive.read(item.record_id)
+    assert restored.record_id == item.record_id
+    with pytest.raises(ValueError):
+        archive.save(restored, "完整调研", "调研完成")
+
+
 def test_page_orders_ties_filters_and_merges_unsaved_records_before_slicing(tmp_path):
     archive = ResearchHistory(tmp_path, "me")
     peer = ResearchHistory(tmp_path, "other")
     for i in range(23):
+        parsed = UUID(hex=_record_id(i))
+        assert parsed.version == 4 and parsed.variant == RFC_4122
         archive.save(_snapshot(i), "完整调研", "调研完成")
     peer.save(_snapshot(99), "完整调研", "调研完成")
     archive.save(_snapshot(98, "UK"), "完整调研", "调研完成")
@@ -71,7 +140,7 @@ def test_page_orders_ties_filters_and_merges_unsaved_records_before_slicing(tmp_
         archive.save(_snapshot(97), "选品问答", "调研完成")
     current = [
         Record(
-            record_id=f"record-{i:03d}",
+            record_id=_record_id(i),
             query=_snapshot(i).query,
             created=_snapshot(i).created,
             market="US",
@@ -86,7 +155,7 @@ def test_page_orders_ties_filters_and_merges_unsaved_records_before_slicing(tmp_
     assert all(p.total == 24 and p.pages == 3 for p in pages)
     assert pages[2].number == 3 and len(pages[2].rows) == 4
     assert [r.record_id for p in pages for r in p.rows] == [
-        f"record-{i:03d}" for i in reversed(range(24))
+        _record_id(i) for i in reversed(range(24))
     ]
     assert pages[0].rows[1].status == "进行中"
     assert archive.search("", "", "UK").total == 1
@@ -101,15 +170,15 @@ def test_history_page_query_back_jump_and_reset_never_start_research(monkeypatch
         archive.save(_snapshot(i, "UK" if i == 25 else "US"), "完整调研", "调研完成")
     with patch.object(view_research._ResearchSession, "start") as start:
         page.sidebar.radio[1].set_value("调研记录与报告").run()
-        assert len(_open_rows(page)) == 10 and _open_rows(page)[0] == "record-025"
+        assert len(_open_rows(page)) == 10 and _open_rows(page)[0] == _record_id(25)
         page.text_input(key="rs_find_keyword").input("desk")
         page.selectbox(key="rs_find_kind").select("完整调研")
         page.selectbox(key="rs_find_market").select("US")
         _click(page, "查询")
-        assert _open_rows(page)[0] == "record-024"
+        assert _open_rows(page)[0] == _record_id(24)
         _click(page, "下一页")
-        assert _open_rows(page)[0] == "record-014"
-        page.button(key="rs_open_record-012").click().run()
+        assert _open_rows(page)[0] == _record_id(14)
+        page.button(key=f"rs_open_{_record_id(12)}").click().run()
         assert not page.exception and not _open_rows(page)
         page.segmented_control[0].set_value("报告原文").run()
         assert any(
@@ -118,13 +187,13 @@ def test_history_page_query_back_jump_and_reset_never_start_research(monkeypatch
         _click(page, "返回列表")
         assert page.text_input(key="rs_find_keyword").value == "desk"
         assert page.selectbox(key="rs_find_market").value == "US"
-        assert _open_rows(page)[0] == "record-014"
+        assert _open_rows(page)[0] == _record_id(14)
         page.number_input(key="rs_jump").set_value(3).run()
-        assert len(_open_rows(page)) == 5 and _open_rows(page)[-1] == "record-000"
+        assert len(_open_rows(page)) == 5 and _open_rows(page)[-1] == _record_id(0)
         _click(page, "上一页")
-        assert _open_rows(page)[0] == "record-014"
+        assert _open_rows(page)[0] == _record_id(14)
         _click(page, "重置")
-        assert _open_rows(page)[0] == "record-025"
+        assert _open_rows(page)[0] == _record_id(25)
         assert page.number_input(key="rs_jump").value == 1
         _click(page, "查看详情")
         page.sidebar.button(key="jc_home").click().run()
@@ -535,7 +604,7 @@ def test_fallback_json_export_uses_projected_stages(tmp_path):
         },
     )
     archive.save(_snapshot(1).model_copy(update={"events": events}), "完整调研", "提前停止")
-    task = view_research._Task.restore(archive.read("record-001"))
+    task = view_research._Task.restore(archive.read(_record_id(1)))
     assert task.report.startswith("# " + task.query) and "trend_down" in task.report
     assert task.stages[0]["data"] == {"direction": "down"} and "down" in task.report
     assert "raw-marker" not in task.report

@@ -14,6 +14,7 @@ from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from uuid import RFC_4122, UUID
 
 from pydantic import BaseModel
 
@@ -667,7 +668,23 @@ def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatRespon
     )
 
 
+def _valid_record_id(value: str) -> str:
+    if not isinstance(value, str) or len(value) != 32 or value != value.lower():
+        raise ValueError("记录编号无效。")
+    try:
+        parsed = UUID(hex=value)
+    except ValueError as exc:
+        raise ValueError("记录编号无效。") from exc
+    if parsed.hex != value or parsed.version != 4 or parsed.variant != RFC_4122:
+        raise ValueError("记录编号无效。")
+    return value
+
+
 def project_safe_record(item: Snapshot) -> Snapshot:
+    return _project_record(item, _valid_record_id(item.record_id))
+
+
+def _project_record(item: Snapshot, record_id: str) -> Snapshot:
     """Build a fresh record. Only the full research form supplies a keyword as its query."""
     if item.error:
         raise SessionOnlyError("调研未完成。")
@@ -715,10 +732,8 @@ def project_safe_record(item: Snapshot) -> Snapshot:
         events.append({"event": "complete", "data": completion})
     else:
         raise ValueError("缺少结构化调研结果。")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item.record_id):
-        raise ValueError("无效的记录编号。")
     return Snapshot(
-        record_id=item.record_id,
+        record_id=record_id,
         created=item.created,
         query=title,
         stream=item.stream,
@@ -877,5 +892,5 @@ class ResearchHistory:
         item = Snapshot.model_validate_json(row[0])
         # Older research rows may still contain original copy. Never export it on replay.
         if item.stream or item.estimate is not None or "tool" in item.inputs:
-            return project_safe_record(item)
+            return _project_record(item, item.record_id)
         return item
