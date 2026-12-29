@@ -41,9 +41,6 @@ services:
       ERP_MODE: ${ERP_MODE:-stub}
       RESEARCH_DATA_MODE: http
       RESEARCH_MAX_PAID_REQUESTS: ${RESEARCH_MAX_PAID_REQUESTS:-}
-      JUN_COMMERCE_PROCUREMENT_DB: /home/juncommerce/operations/procurement/plans.sqlite3
-      JUN_COMMERCE_SERVICE_DIR: /home/juncommerce/operations/service
-      JUN_COMMERCE_OPERATIONS_DB: /home/juncommerce/operations/reporting/work.sqlite3
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - operations:/home/juncommerce/operations
@@ -60,14 +57,11 @@ services:
     command: streamlit run src/jun_commerce/interfaces/web/app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
     # Match the native widgets to .streamlit/config.toml without copying local dotfiles.
     environment:
-      JUN_COMMERCE_HISTORY_DIR: /home/juncommerce/research
       STREAMLIT_THEME_BASE: light
       STREAMLIT_THEME_PRIMARY_COLOR: "#1677ff"
       STREAMLIT_THEME_SECONDARY_BACKGROUND_COLOR: "#f4f6fa"
       STREAMLIT_THEME_TEXT_COLOR: "#343d4b"
       STREAMLIT_THEME_BORDER_COLOR: "#e3e7ee"
-    volumes:
-      - research_history:/home/juncommerce/research
     # Share loopback so credentials and online research stay on the local API transport.
     network_mode: "service:api"
     depends_on:
@@ -76,5 +70,4 @@ services:
 
 volumes:
   postgres_data:
-  research_history:
   operations:

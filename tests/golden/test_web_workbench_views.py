@@ -342,6 +342,7 @@ def test_every_task_matches_menu_breadcrumb_search_and_active_controls(monkeypat
 
     monkeypatch.setattr(WorkbenchApiClient, "_request", trace)
     reads = {
+        "调研记录与报告": ["/api/v1/product-research/history/search"],
         "补货计划": ["/api/v1/supply-chain/overview"],
         "采购计划": ["/api/v1/procurement/plans", "/api/v1/procurement/catalog"],
         "采购执行": ["/api/v1/procurement/plans"],
@@ -512,12 +513,12 @@ def test_scenarios_keep_search_aliases_and_restricted_actions_in_scope():
 def test_research_shows_only_current_question_and_clears_it_on_navigation(monkeypatch):
     from unittest.mock import patch
 
-    from jun_commerce.interfaces.web import view_research
+    from jun_commerce.interfaces.web.research_history import ApiResearchHistory
 
     page = _open(monkeypatch, "ops_demo")
     assert not page.chat_input and not page.form
     page.button(key="shortcut-选品问答").click().run()
-    with patch.object(view_research.ResearchHistory, "save") as save:
+    with patch.object(ApiResearchHistory, "save") as save:
         for prompt in ("什么是 FBA？", "ergonomic wireless mouse 市场概览"):
             page.chat_input[0].set_value(prompt).run()
             assert page.session_state["research_session"].task.done.wait(3)

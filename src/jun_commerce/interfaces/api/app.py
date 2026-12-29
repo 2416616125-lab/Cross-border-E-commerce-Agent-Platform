@@ -17,12 +17,14 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import Field
 
 from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
 from jun_commerce.application.procurement_v2_service import UnknownProcurementScenarioError
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.application.profit_reconciliation_service import ReconciliationReport
+from jun_commerce.application.research_history import RecordPage, SessionOnlyError, Snapshot
 from jun_commerce.application.service_cases import (
     Case,
     CaseAction,
@@ -111,6 +113,12 @@ from jun_commerce.domain.supply_chain import (
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
 from jun_commerce.infrastructure.llm import OpenAICompatibleLLMAdapter
+from jun_commerce.infrastructure.repositories.research_history import (
+    InMemoryResearchHistoryStore,
+    ResearchHistoryConflictError,
+    ResearchHistoryStore,
+    build_research_history_store,
+)
 from jun_commerce.infrastructure.repositories.service_cases import service_journal
 from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
@@ -198,6 +206,9 @@ _ROUTE_POLICIES = {
     ("GET", "/api/v1/maintainer/overview"): "maintainer",
     ("GET", "/health"): "public",
     ("GET", "/api/v1/tools"): "public",
+    ("POST", "/api/v1/product-research/history"): "research_history",
+    ("POST", "/api/v1/product-research/history/search"): "research_history",
+    ("GET", "/api/v1/product-research/history/{record_id}"): "research_history",
     ("POST", "/api/v1/product-research/chat"): "product-research",
     ("POST", "/api/v1/product-research/profit"): "product-research",
     ("POST", "/api/v1/product-research/pipeline/stream"): "product-research",
@@ -280,7 +291,7 @@ def _authorize_business(
     c: AppContainer,
     sync_purchases: Callable[[], None],
 ) -> str | None:
-    if policy == "product-research":
+    if policy in {"product-research", "research_history"}:
         require_feature(account, FeatureCode.RESEARCH_USE)
     elif policy == "operations":
         require_account_type(account, AccountType.BUSINESS)
@@ -535,6 +546,20 @@ async def _stream(
         task.cancel()
 
 
+class _SaveHistory(s.RequestModel):
+    snapshot: Snapshot
+    kind: str
+    status: str
+
+
+class _SearchHistory(s.RequestModel):
+    keyword: str = ""
+    kind: str = ""
+    market: str = ""
+    number: int = 1
+    page_size: int | None = Field(default=10, ge=1)
+
+
 def create_app(
     container: AppContainer | None = None,
     *,
@@ -561,6 +586,9 @@ def create_app(
     inquiry_cache: tuple[ServiceComplianceService, ServiceComplianceGraphRunner] | None = None
     inquiry_lock = Lock()
     # The standalone app opens its workbench database only inside the lifespan.
+    history_store: ResearchHistoryStore = (
+        InMemoryResearchHistoryStore() if research_from_env else build_research_history_store()
+    )
     purchases = plan_service(c, use_environment=not research_from_env)
     try:
         operations_db = journal(configured=not research_from_env)
@@ -570,18 +598,20 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(server: FastAPI) -> AsyncIterator[None]:
-        nonlocal c, demo_store, inquiry_cache, purchases, operations_db
+        nonlocal c, demo_store, inquiry_cache, purchases, operations_db, history_store
         if not research_from_env:
             yield
             return
         # Only the standalone workbench reads the environment. Never mutate the
         # offline container, including the graph's cached service and model.
         previous, previous_store = c, demo_store
+        offline_history = history_store
         offline_purchases = purchases
         offline_operations_db = operations_db
         try:
             with ExitStack() as resources:
                 accounts = runtime_accounts("workbench")
+                history_store = build_research_history_store()
                 c = build_workbench_container(
                     get_settings(),
                     knowledge_max_concurrent=knowledge_max_concurrent,
@@ -597,6 +627,7 @@ def create_app(
                 yield
         finally:
             inquiry_cache = None
+            history_store = offline_history
             purchases = offline_purchases
             operations_db = offline_operations_db
             c, demo_store = previous, previous_store
@@ -652,6 +683,11 @@ def create_app(
                 raise AuthenticationError
             if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
                 raise PermissionDenied("Local workbench only")
+        if policy == "research_history":
+            if "x-api-key" in request.headers or "authorization" not in request.headers:
+                raise AuthenticationError
+            if request.query_params:
+                raise HTTPException(422, "Invalid request")
         if policy in {"service_cases", "operations"} and "authorization" not in request.headers:
             raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
@@ -855,6 +891,34 @@ def create_app(
         return s.ToolListResponse(
             tools=registry.list_all() if module is None else registry.list_by_module(module)
         )
+
+    @api.post("/api/v1/product-research/history")
+    def save_history(request: Request, body: _SaveHistory) -> dict[str, bool]:
+        try:
+            history_store.save(_actor(request).account_id, body.snapshot, body.kind, body.status)
+        except SessionOnlyError:
+            raise HTTPException(422, "Invalid research snapshot") from None
+        except ResearchHistoryConflictError:
+            raise HTTPException(409, "Research history conflict") from None
+        return {"saved": True}
+
+    @api.post("/api/v1/product-research/history/search")
+    def search_history(request: Request, body: _SearchHistory) -> RecordPage:
+        return history_store.search(
+            _actor(request).account_id,
+            body.keyword,
+            body.kind,
+            body.market,
+            body.number,
+            body.page_size,
+        )
+
+    @api.get("/api/v1/product-research/history/{record_id}")
+    def read_history(request: Request, record_id: str) -> Snapshot:
+        item = history_store.read(_actor(request).account_id, record_id)
+        if item is None:
+            raise HTTPException(404, "Research history not found")
+        return item
 
     @api.post("/api/v1/product-research/profit")
     def estimate_profit(body: s.ResearchProfitRequest) -> dict[str, object]:

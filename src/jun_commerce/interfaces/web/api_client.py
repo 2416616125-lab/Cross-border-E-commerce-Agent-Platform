@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 from typing_extensions import TypedDict
 
 from jun_commerce.application.purchase_plans import ScreenedCatalog
+from jun_commerce.application.research_history import RecordPage, Snapshot
 from jun_commerce.application.service_cases import (
     Case,
     CaseAction,
@@ -291,6 +292,43 @@ class WorkbenchApiClient:
 
     def list_tools(self, module: str | None = None) -> Catalog:
         return self._request("/api/v1/tools", Catalog, module=module)
+
+    def save_research_history(self, item: Snapshot, kind: str, status: str) -> None:
+        self._request(
+            "/api/v1/product-research/history",
+            Row,
+            {"snapshot": item.model_dump(mode="json"), "kind": kind, "status": status},
+        )
+
+    def search_research_history(
+        self,
+        keyword: str = "",
+        kind: str = "",
+        market: str = "",
+        number: int = 1,
+        page_size: int | None = 10,
+    ) -> RecordPage:
+        return self._request(
+            "/api/v1/product-research/history/search",
+            RecordPage,
+            {
+                "keyword": keyword,
+                "kind": kind,
+                "market": market,
+                "number": number,
+                "page_size": page_size,
+            },
+        )
+
+    def read_research_history(self, record_id: str) -> Snapshot | None:
+        try:
+            return self._request(
+                f"/api/v1/product-research/history/{_segment(record_id)}", Snapshot
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return None
+            raise
 
     def research_chat(self, query: str) -> Chat:
         return self._request(

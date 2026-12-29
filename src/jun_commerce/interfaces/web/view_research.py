@@ -1,7 +1,7 @@
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -10,7 +10,7 @@ from html import escape
 from threading import Event, Lock, Thread
 from time import monotonic
 from types import ModuleType
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
 import httpx
@@ -51,15 +51,30 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
+    ArchivedChat,
     CustomTargetError,
     Record,
     RecordPage,
-    ResearchHistory,
     SessionOnlyError,
     Snapshot,
     evaluate_terminal_status,
     is_safe_asin,
 )
+
+
+class History(Protocol):
+    def save(self, item: Snapshot, kind: str, status: str) -> None: ...
+    def read(self, record_id: str) -> Snapshot | None: ...
+    def search(
+        self,
+        keyword: str,
+        kind: str,
+        market: str = "",
+        *,
+        number: int = 1,
+        page_size: int | None = 10,
+        current: Sequence[Record] = (),
+    ) -> RecordPage: ...
 
 
 def _price(value: object) -> str:
@@ -541,7 +556,7 @@ class _Task:
     market: str = "US"
     timeframe: str = ""
     inputs: dict[str, str] = field(default_factory=dict)
-    created: datetime = field(default_factory=datetime.now)
+    created: datetime = field(default_factory=lambda: datetime.now().astimezone())
     started: float = field(default_factory=monotonic)
     finished: float | None = None
     record_id: str = field(default_factory=lambda: uuid4().hex)
@@ -567,7 +582,7 @@ class _Task:
             timeframe=self.timeframe,
             inputs=self.inputs,
             elapsed=(self.finished or monotonic()) - self.started,
-            chat=self.chat,
+            chat=ArchivedChat.model_validate(self.chat) if self.chat else None,
             estimate=self.estimate,
             events=self.events,
             error=self.error,
@@ -578,7 +593,9 @@ class _Task:
         task = cls(
             result.query,
             result.stream,
-            chat=result.chat,
+            chat=ProductResearchChatResponse.model_validate(result.chat.model_dump())
+            if result.chat
+            else None,
             estimate=result.estimate,
             events=result.events,
             market=result.market,
@@ -650,7 +667,7 @@ class _Task:
         label, _ = evaluate_terminal_status(
             self.error,
             self.estimate,
-            self.chat,
+            ArchivedChat.model_validate(self.chat) if self.chat else None,
             self.pipeline,
             self.stages,
             self.complete,
@@ -664,7 +681,7 @@ class _Task:
     def run(
         self,
         client: WorkbenchApiClient,
-        history: ResearchHistory | None,
+        history: History | None,
         paid_request_limit: int,
         use_llm: bool,
     ) -> None:
@@ -721,7 +738,7 @@ class _Task:
         finally:
             self.finish(history)
 
-    def finish(self, history: ResearchHistory | None) -> None:
+    def finish(self, history: History | None) -> None:
         self.finished = monotonic()
         try:
             # Never save rejected inputs or raw exceptions.
@@ -733,12 +750,12 @@ class _Task:
                     raise SessionOnlyError("返回的调研对象与提交内容不一致。")
                 history.save(self.snapshot(), self.kind, self._final_status())
         except CustomTargetError:
-            self.session_note = "自定义关键词结果仅在本次会话展示，不会写入本机历史库" + (
+            self.session_note = "自定义关键词结果仅在本次会话展示，不会写入历史记录" + (
                 "；如需留存请点击「导出报告」。" if self.report else "。"
             )
         except SessionOnlyError:
-            self.session_note = "本次结果仅在当前会话展示，不会写入本机历史库。"
-        except (sqlite3.Error, OSError):
+            self.session_note = "本次结果仅在当前会话展示，不会写入历史记录。"
+        except (httpx.HTTPError, sqlite3.Error, OSError, ValueError):
             self.storage_error = True
         finally:
             self.done.set()
@@ -751,7 +768,7 @@ def _is_question(task: _Task) -> bool:
 
 @dataclass
 class _ResearchSession:
-    archive: ResearchHistory | None = None
+    archive: History | None = None
     task: _Task | None = None
     lock: Lock = field(default_factory=Lock)
     history: list[_Task] = field(default_factory=list)
@@ -1366,7 +1383,7 @@ def _usage(task: _Task) -> None:
     if task.session_note:
         st.caption(task.session_note)
     elif task.storage_error:
-        st.warning("这条记录未能写入本机历史，仅在当前会话可见。请及时导出。")
+        st.warning("这条记录未能写入历史记录，仅在当前会话可见。请及时导出。")
     result = task.chat.model_dump() if task.chat else task.complete
     if result.get("research_data_mode") == "golden":
         st.caption("离线样本 · 未发起在线采集，仅供演练。")
@@ -1611,7 +1628,7 @@ def _estimate(
     if item.session_note:
         st.caption(item.session_note)
     elif item.storage_error or not session.archive:
-        st.warning("本次测算未能写入本机历史，仅在当前会话可见。")
+        st.warning("本次测算未能写入历史记录，仅在当前会话可见。")
     else:
         st.caption("已保存至「调研记录与报告」。")
     st.session_state["rs_estimate"] = (market, params, row)
@@ -1730,8 +1747,8 @@ def _record_page(session: _ResearchSession, keyword: str, kind: str, market: str
             return session.archive.search(
                 keyword, kind, market, number=st.session_state.get("rs_page", 1), current=current
             )
-        except (sqlite3.Error, OSError, ValueError):
-            st.warning("暂时无法读取本机历史，仅显示当前会话。")
+        except (httpx.HTTPError, sqlite3.Error, OSError, ValueError):
+            st.warning("暂时无法读取历史记录，仅显示当前会话。")
     else:
         st.warning("账号信息不完整，结果仅保留在本次会话。")
     # Session history is capped at eight entries and is already newest first.
@@ -1847,7 +1864,7 @@ def _records(session: _ResearchSession) -> None:
                     st.caption(
                         "归档保留结构化指标与来源依据，外部商品文案和评论原文仅在运行会话中展示。"
                     )
-        except (sqlite3.Error, OSError, ValueError):
+        except (httpx.HTTPError, sqlite3.Error, OSError, ValueError):
             pass
     if task is None:
         st.warning("暂时无法打开此记录，未重新提交调研。")
@@ -2226,7 +2243,7 @@ def _tool_selector(ui: ModuleType) -> str:
 
 
 def research(
-    client: WorkbenchApiClient, ui: ModuleType = st, *, archive: ResearchHistory | None = None
+    client: WorkbenchApiClient, ui: ModuleType = st, *, archive: History | None = None
 ) -> None:
     session: _ResearchSession = ui.session_state.setdefault(_SESSION, _ResearchSession())
     # A live Streamlit session may still have the previous class and its old retention policy.

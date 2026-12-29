@@ -342,6 +342,11 @@ def test_route_policies_are_exhaustive_and_default_deny() -> None:
         for method in route.methods
     }
     assert routes == set(_ROUTE_POLICIES)
+    assert {key for key, policy in _ROUTE_POLICIES.items() if policy == "research_history"} == {
+        ("POST", "/api/v1/product-research/history"),
+        ("POST", "/api/v1/product-research/history/search"),
+        ("GET", "/api/v1/product-research/history/{record_id}"),
+    }
     assert {key for key, policy in _ROUTE_POLICIES.items() if policy == "public"} == {
         ("GET", "/health"),
         ("GET", "/api/v1/tools"),
