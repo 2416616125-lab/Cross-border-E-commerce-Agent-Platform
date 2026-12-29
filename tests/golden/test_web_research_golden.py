@@ -38,7 +38,7 @@ def _server(transport, mode="http", limit=4):
         scraper_delay_seconds=0,
         scraper_max_retries=0,
         llm_provider="deepseek",
-        erp_mode="http",
+        erp_mode="stub",
     )
 
     def forward(request):

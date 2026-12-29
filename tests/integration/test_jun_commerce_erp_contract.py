@@ -17,6 +17,7 @@ from jun_commerce.domain.shared.control_plane import (
 )
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.supply_chain.purchase_order import (
+    ERPReceipt,
     ERPReceiptStatus,
     PurchaseOrder,
     PurchaseOrderStatus,
@@ -29,6 +30,7 @@ from jun_commerce.infrastructure.erp import (
     build_erp_adapter,
     parse_exchange_rate,
     parse_money,
+    validate_erp_base_url,
 )
 from jun_commerce.infrastructure.repositories.supply_chain_memory import (
     InMemoryPurchaseOrderRepository,
@@ -254,10 +256,12 @@ def test_exact_values() -> None:
         parse_exchange_rate({**payload, "base_currency": "CNY", "quote_currency": "USD"})
 
 
-def pending_order(service: SupplyChainService, key: str = "key") -> PurchaseOrder:
+def pending_order(
+    service: SupplyChainService, key: str = "key", supplier: str = "supplier"
+) -> PurchaseOrder:
     result = service.create_purchase_order(
         sku_key="sku",
-        supplier_id="supplier",
+        supplier_id=supplier,
         qty=1,
         unit_price=Money(100, "CNY"),
         idempotency_key=key,
@@ -334,6 +338,51 @@ def test_local_receipt() -> None:
     assert offline.calls[-1][1].partition("?")[0] == BASE + "/api/v1/suppliers"
     with pytest.raises(PermissionDenied):
         adapter.create_purchase_order(replace(attempted, qty=2, total=Money(200, "CNY")))
+
+
+@pytest.mark.parametrize(
+    ("item", "accepted"),
+    [
+        ({"id": 123}, False),
+        ({"id": 123, "supplier_code": None}, False),
+        ({"id": "123", "supplier_code": None}, False),
+        ({"id": "123", "supplier_id": ""}, False),
+        ({"id": "123", "code": " "}, False),
+        ({"id": 123, "supplier_code": "OTHER"}, False),
+        ({"id": "123", "code": "OTHER", "supplier_id": " "}, False),
+        ({"id": 123, "supplier_id": 0}, False),
+        ({"id": 999, "supplier_code": "123"}, True),
+        ({"id": 999, "supplier_code": "OTHER", "code": 123}, False),
+        ({"id": "123"}, True),
+        ({"id": 999, "supplier_code": None, "code": "123"}, True),
+        ({"id": 123, "code": None, "supplier_id": "  "}, False),
+    ],
+)
+def test_supplier_identity_namespace(item: dict[str, object], accepted: bool) -> None:
+    service = build_default_container().supply_chain_service
+    po = pending_order(service, supplier="123")
+    service.approve_purchase_order(po.po_id, Role.APPROVER_MANAGER)
+    offline = Offline(response={"items": [item]})
+    adapter = JunCommerceERPAdapter(
+        BASE,
+        "sample",
+        SECRET,
+        transport=offline,
+        control_plane=service.control_plane,
+        po_repositories=(service.po_repo,),
+    )
+    service.erp_port = adapter
+    receipt = service.execute_purchase_order(po.po_id, Role.PLANNER).erp_receipt
+    assert [call[0] for call in offline.calls] == ["POST", "GET"]
+    assert receipt is not None
+    if accepted:
+        assert receipt.status is ERPReceiptStatus.CONFIRMED
+        assert receipt.po_number == "LOCAL-PO-000001"
+    else:
+        assert receipt.status is ERPReceiptStatus.REJECTED
+        assert receipt.message == "Unknown supplier"
+        assert receipt.po_number is None
+        assert adapter.snapshot_state() == (0, {})
 
 
 @pytest.mark.parametrize("items", [[], [{"supplier_id": "other"}]])
@@ -464,3 +513,117 @@ def test_recover_executed_after_confirmation_save_failure() -> None:
     assert recovered.status is PurchaseOrderStatus.CONFIRMED
     assert repo.get(po.po_id) == recovered
     assert offline.calls == calls
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "http://erp.invalid",
+        " https://erp.invalid",
+        BASE + " ",
+        BASE + "\n",
+        BASE + "\x00",
+        BASE + "\x7f",
+        "https://user:pass@erp.invalid",
+        "https://@erp.invalid",
+        BASE + "?",
+        BASE + "#",
+        BASE + "?query",
+        BASE + "#frag",
+        "https:///demo",
+        "https://erp.invalid:0",
+        "https://erp.invalid:65536",
+        "https://erp.invalid:bad",
+        "https://[broken",
+    ],
+)
+def test_invalid_base_never_echoes_input(raw: str) -> None:
+    settings = Settings.model_construct(
+        erp_mode="http", erp_base_url=raw, erp_app_id="sample", erp_app_secret=SecretStr(SECRET)
+    )
+    for build in (
+        lambda: validate_erp_base_url(raw),
+        lambda: JunCommerceERPAdapter(raw, "", ""),
+        lambda: build_erp_adapter(settings),
+    ):
+        with pytest.raises(ValueError, match="^Invalid ERP base URL$"):
+            build()
+
+
+def test_url_prefix_and_credentials() -> None:
+    assert validate_erp_base_url(BASE) == BASE
+    assert validate_erp_base_url(BASE + "///") == BASE
+    assert validate_erp_base_url("https://erp.invalid:443/") == "https://erp.invalid:443"
+    offline = Offline()
+    for app, secret in [("", ""), (" ", SECRET), ("sample", " ")]:
+        with pytest.raises(ValueError, match="Missing ERP HTTP configuration"):
+            JunCommerceERPAdapter(BASE, app, secret, transport=offline).authenticate()
+    assert not offline.calls
+
+
+@pytest.mark.parametrize("http", [True, False])
+def test_restore_confirmation_and_sequence(http: bool) -> None:
+    service = build_default_container().supply_chain_service
+    offline = Offline(response={"items": [{"supplier_id": "supplier"}]})
+    adapter = (
+        JunCommerceERPAdapter(
+            BASE,
+            "sample",
+            SECRET,
+            control_plane=service.control_plane,
+            po_repositories=(service.po_repo,),
+            transport=offline,
+        )
+        if http
+        else ERPStubAdapter(["supplier"])
+    )
+    service.erp_port = adapter
+    prefix = "LOCAL-PO-" if http else "PO-2026-"
+    receipt = ERPReceipt(prefix + "000009", ERPReceiptStatus.CONFIRMED, "saved", "old")
+    order = replace(
+        pending_order(service, "old"),
+        status=PurchaseOrderStatus.CONFIRMED,
+        erp_submission_attempted=True,
+        erp_receipt=receipt,
+    )
+    with pytest.raises(ValueError, match="Read-only ERP adapter"):
+        client(offline).restore_confirmation(order)
+    empty = adapter.snapshot_state()
+    for invalid in (
+        replace(order, erp_submission_attempted=False),
+        replace(order, status=PurchaseOrderStatus.PENDING_APPROVAL, erp_receipt=None),
+        replace(order, erp_receipt=replace(receipt, po_number=prefix + "0000")),
+    ):
+        with pytest.raises(ValueError):
+            adapter.restore_confirmation(invalid)
+    assert adapter.snapshot_state() == empty
+    adapter.restore_confirmation(order)
+    saved = adapter.snapshot_state()
+    adapter.restore_confirmation(order)
+    for conflict in (
+        replace(order, supplier_id="different"),
+        replace(order, erp_receipt=replace(receipt, message="changed")),
+    ):
+        with pytest.raises(ValueError, match="Conflicting ERP confirmation"):
+            adapter.restore_confirmation(conflict)
+    with pytest.raises(ValueError, match="Duplicate ERP confirmation number"):
+        adapter.restore_confirmation(
+            replace(
+                order,
+                idempotency_key="other",
+                erp_receipt=replace(receipt, idempotency_key="other"),
+            )
+        )
+    assert adapter.snapshot_state() == saved
+    assert not offline.calls
+    adapter.restore_state(empty)
+    assert adapter.snapshot_state() == (0, {})
+    adapter.restore_state(saved)
+    po = pending_order(service, "new")
+    service.approve_purchase_order(po.po_id, Role.APPROVER_MANAGER)
+    result = service.execute_purchase_order(po.po_id, Role.PLANNER)
+    assert result.erp_receipt and result.erp_receipt.po_number == (
+        "LOCAL-PO-000010" if http else "PO-2026-0010"
+    )
+    assert saved[0] == 9 and len(saved[1]) == 1

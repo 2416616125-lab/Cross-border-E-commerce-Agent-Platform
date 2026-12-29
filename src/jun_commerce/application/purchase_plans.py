@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from threading import RLock
 from typing import Annotated, Literal, Protocol
 from uuid import uuid4
@@ -42,6 +44,7 @@ from jun_commerce.domain.shared.control_plane import (
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.supply_chain import (
     CheckpointStatus,
+    ERPReceiptStatus,
     PurchaseOrder,
     PurchaseOrderStatus,
     SupplierSelectionResult,
@@ -291,6 +294,10 @@ class PurchasePlans:
                     snapshot = getattr(owner, "_purchase_rollback", None)
                     if snapshot:
                         undo.append(snapshot())
+            snapshot_erp = getattr(self._erp, "snapshot_state", None)
+            restore_erp = getattr(self._erp, "restore_state", None)
+            if callable(snapshot_erp) and callable(restore_erp):
+                undo.append(partial(restore_erp, snapshot_erp()))
             try:
                 with self.store.transaction():
                     self._refresh()
@@ -470,7 +477,10 @@ class PurchasePlans:
             if (
                 approval.state is not ApprovalState.EXECUTED
                 or run.status is not CheckpointStatus.COMPLETED
+                or order.erp_submission_attempted is not True
                 or not order.erp_receipt
+                or order.erp_receipt.status is not ERPReceiptStatus.CONFIRMED
+                or order.erp_receipt.idempotency_key != order.idempotency_key
                 or order.erp_receipt.po_number != run.erp_po_no
                 or not run.arrival_tracking
                 or run.arrival_tracking.erp_po_no != run.erp_po_no
@@ -518,13 +528,22 @@ class PurchasePlans:
             service.control_plane.restore_purchase_approval(approval, state.ledger)
         except InvalidStateTransitionError as exc:
             raise PlanConflictError from exc
+        if order.status is PurchaseOrderStatus.CONFIRMED:
+            assert order.erp_receipt is not None
+            number = order.erp_receipt.po_number
+            owns = getattr(self._erp, "owns_receipt_number", None)
+            if owns is None or owns(number):
+                self._restore_receipt(order)
+            elif not isinstance(number, str) or not re.fullmatch(
+                r"(?:LOCAL-PO|PO-[0-9]{4})-0*[1-9][0-9]*", number
+            ):
+                raise ValueError("Foreign ERP confirmation")
+            # A different simulator's receipt remains authoritative only in the repositories.
         if current == run and local == order:
             return
         service.po_repo.save(order)
         assert service.checkpoint_repo is not None
         service.checkpoint_repo.save(run)
-        if order.status is PurchaseOrderStatus.CONFIRMED:
-            self._restore_receipt(order)
 
     def _open_purchases(self, *, retry_key: str | None = None) -> dict[str, list[OpenPurchase]]:
         """Read in the caller's transaction. Plan POs also appear in the checkpoint store."""
@@ -989,6 +1008,66 @@ class PurchasePlans:
             self.store.save(record)
             return plan
 
+    def _require_supplier(self, sku_key: str, supplier_id: str) -> Quote:
+        for quote in self.catalog().quotes:
+            if quote.sku_key == sku_key and quote.supplier_id == supplier_id:
+                return quote
+        raise PlanConflictError("Supplier no longer eligible")
+
+    def _validate_standalone_terms(
+        self,
+        *,
+        sku_key: str,
+        supplier_id: str | None,
+        qty: int,
+        unit_price: Money | None,
+        draft_total: Money | None = None,
+        po_total: Money | None = None,
+        exclude_po_id: str | None,
+        exact_qty: bool,
+    ) -> None:
+        if not supplier_id:
+            raise PlanConflictError("Missing supplier")
+        quote = self._require_supplier(sku_key, supplier_id)
+        today = date.today()
+        if (
+            (quote.valid_from and quote.valid_from > today)
+            or (quote.valid_to and quote.valid_to < today)
+            or (
+                unit_price is not None
+                and (
+                    quote.unit_price.currency != unit_price.currency
+                    or quote.unit_price != unit_price
+                )
+            )
+        ):
+            raise PlanConflictError("Purchase terms no longer valid")
+        source = self._stock_sources.get(sku_key)
+        if not source:
+            raise PlanConflictError("Missing replenishment source")
+        service, _ = source
+        rule = service.rule_repo.get_rule(sku_key)
+        if rule is None:
+            raise PlanConflictError("Replenishment no longer eligible")
+        quoted_total = Money(quote.unit_price.cents * qty, quote.unit_price.currency)
+        cargo_total = Money(rule.unit_cost.cents * qty, rule.unit_cost.currency)
+        for amount in (quoted_total, cargo_total, draft_total, po_total):
+            if amount is None:
+                continue
+            for budget in (rule.budget, quote.budget):
+                if budget is not None and (
+                    amount.currency != budget.currency or amount.cents > budget.cents
+                ):
+                    raise PlanConflictError("Replenishment budget exceeded")
+        if po_total is not None and po_total != quoted_total:
+            raise PlanConflictError("Purchase terms no longer valid")
+        others = self._open_purchases().get(sku_key, ())
+        if exclude_po_id is not None:
+            others = [order for order in others if order.po_id != exclude_po_id]
+        current_qty = self._additional_limit(sku_key, others)
+        if current_qty is None or not 0 < qty <= current_qty or (exact_qty and qty != current_qty):
+            raise PlanConflictError("Replenishment quantity changed")
+
     @contextmanager
     def tracking(
         self,
@@ -1017,15 +1096,8 @@ class PurchasePlans:
                 previous = record.executions[line.line_no]
                 # A refreshed import can revoke the supplier between approval and dispatch.
                 # Already placed orders remain traceable even if their supplier is removed.
-                if (
-                    run_id
-                    and not line.erp_po_no
-                    and not any(
-                        q.sku_key == line.sku_key and q.supplier_id == line.supplier_id
-                        for q in self.catalog().quotes
-                    )
-                ):
-                    raise PlanConflictError("Supplier no longer eligible")
+                if run_id and not line.erp_po_no:
+                    self._require_supplier(line.sku_key, line.supplier_id)
                 # Do not let an older process overwrite a rejection or decision
                 # already recorded by a different instance.
                 if (
@@ -1046,6 +1118,25 @@ class PurchasePlans:
                     self.store.save(record)
                 return
             run = self.service.get_checkpoint(run_id) if run_id else None
+            if run and run.po_id:
+                po = self.service.po_repo.get(run.po_id)
+                if po is None:
+                    raise PlanConflictError("Missing purchase order")
+                if po.status is not PurchaseOrderStatus.CONFIRMED:
+                    from_draft = (
+                        run.draft_amount is not None
+                        or self.service.draft_repo.get_by_idempotency_key(run.idempotency_key)
+                        is not None
+                    )
+                    self._validate_standalone_terms(
+                        sku_key=po.sku_key,
+                        supplier_id=po.supplier_id,
+                        qty=po.qty,
+                        unit_price=po.unit_price,
+                        po_total=po.total,
+                        exclude_po_id=po.po_id,
+                        exact_qty=from_draft,
+                    )
             if (
                 run
                 and not run.po_id
@@ -1062,6 +1153,15 @@ class PurchasePlans:
                         limit = self._additional_limit(run.sku_key, active)
                         if limit is None or run.suggested_qty > limit:
                             raise OpenPurchaseConflictError
+                    self._validate_standalone_terms(
+                        sku_key=run.sku_key,
+                        supplier_id=run.selected_supplier_id,
+                        qty=run.suggested_qty,
+                        unit_price=run.supplier_unit_price,
+                        draft_total=run.draft_amount,
+                        exclude_po_id=None,
+                        exact_qty=True,
+                    )
             if approval_id:
                 run = next(
                     (r for r in self.service.list_checkpoints() if r.approval_id == approval_id),

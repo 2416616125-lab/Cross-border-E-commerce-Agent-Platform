@@ -37,7 +37,7 @@ def online():
         deepseek_api_key=SecretStr(KEY),
         deepseek_model="sample-chat",
         research_data_mode="http",
-        erp_mode="http",
+        erp_mode="stub",
         service_knowledge_mode="pgvector",
     )
     with (

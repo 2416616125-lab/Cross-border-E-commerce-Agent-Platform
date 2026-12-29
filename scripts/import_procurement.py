@@ -8,13 +8,16 @@ from collections import Counter
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import psycopg
 
 from jun_commerce.config import get_settings
 from jun_commerce.domain.shared.money import Money
-from jun_commerce.infrastructure.erp import ERPAdapterError, JunCommerceERPAdapter
+from jun_commerce.infrastructure.erp import (
+    ERPAdapterError,
+    JunCommerceERPAdapter,
+    validate_erp_base_url,
+)
 from jun_commerce.infrastructure.erp.procurement_snapshot import normalize, read_erp
 from jun_commerce.infrastructure.repositories.purchase_plans import (
     PostgresPlanStore,
@@ -52,15 +55,9 @@ def main() -> None:
             )
             if not base:
                 parser.error("请按接口文档在本机配置 ERP_BASE_URL。")
-            url = urlsplit(base)
-            if (
-                url.scheme != "https"
-                or not url.hostname
-                or url.username
-                or url.password
-                or url.query
-                or url.fragment
-            ):
+            try:
+                base = validate_erp_base_url(base)
+            except ValueError:
                 parser.error("请使用受信任的 HTTPS 服务地址。")
             if os.environ.get("ERP_ACCESS_TOKEN", "").strip():
                 data = read_erp(_TokenReader(base, "", ""))

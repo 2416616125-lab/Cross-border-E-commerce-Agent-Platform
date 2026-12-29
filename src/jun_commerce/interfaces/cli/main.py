@@ -17,7 +17,11 @@ from jun_commerce.domain.product_research.models import ProfitBreakdown
 from jun_commerce.domain.shared.accounts import AccountStorageError
 from jun_commerce.domain.shared.tools import build_default_tool_registry
 from jun_commerce.infrastructure.scrapers.http_scrapers import research_request
-from jun_commerce.interfaces.api.deps import build_default_container, runtime_accounts
+from jun_commerce.interfaces.api.deps import (
+    build_default_container,
+    runtime_accounts,
+    validate_workbench_erp_settings,
+)
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, golden_service_key
 
 app = typer.Typer(
@@ -266,6 +270,12 @@ def serve(
         typer.Option("--service-from-env", help="仅客服模块使用环境配置，需要 SERVICE_API_KEY"),
     ] = False,
 ) -> None:
+    if not service_from_env:
+        try:
+            validate_workbench_erp_settings(get_settings())
+        except ValueError:
+            console.print("工作台配置无效，请检查 ERP 连接配置和演示账号设置。")
+            raise typer.Exit(1) from None
     _prepare_database(service_from_env)
     if service_from_env:
         uvicorn.run(
