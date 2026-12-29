@@ -24,6 +24,7 @@ from jun_commerce.application.purchase_plans import (
     Withdrawal,
 )
 from jun_commerce.application.supply_chain_service import SupplyChainService
+from jun_commerce.config import AccountSettings
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.supply_chain.models import (
     InventorySnapshot,
@@ -34,7 +35,10 @@ from jun_commerce.domain.supply_chain.supplier_scoring import SupplierExclusion
 from jun_commerce.infrastructure.erp import ERPStubAdapter
 from jun_commerce.infrastructure.erp.procurement_snapshot import Snapshot
 from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
-from jun_commerce.infrastructure.repositories.purchase_plans import SQLitePlanStore
+from jun_commerce.infrastructure.repositories.purchase_plans import (
+    PostgresPlanStore,
+    SQLitePlanStore,
+)
 from jun_commerce.infrastructure.repositories.supply_chain_golden import (
     InMemorySupplierCatalogRepository,
 )
@@ -187,29 +191,35 @@ def plan_service(
     container: AppContainer, *, workbench: bool = False, use_environment: bool = True
 ) -> PurchasePlans:
     erp = container.supply_chain_service.erp_port
-    default = "output/procurement/plans.sqlite3" if workbench else ":memory:"
-    path = ":memory:"
-    if (
-        use_environment
-        and isinstance(erp, ERPStubAdapter)
-        and not container.settings.service_api_key
-    ):
-        path = os.environ.get("JUN_COMMERCE_PROCUREMENT_DB") or default
-    store = SQLitePlanStore(path)
-    snapshot = None
-    if isinstance(erp, ERPStubAdapter) and not container.settings.service_api_key:
-        snapshot = store.stock()
-        _attach_stock(container, erp, snapshot)
-    sources: dict[str, tuple[SupplyChainService, date]] = {}
-    for case in container.supply_cases.values():
-        sources.setdefault(case.sku, (case.service, case.as_of))
-    return PurchasePlans(
-        store,
-        container.supply_chain_service,
-        lambda: _catalog(container, snapshot),
-        erp.restore_confirmation if isinstance(erp, ERPStubAdapter) else None,
-        sources,
+    path = None
+    url = None
+    if use_environment and not container.settings.service_api_key:
+        path = os.environ.get("JUN_COMMERCE_PROCUREMENT_DB")
+        if not path:
+            url = container.settings.database_url or AccountSettings().database_url
+    store = (
+        PostgresPlanStore(url.get_secret_value())
+        if url and url.get_secret_value().strip()
+        else SQLitePlanStore(path or ":memory:")
     )
+    try:
+        snapshot = None
+        if isinstance(erp, ERPStubAdapter) and not container.settings.service_api_key:
+            snapshot = store.stock()
+            _attach_stock(container, erp, snapshot)
+        sources: dict[str, tuple[SupplyChainService, date]] = {}
+        for case in container.supply_cases.values():
+            sources.setdefault(case.sku, (case.service, case.as_of))
+        return PurchasePlans(
+            store,
+            container.supply_chain_service,
+            lambda: _catalog(container, snapshot),
+            erp.restore_confirmation if isinstance(erp, ERPStubAdapter) else None,
+            sources,
+        )
+    except BaseException:
+        store.close()
+        raise
 
 
 BASE = "/api/v1/procurement"

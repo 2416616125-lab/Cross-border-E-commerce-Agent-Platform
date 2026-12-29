@@ -458,3 +458,34 @@ def test_read_only_token_import_paginates_and_redacts_credentials(monkeypatch, t
         for sku in ["SKU-0", "SKU-515"]:
             assert client.supply_chain_replenish(sku)["suggested_qty"] == 100
         assert client.procurement_plans() == []
+
+
+@pytest.mark.usefixtures("account_database")
+def test_import_command_defaults_to_postgres_and_dry_run_does_not_connect(monkeypatch, tmp_path):
+    import runpy
+    import sys
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from jun_commerce.config import AccountSettings
+    from jun_commerce.infrastructure.repositories.accounts_postgres import initialize_accounts
+    from jun_commerce.infrastructure.repositories.purchase_plans import PostgresPlanStore
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("JUN_COMMERCE_PROCUREMENT_DB")
+    command = Path(__file__).parents[2] / "scripts/import_procurement.py"
+    export = tmp_path / "stock.json"
+    export.write_text(json.dumps(DATA), encoding="utf-8")
+    args = [str(command), "--file", str(export)]
+    settings = AccountSettings()
+    initialize_accounts(settings)
+    monkeypatch.setattr(sys, "argv", [*args, "--dry-run"])
+    with patch(
+        "jun_commerce.infrastructure.repositories.purchase_plans.open_postgres_connection"
+    ) as write:
+        runpy.run_path(str(command), run_name="__main__")
+        write.assert_not_called()
+    monkeypatch.setattr(sys, "argv", args)
+    runpy.run_path(str(command), run_name="__main__")
+    store = PostgresPlanStore(settings.required_database().get_secret_value())
+    assert [p.sku for p in store.stock().products] == ["CAB-1"]

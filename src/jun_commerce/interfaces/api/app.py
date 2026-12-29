@@ -3,8 +3,8 @@ import html
 import json
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from copy import copy
 from dataclasses import fields, is_dataclass, replace
 from datetime import date
@@ -274,7 +274,11 @@ def _authorize_legacy(role: Role, policy: str) -> None:
 
 
 def _authorize_business(
-    account: Account, policy: str, request: Request, c: AppContainer
+    account: Account,
+    policy: str,
+    request: Request,
+    c: AppContainer,
+    sync_purchases: Callable[[], None],
 ) -> str | None:
     if policy == "product-research":
         require_feature(account, FeatureCode.RESEARCH_USE)
@@ -313,6 +317,7 @@ def _authorize_business(
         derive_supply_chain_role(account, for_approval=True)
     elif policy == "approve":
         derive_supply_chain_role(account, for_approval=True)
+        sync_purchases()
         try:
             c.control_plane.get_approval(request.path_params["approval_id"])
         except KeyError as exc:
@@ -557,7 +562,11 @@ def create_app(
     inquiry_lock = Lock()
     # The standalone app opens its workbench database only inside the lifespan.
     purchases = plan_service(c, use_environment=not research_from_env)
-    operations_db = journal(configured=not research_from_env)
+    try:
+        operations_db = journal(configured=not research_from_env)
+    except BaseException:
+        purchases.store.close()
+        raise
 
     @asynccontextmanager
     async def lifespan(server: FastAPI) -> AsyncIterator[None]:
@@ -570,24 +579,25 @@ def create_app(
         previous, previous_store = c, demo_store
         offline_purchases = purchases
         offline_operations_db = operations_db
-        accounts = runtime_accounts("workbench")
-        c = build_workbench_container(
-            get_settings(),
-            knowledge_max_concurrent=knowledge_max_concurrent,
-            knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
-        )
-        c.bind_accounts(accounts)
-        server.state.container = c
-        purchases = plan_service(c, workbench=True)
-        operations_db = journal(workbench=True)
-        demo_store = c.service_compliance_service.knowledge_store
         try:
-            yield
+            with ExitStack() as resources:
+                accounts = runtime_accounts("workbench")
+                c = build_workbench_container(
+                    get_settings(),
+                    knowledge_max_concurrent=knowledge_max_concurrent,
+                    knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
+                )
+                c.bind_accounts(accounts)
+                server.state.container = c
+                purchases = plan_service(c, workbench=True)
+                resources.callback(purchases.store.close)
+                operations_db = journal(workbench=True)
+                resources.callback(operations_db.close)
+                demo_store = c.service_compliance_service.knowledge_store
+                yield
         finally:
             inquiry_cache = None
-            purchases.store.close()
             purchases = offline_purchases
-            operations_db.close()
             operations_db = offline_operations_db
             c, demo_store = previous, previous_store
             server.state.container = c
@@ -681,7 +691,9 @@ def create_app(
         elif policy == "maintainer":
             require_account_type(account, AccountType.MAINTAINER)
         elif not protected:
-            request.state.credential = _authorize_business(account, policy, request, c)
+            request.state.credential = _authorize_business(
+                account, policy, request, c, purchases.sync
+            )
 
     api = FastAPI(
         dependencies=[Depends(authorize)], swagger_ui_oauth2_redirect_url=None, lifespan=lifespan
@@ -1096,6 +1108,7 @@ def create_app(
             role = authenticated_role(key)
             RBACGuard.require(role, body.decision)
         service = c.supply_chain_service
+        purchases.sync()
         try:
             approval = c.control_plane.get_approval(approval_id)
         except KeyError as exc:

@@ -848,3 +848,36 @@ def test_smart_plan_withdrawal_preserves_original_budget_and_option():
         assert restored["selected_option"] == doc["selected_option"]
         assert restored["budget"] == doc["budget"]
         assert execute_plan(client, restored).is_success
+
+
+def test_workbench_initialization_failure_closes_plans_and_restores_container():
+    from jun_commerce.config import Settings
+
+    app = create_app(research_from_env=True)
+    offline = app.state.container
+    settings = Settings.model_construct(llm_provider="stub")
+    with (
+        patch("jun_commerce.interfaces.api.app.get_settings", return_value=settings),
+        patch("jun_commerce.interfaces.api.app.plan_service") as purchase_factory,
+        patch(
+            "jun_commerce.interfaces.api.app.journal",
+            side_effect=RuntimeError("journal unavailable"),
+        ),
+        pytest.raises(RuntimeError, match="journal unavailable"),
+        TestClient(app),
+    ):
+        pytest.fail("Startup should fail")
+    purchase_factory.return_value.store.close.assert_called_once_with()
+    assert app.state.container is offline
+
+
+def test_sqlite_preview_cross_worker_and_restart(monkeypatch, tmp_path):
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", str(tmp_path / "preview.db"))
+    with TestClient(create_app()) as first, TestClient(create_app()) as second:
+        first.headers.update(login(first))
+        second.headers.update(login(second))
+        body = smart(first.post(PREVIEW, json=QUERY).json())
+        plan = second.post(PLANS, json=body)
+        assert plan.is_success
+    with TestClient(create_app()) as restarted:
+        assert restarted.post(PLANS, json=body, headers=login(restarted)).json() == plan.json()
