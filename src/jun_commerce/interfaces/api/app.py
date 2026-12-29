@@ -35,6 +35,7 @@ from jun_commerce.application.service_cases import (
     CaseSummary,
     ChatTurn,
     MissingCaseError,
+    canonical_rma_effect_key,
 )
 from jun_commerce.application.service_compliance_service import _display_rule
 from jun_commerce.config import Settings, get_settings
@@ -1771,14 +1772,19 @@ def create_app(
         account = _actor(request)
 
         def disposed(rma: RMARecord) -> None:
+            key = canonical_rma_effect_key(rma.order_no, rma.return_no, rma.rma_id)
             try:
-                purchases.apply_rma_restock(rma.rma_id, rma.sku, rma.restock_qty)
+                purchases.apply_rma_restock(
+                    rma.rma_id, rma.sku, rma.restock_qty, idempotency_key=key
+                )
             except Exception:
                 logging.getLogger(__name__).warning("RMA inventory linkage failed")
             if rma.refund_executed:
                 try:
                     _, shops = operations_scope(account)
-                    record_rma_refund_linkage(operations_db, shops, rma, actor=account.username)
+                    record_rma_refund_linkage(
+                        operations_db, shops, rma, actor=account.username, idempotency_key=key
+                    )
                 except Exception:
                     logging.getLogger(__name__).warning("RMA refund linkage failed")
 

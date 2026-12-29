@@ -63,6 +63,15 @@ def _redact(text: str) -> str:
     return redact_outbound_text(text)[0]
 
 
+def canonical_rma_effect_key(order_no: str, return_no: str, rma_id: str) -> str:
+    """Identify a physical return independently of its account-scoped case."""
+    order = order_no.strip().casefold()
+    number = return_no.strip().casefold()
+    if not order or not number:
+        return rma_id
+    return f"RETURN:{len(order)}:{order}:{number}"
+
+
 DisposalCallback = Callable[[RMARecord], None]
 RecordKind = Literal["chat", "complaint", "return"]
 RecordId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
@@ -374,7 +383,7 @@ def log_action(command: CaseAction, current: Case | None) -> Case:
         )
 
     record = RMARecord(
-        "RMA-" + command.request_id[:12].upper(),
+        "RMA-" + command.request_id.upper(),
         command.order_no,
         command.return_no,
         RMAStage.REQUESTED,

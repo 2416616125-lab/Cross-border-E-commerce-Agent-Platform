@@ -95,7 +95,13 @@ class _SupplierStore:
         def transaction(self) -> AbstractContextManager[None]: ...
 
     def apply_rma_restock(
-        self, rma_id: str, sku: str, restock_qty: int, *, store_name: str | None = None
+        self,
+        rma_id: str,
+        sku: str,
+        restock_qty: int,
+        *,
+        store_name: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         if not rma_id.strip() or type(restock_qty) is not int or restock_qty <= 0:
             return {"applied": False, "reason": "zero_or_invalid_qty"}
@@ -103,14 +109,26 @@ class _SupplierStore:
             db = self._db
             db.execute("""CREATE TABLE IF NOT EXISTS rma_restock_events (
                 rma_id TEXT PRIMARY KEY, sku TEXT NOT NULL, store_name TEXT NOT NULL,
-                restock_qty BIGINT NOT NULL, created_at TEXT NOT NULL)""")
+                restock_qty BIGINT NOT NULL, created_at TEXT NOT NULL, business_key TEXT)""")
+            # Both transaction implementations serialize writers, including schema upgrades.
+            if isinstance(db, sqlite3.Connection):
+                columns = db.execute("PRAGMA table_info(rma_restock_events)").fetchall()
+                if not any(col[1] == "business_key" for col in columns):
+                    db.execute("ALTER TABLE rma_restock_events ADD COLUMN business_key TEXT")
+            else:
+                db.execute(
+                    "ALTER TABLE rma_restock_events ADD COLUMN IF NOT EXISTS business_key TEXT"
+                )
+            db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS rma_restock_business_key
+                          ON rma_restock_events(business_key)""")
+            identity = (rma_id, idempotency_key or rma_id)
             if isinstance(db, sqlite3.Connection):
                 seen = db.execute(
-                    "SELECT 1 FROM rma_restock_events WHERE rma_id=?", (rma_id,)
+                    "SELECT 1 FROM rma_restock_events WHERE rma_id=? OR business_key=?", identity
                 ).fetchone()
             else:
                 seen = db.execute(
-                    "SELECT 1 FROM rma_restock_events WHERE rma_id=%s", (rma_id,)
+                    "SELECT 1 FROM rma_restock_events WHERE rma_id=%s OR business_key=%s", identity
                 ).fetchone()
             if seen:
                 return {"applied": False, "reason": "already_applied"}
@@ -139,21 +157,28 @@ class _SupplierStore:
             item = Product.model_validate(
                 item.model_dump() | {"local_available": item.local_available + restock_qty}
             )
-            event = (rma_id, sku, item.store_name, restock_qty, datetime.now(UTC).isoformat())
+            event = (
+                rma_id,
+                sku,
+                item.store_name,
+                restock_qty,
+                datetime.now(UTC).isoformat(),
+                identity[1],
+            )
             if isinstance(db, sqlite3.Connection):
                 db.execute(
                     "UPDATE procurement_stock "
                     "SET payload=json_set(payload,'$.local_available',?) WHERE sku=?",
                     (item.local_available, key),
                 )
-                db.execute("INSERT INTO rma_restock_events VALUES (?,?,?,?,?)", event)
+                db.execute("INSERT INTO rma_restock_events VALUES (?,?,?,?,?,?)", event)
             else:
                 db.execute(
                     "UPDATE procurement_stock SET payload="
                     "jsonb_set(payload,'{local_available}',to_jsonb(%s::bigint)) WHERE sku=%s",
                     (item.local_available, key),
                 )
-                db.execute("INSERT INTO rma_restock_events VALUES (%s,%s,%s,%s,%s)", event)
+                db.execute("INSERT INTO rma_restock_events VALUES (%s,%s,%s,%s,%s,%s)", event)
             return dict(
                 applied=True,
                 sku=sku,

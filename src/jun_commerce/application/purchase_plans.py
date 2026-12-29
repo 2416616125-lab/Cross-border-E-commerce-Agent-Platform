@@ -302,7 +302,13 @@ class SavedPlan(Model):
 
 class PlanStore(Protocol):
     def apply_rma_restock(
-        self, rma_id: str, sku: str, restock_qty: int, *, store_name: str | None = None
+        self,
+        rma_id: str,
+        sku: str,
+        restock_qty: int,
+        *,
+        store_name: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]: ...
     def supplier_overrides(self) -> dict[str, SupplierRecord]: ...
     def update_supplier(self, record: SupplierRecord, expected_version: int) -> None: ...
@@ -367,10 +373,18 @@ class PurchasePlans:
             return self.reload_stock(refresh_erp_config)
 
     def apply_rma_restock(
-        self, rma_id: str, sku: str, restock_qty: int, *, store_name: str | None = None
+        self,
+        rma_id: str,
+        sku: str,
+        restock_qty: int,
+        *,
+        store_name: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         with self._local_lock:
-            result = self.store.apply_rma_restock(rma_id, sku, restock_qty, store_name=store_name)
+            result = self.store.apply_rma_restock(
+                rma_id, sku, restock_qty, store_name=store_name, idempotency_key=idempotency_key
+            )
             if result["applied"] and self.reload_stock:
                 self.reload_stock(False)
             return result

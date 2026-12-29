@@ -11,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from jun_commerce.application.purchase_plans import PurchasePlans
+from jun_commerce.application.service_cases import canonical_rma_effect_key
 from jun_commerce.domain.service_compliance.models import RMARecord, RMAStage
 from jun_commerce.domain.shared import Money
 from jun_commerce.infrastructure.repositories.purchase_plans import SQLitePlanStore
@@ -31,16 +32,16 @@ def login(client, user):
     return {"Authorization": "Bearer " + response.json()["access_token"]}
 
 
-def dispose(client, qty):
-    headers = login(client, "cs_demo")
-    case = uuid4().hex
+def dispose(client, qty, *, user="cs_demo", case=None, return_no="RET-1"):
+    headers = login(client, user)
+    case = case or uuid4().hex
     commands = [
         dict(
             action="return",
             request_id=case,
             sku=SKU,
             order_no=ORDER,
-            return_no="RET-1",
+            return_no=return_no,
             requested_qty=3,
             reason="退货",
             review=PRIVATE,
@@ -178,12 +179,16 @@ def test_evidence_and_matching():
             == "no_refund_receipt"
         )
         assert not db.history(shop.store_id, "refund_check")
-        only = check(replace(refund("A"), received_qty=0, restock_qty=0, inspection_record=""))
+        only = check(
+            replace(
+                refund("A"), return_no="RET-A", received_qty=0, restock_qty=0, inspection_record=""
+            )
+        )
         assert only["status"] == "do_not_reverse" and not only["reversal_allowed"]
         missing = replace(
             line, record=replace(line.record, cogs_usd=None, cogs_local=None, cogs_cny=None)
         )
-        pending = check(refund("B"), [replace(shop, lines=(missing,))])
+        pending = check(replace(refund("B"), return_no="RET-B"), [replace(shop, lines=(missing,))])
         assert pending["status"] == "evidence_required" and not pending["reversal_allowed"]
         proof = dict(
             return_id="RET-1",
@@ -194,14 +199,30 @@ def test_evidence_and_matching():
         )
         verified = replace(shop, lines=(replace(line, refund_evidence=proof),))
         confirmed = replace(refund("C"), refund_amount=line.record.refund)
-        incomplete = check(replace(confirmed, rma_id="D", inspection_record=""), [verified])
+        incomplete = check(
+            replace(confirmed, rma_id="D", return_no="RET-D", inspection_record=""),
+            [replace(shop, lines=(replace(line, refund_evidence=dict(proof, return_id="RET-D")),))],
+        )
         assert incomplete["status"] == "evidence_required" and not incomplete["reversal_allowed"]
         supported = check(confirmed, [verified])
         assert supported["status"] == "reversal_supported" and supported["reversal_allowed"]
         assert "FIN-1" not in str(supported)
 
 
-def test_concurrent_restock_and_refund():
+@pytest.mark.parametrize("shared_return", [False, True])
+def test_concurrent_restock_and_refund(shared_return):
+    def identity(n):
+        return f"RMA-{n}" if shared_return else "A"
+
+    def effect(n):
+        if not shared_return:
+            return None
+        return (
+            canonical_rma_effect_key(" us-1842 ", "ret-1", identity(n))
+            if n % 2
+            else canonical_rma_effect_key(ORDER, "RET-1", identity(n))
+        )
+
     with closing(SQLitePlanStore(":memory:")) as stock, closing(journal(configured=False)) as db:
         snapshot = stock.stock()
         item = snapshot.products[0]
@@ -211,13 +232,17 @@ def test_concurrent_restock_and_refund():
         with ThreadPoolExecutor(4) as pool:
             results = list(
                 pool.map(
-                    lambda _: stock.apply_rma_restock("A", item.sku, 3, store_name="second"),
+                    lambda n: stock.apply_rma_restock(
+                        identity(n), item.sku, 3, store_name="second", idempotency_key=effect(n)
+                    ),
                     range(8),
                 )
             )
             checks = list(
                 pool.map(
-                    lambda _: record_rma_refund_linkage(db, shops, refund("A"), actor="cs_demo"),
+                    lambda n: record_rma_refund_linkage(
+                        db, shops, refund(identity(n)), actor="cs_demo"
+                    ),
                     range(8),
                 )
             )
@@ -246,3 +271,30 @@ def test_event_insert_failure_rolls_back_inventory():
         assert store.apply_rma_restock("B", sku, 3)["available_stock"] == (
             before.products[0].local_available + before.products[0].fba_available + 3
         )
+
+
+@pytest.mark.parametrize(
+    ("user", "number", "count"),
+    [("cs_demo", "RET-2", 2), ("ops_demo", "RET-1", 1), ("ops_demo", "ret-1", 1)],
+)
+def test_physical_return_effects(tmp_path, monkeypatch, user, number, count):
+    path = str(tmp_path / "stock.db")
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", path)
+    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_DB", str(tmp_path / "finance.db"))
+    monkeypatch.setenv("JUN_COMMERCE_SERVICE_DIR", str(tmp_path / "cases"))
+    with closing(SQLitePlanStore(path)) as stock:
+        snapshot = stock.stock()
+        item = snapshot.products[0].model_copy(update={"sku": SKU})
+        snapshot.products[:] = [item]
+        stock.import_stock(snapshot)
+        first = "a" * 31 + "1"
+        second = ("a" if count == 2 else "b") * 31 + "2"
+        with TestClient(create_app()) as client:
+            one = dispose(client, 3, case=first)
+            two = dispose(client, 3, case=second, user=user, return_no=number)
+            assert (one, two) == ("RMA-" + first.upper(), "RMA-" + second.upper())
+            assert stock.stock().products[0].local_available == item.local_available + 3 * count
+            with closing(journal()) as db:
+                checks = db.history("US-DEMO", "refund_check")
+                ids = [row["rma_id"] for events in checks.values() for row in events]
+                assert sorted(ids) == [one, two][:count]

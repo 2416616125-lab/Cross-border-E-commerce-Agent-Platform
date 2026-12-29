@@ -37,6 +37,7 @@ from jun_commerce.application.operations.statements import (
     update_issue,
 )
 from jun_commerce.application.profit_reconciliation_service import select_hypotheses
+from jun_commerce.application.service_cases import canonical_rma_effect_key
 from jun_commerce.config import AccountSettings
 from jun_commerce.domain.ads_operations import BusinessModel
 from jun_commerce.domain.profit_reconciliation import (
@@ -78,7 +79,7 @@ from jun_commerce.infrastructure.repositories.operations import (
 )
 
 from . import schemas as s
-from .deps import AppContainer
+from .deps import AppContainer, SupplyScenario
 from .operations_source import dataset_namespace, read_stores
 
 BASE = "/api/v1/operations/"
@@ -253,7 +254,12 @@ def journal(*, workbench: bool = False, configured: bool = True) -> OperationsSt
 
 
 def record_rma_refund_linkage(
-    store: OperationsStore, shops: Sequence[Shop], rma: RMARecord, *, actor: str
+    store: OperationsStore,
+    shops: Sequence[Shop],
+    rma: RMARecord,
+    *,
+    actor: str,
+    idempotency_key: str | None = None,
 ) -> dict[str, object]:
     matches = [
         (shop, line)
@@ -270,12 +276,21 @@ def record_rma_refund_linkage(
     if rma.stage is not RMAStage.DISPOSED or not rma.refund_executed or not receipt:
         return {"recorded": False, "reason": "no_refund_receipt"}
 
-    def history() -> list[Row]:
-        return store.history(shop.store_id, "refund_check").get(line.key, [])
-
-    previous = history()
+    key = idempotency_key or canonical_rma_effect_key(rma.order_no, rma.return_no, rma.rma_id)
+    history = store.history(shop.store_id, "refund_check")
     duplicate: dict[str, object] = {"recorded": False, "reason": "already_recorded"}
-    if any(row.get("rma_id") == rma.rma_id for row in previous):
+    # Older linkage events were grouped by order line alongside manual checks.
+    if key in history or any(
+        row.get("rma_id") == rma.rma_id
+        or (
+            item == line.key
+            and canonical_rma_effect_key(rma.order_no, row.get("return_no", ""), row["rma_id"])
+            == key
+        )
+        for item, events in history.items()
+        for row in events
+        if row.get("source") == "rma_linkage"
+    ):
         return duplicate
     _, rows = profit_report(shop, shop.coverage, [rma.sku], [rma.order_no])
     bridge = rows[0].bridge if rows else None
@@ -336,17 +351,25 @@ def record_rma_refund_linkage(
         note=note,
         source="rma_linkage",
     )
-    while True:
-        try:
-            store.append(shop.store_id, "refund_check", line.key, len(previous), actor, event)
-            return {"recorded": True, **event}
-        except ChangedError:
-            updated = history()
-            if any(row.get("rma_id") == rma.rma_id for row in updated):
-                return duplicate
-            if len(updated) <= len(previous):
-                raise
-            previous = updated
+    # Revision zero makes the journal's atomic append the cross-worker decision.
+    try:
+        store.append(shop.store_id, "refund_check", key, 0, actor, dict(event, order_line=line.key))
+    except ChangedError:
+        if key not in store.history(shop.store_id, "refund_check"):
+            raise
+        return duplicate
+    return {"recorded": True, **event}
+
+
+def _refund_checks(store: OperationsStore, shop: Shop) -> dict[str, list[Row]]:
+    checks: dict[str, list[Row]] = {}
+    for item, events in store.history(shop.store_id, "refund_check").items():
+        for event in events:
+            line = event.get("order_line", item)
+            checks.setdefault(line, []).append(
+                {k: v for k, v in event.items() if k != "order_line"}
+            )
+    return checks
 
 
 def _scope(account: Account) -> tuple[bool, list[Shop]]:
@@ -366,16 +389,27 @@ def _shop(account: Account, store_id: str, feature: FeatureCode) -> Shop:
     raise PermissionDenied("store")
 
 
+def _shop_cases(c: AppContainer, shop: Shop) -> list[SupplyScenario]:
+    cases = list(c.supply_cases.values())
+    if all(case.store_name == "default" for case in cases):
+        return cases
+    matches: dict[str, set[str]] = {}
+    for case in cases:
+        if case.store_name != "default" and case.store_name in (shop.store_id, shop.name):
+            matches.setdefault(case.sku, set()).add(case.store_name)
+    return [case for case in cases if matches.get(case.sku) == {case.store_name}]
+
+
 def _live_inventory(c: AppContainer, shop: Shop) -> Callable[[str], ProductPlan | None]:
-    cases = {
-        case.sku: case for case in sorted(c.supply_cases.values(), key=lambda case: case.as_of)
-    }
+    cases = {case.sku: case for case in sorted(_shop_cases(c, shop), key=lambda case: case.as_of)}
 
     @cache
     def read(sku: str) -> ProductPlan | None:
         case = cases.get(sku)
-        service = case.service if case else c.supply_chain_service
-        day = case.as_of if case else shop.as_of
+        if case is None:
+            return None
+        service = case.service
+        day = case.as_of
         stock = service.inventory_repo.get_inventory(sku, day)
         if stock is None:
             return None
@@ -407,8 +441,10 @@ def _supply_summary(c: AppContainer, shop: Shop, read: Callable[[str], ProductPl
         skus.update(shop.ads.plans)
         skus.update(f.sku for f in shop.ads.facts if f.store_id == shop.store_id)
     svc = c.supply_chain_service
-    keys = {case.key for case in c.supply_cases.values() if case.sku in skus}
-    if svc.checkpoint_repo:
+    scoped = _shop_cases(c, shop)
+    keys = {case.key for case in scoped if case.sku in skus}
+    # Standalone checkpoints carry a SKU but no store identity.
+    if scoped and scoped[0].store_name == "default" and svc.checkpoint_repo:
         keys.update(
             cp.idempotency_key for cp in svc.checkpoint_repo.list_all() if cp.sku_key in skus
         )
@@ -619,7 +655,7 @@ def bind_operations(
         shop = _shop(request.state.account, body.store_id, FeatureCode.PROFIT_RECONCILE)
         db = database()
         report, rows = _selected(shop, body, db.history(shop.store_id, "month"))
-        checks = db.history(shop.store_id, "refund_check")
+        checks = _refund_checks(db, shop)
         orders = {r.line.record.order_no for r in rows}
         matches: dict[str, list[Row]] = {}
         for batch in shop.batches:

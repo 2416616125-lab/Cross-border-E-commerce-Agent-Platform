@@ -298,7 +298,9 @@ def test_management_authorized_stores_and_read_only_supply(shop, monkeypatch):
     )
     service.draft_repo.get_by_idempotency_key.return_value = SimpleNamespace(sku_key=SKU)
     cases = {
-        key: SimpleNamespace(sku=SKU, key=key, as_of=shop.as_of, service=service)
+        key: SimpleNamespace(
+            sku=SKU, key=key, as_of=shop.as_of, service=service, store_name="default"
+        )
         for key in ("po", "draft")
     }
     container = SimpleNamespace(supply_cases=cases, supply_chain_service=service)
@@ -473,3 +475,39 @@ def test_http_store_scope_is_explicit(configured):
         with pytest.raises(PermissionDenied):
             repo.list_facts("US-DEMO")
         erp.list_ad_traffic.assert_not_called()
+
+
+@pytest.mark.parametrize("match", ["store_id", "name", "unmatched", "ambiguous", "default"])
+def test_live_stock_and_summary_are_store_scoped(shop, match):
+    def scenario(name, qty, key):
+        service = Mock()
+        service.inventory_repo.get_inventory.return_value = InventorySnapshot(qty, 0)
+        service.sales_repo.get_sales_windows.return_value = [SalesWindow(7, 70)]
+        service.in_transit_repo.list_in_transit.return_value = []
+        return SimpleNamespace(store_name=name, sku=SKU, key=key, service=service, as_of=shop.as_of)
+
+    local = scenario(getattr(shop, match, match), 0, "local")
+    other = scenario("B", 1000, "other")
+    cases = {"local": local, "other": other}
+    if match == "ambiguous":
+        local.store_name = shop.name
+        cases["alias"] = scenario(shop.store_id, 50, "alias")
+    service = Mock()
+    service.checkpoint_repo.list_all.return_value = [
+        SimpleNamespace(sku_key=SKU, idempotency_key="other")
+    ]
+    service.po_repo.get_by_idempotency_key.return_value = SimpleNamespace(
+        sku_key=SKU, status=PurchaseOrderStatus.PENDING_APPROVAL
+    )
+    container = SimpleNamespace(supply_cases=cases, supply_chain_service=service)
+    read = api._live_inventory(container, shop)
+    plan = read(SKU)
+    matched = match in ("store_id", "name")
+    if matched:
+        assert plan is not None and plan.inventory == 0
+    else:
+        assert plan is None
+    summary = api._supply_summary(container, shop, read)
+    assert summary["pending_pos"] == int(matched)
+    other.service.inventory_repo.get_inventory.assert_not_called()
+    service.inventory_repo.get_inventory.assert_not_called()
