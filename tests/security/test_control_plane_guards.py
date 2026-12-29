@@ -34,11 +34,17 @@ class GuardTests(TestCase):
         )
 
     def test_purchase_restore_monotonic_and_immutable(self):
+        self._check_restore(ActionType.PURCHASE_ORDER, "po")
+
+    def test_draft_restore_monotonic_and_immutable(self):
+        self._check_restore(ActionType.DRAFT, "sku")
+
+    def _check_restore(self, action, ref):
         ticket = self.plane.evaluate(
             ActionIntent(
                 "po",
-                ActionType.PURCHASE_ORDER,
-                "po",
+                action,
+                ref,
                 Money(60000000, "CNY"),
                 False,
                 "key",
@@ -58,7 +64,11 @@ class GuardTests(TestCase):
         for final in (executed, rejected):
             plane = ControlPlane(self.registry)
             restore = plane.restore_purchase_approval
+            with self.assertRaises(InvalidStateTransitionError):
+                restore(replace(pending, required_approvers=roles[:1]), record)
             restore(pending, record)
+            with self.assertRaises(InvalidStateTransitionError):
+                restore(replace(pending, intent_id="changed"), record)
             restore(partial, record)
             for invalid in (
                 pending,

@@ -18,9 +18,11 @@ CREATE TABLE IF NOT EXISTS purchase_runs (
 
 CREATE TABLE IF NOT EXISTS standalone_purchase_executions (
     run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
-    po_id TEXT UNIQUE NOT NULL, payload JSONB NOT NULL,
+    po_id TEXT UNIQUE, payload JSONB NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE standalone_purchase_executions ALTER COLUMN po_id DROP NOT NULL;
 
 CREATE TABLE IF NOT EXISTS procurement_previews (
     preview_id TEXT PRIMARY KEY, owner TEXT NOT NULL, payload JSONB NOT NULL,

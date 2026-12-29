@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -120,7 +121,11 @@ def test_standalone_sqlite_shared_replay_and_release(tmp_path, monkeypatch):
                 open_purchases=orders,
             )
         assert not right.open_purchases()
-        left.service.control_plane.approve_request(draft.approval_id, Role.APPROVER_MANAGER)
+        assert right.store.last_approval_sequence() == int(
+            draft.approval_id.removeprefix("approval-")
+        )
+        with right.tracking(None, approval_id=draft.approval_id, action="批准"):
+            right.service.control_plane.approve_request(draft.approval_id, Role.APPROVER_MANAGER)
         with left.tracking(None, run_id=draft.run_id, action="执行"):
             po = left.service.resume_run(draft.run_id, actor_role=Role.PLANNER)
         assert po.po_id and po.approval_id
@@ -133,6 +138,90 @@ def test_standalone_sqlite_shared_replay_and_release(tmp_path, monkeypatch):
         left.sync()
         assert len(left.store.standalone_executions()) == 1
         assert len(left.service.control_plane.ledger.query(object_ref=po.po_id)) == 1
+    finally:
+        left.store.close()
+        right.store.close()
+
+
+def test_commit_failure_restores_draft_and_sequence():
+    container = build_default_container()
+    plans = api.plan_service(container, use_environment=False)
+    real_transaction = plans.store.transaction
+    case = next(iter(container.supply_cases.values()))
+    key = "rollback"
+    plane = plans.service.control_plane
+    sequence = plane.ledger.next_sequence
+
+    @contextmanager
+    def failed_commit():
+        with real_transaction():
+            with patch.object(plans.store, "transaction", real_transaction):
+                yield
+            raise RuntimeError("commit failed")
+
+    def start():
+        with plans.replenishing(case.sku, key) as orders:
+            return case.service.run_end_to_end(
+                case.sku,
+                case.as_of,
+                actor_role=Role.PLANNER,
+                idempotency_key=key,
+                open_purchases=orders,
+            )
+
+    try:
+        with (
+            patch.object(plans.store, "transaction", failed_commit),
+            pytest.raises(RuntimeError, match="commit failed"),
+        ):
+            start()
+        assert plans.store.standalone_executions() == []
+        assert plane.ledger.next_sequence == sequence
+        assert not plans.service.list_checkpoints()
+        assert plans.service.draft_repo.get_by_idempotency_key(key) is None
+        with pytest.raises(KeyError):
+            plane.get_approval(f"approval-{sequence}")
+        draft = start()
+        assert draft.approval_id == f"approval-{sequence}"
+        with plans.tracking(None, approval_id=draft.approval_id, action="批准"):
+            plane.approve_request(draft.approval_id, Role.APPROVER_MANAGER)
+        with (
+            patch.object(plans.store, "transaction", failed_commit),
+            pytest.raises(RuntimeError, match="commit failed"),
+            plans.tracking(None, run_id=draft.run_id, action="执行"),
+        ):
+            plans.service.resume_run(draft.run_id, actor_role=Role.PLANNER)
+        assert plans.service.get_checkpoint(draft.run_id) == draft
+        assert plans.service.po_repo.get_by_idempotency_key(key) is None
+        assert plane.get_approval(draft.approval_id).state.value == "approved"
+        with plans.tracking(None, run_id=draft.run_id, action="执行"):
+            assert plans.service.resume_run(draft.run_id, actor_role=Role.PLANNER).po_id
+    finally:
+        plans.store.close()
+
+
+def test_replenish_ticket_without_workflow_can_be_rejected_on_other_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", str(tmp_path / "draft.db"))
+    container = build_default_container()
+    left = api.plan_service(container)
+    right = api.plan_service(build_default_container())
+    case = next(iter(container.supply_cases.values()))
+    try:
+        with left.replenishing(case.sku, None) as orders:
+            outcome = case.service.run_replenishment(
+                sku_key=case.sku,
+                as_of=case.as_of,
+                actor_role=Role.PLANNER,
+                idempotency_key="no-run",
+                open_purchases=orders,
+            )
+        ticket = outcome.control_plane_decision.approval_id
+        assert ticket and not right.open_purchases()
+        with right.tracking(None, approval_id=ticket, action="驳回"):
+            right.service.control_plane.reject_request(ticket, Role.APPROVER_MANAGER, "stop")
+        left.sync()
+        assert left.service.control_plane.get_approval(ticket).state.value == "rejected"
+        assert not right.service.list_checkpoints()
     finally:
         left.store.close()
         right.store.close()

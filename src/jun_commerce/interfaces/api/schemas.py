@@ -280,7 +280,7 @@ class PendingPurchase(BaseModel):
 class ApprovalDecisionRequest(RequestModel):
     claimed_role: object = Field(default=None, exclude=True)
     decision: Literal["approve", "reject"]
-    reason: str = ""
+    reason: str = Field(default="", pattern=r"^[^\x00]*$")
 
 
 class ApprovalDecisionResponse(BaseModel):

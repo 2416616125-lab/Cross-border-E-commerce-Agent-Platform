@@ -143,3 +143,58 @@ def test_original_worker_reconciles_other_worker_decision(decision):
             assert left.post(decide(line), json={"decision": "approve"}).status_code == 409
             assert right.get(PLANS).json()[0]["status"] == "rejected"
             assert stock(left)["open_purchase_qty"] == 0
+
+
+def test_draft_and_manual_approvals_are_separate_across_workers():
+    with TestClient(create_app()) as left, TestClient(create_app()) as right:
+        for client in (left, right):
+            client.headers.update(login(client))
+        sku = RED["sku_key"]
+        draft = left.post(RUNS, json={"sku": sku, "idempotency_key": "red-draft"}).json()
+        assert draft["approval_id"] and not draft["po_id"]
+        assert stock(right, sku)["open_purchase_qty"] == 0
+        line = execute_plan(right, submitted(right, "manual", MANUAL)).json()["lines"][0]
+        assert line["approval_id"] != draft["approval_id"]
+        approved = right.post(decide(draft), json={"decision": "approve"}).json()
+        assert approved["state"] == "approved" and approved["approval_id"] == draft["approval_id"]
+        assert right.get(PLANS).json()[0]["status"] == "pending_approval"
+        assert [entry["run"]["approval_id"] for entry in right.get(PENDING).json()] == [
+            line["approval_id"]
+        ]
+        assert stock(left, sku)["open_purchase_qty"] == 0
+        po = left.post(resume(draft), json={}).json()
+        assert po["po_id"] and po["approval_id"] not in (draft["approval_id"], line["approval_id"])
+        assert stock(right, sku)["open_purchase_qty"] == RED["order_qty"]
+        assert right.post(decide(draft), json={"decision": "reject"}).status_code == 409
+        assert right.get(PLANS).json()[0]["status"] == "pending_approval"
+
+
+def test_failed_decision_rolls_back_worker_and_allows_retry(monkeypatch):
+    with TestClient(create_app(), raise_server_exceptions=False) as client:
+        client.headers.update(login(client))
+        line = execute_plan(client, submitted(client, "manual", MANUAL)).json()["lines"][0]
+        service = client.app.state.container.supply_chain_service
+        ticket = line["approval_id"]
+        pending = service.control_plane.get_approval(ticket)
+        order = service.po_repo.get(line["po_id"])
+        assert pending.state.value == "pending"
+        assert order.status.value == "pending_approval"
+        invalid = {"decision": "reject", "reason": "bad\x00reason"}
+        assert client.post(decide(line), json=invalid).status_code == 422
+        assert service.control_plane.get_approval(ticket) == pending
+        assert service.po_repo.get(line["po_id"]) == order
+        writes = []
+
+        def fail(store, record):
+            writes.append(record.document.status)
+            raise RuntimeError("db write failed")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(PostgresPlanStore, "save", fail)
+            response = client.post(decide(line), json={"decision": "reject", "reason": "retry"})
+            assert response.status_code == 500 and writes == ["rejected"]
+        assert service.control_plane.get_approval(ticket) == pending
+        assert service.po_repo.get(line["po_id"]) == order
+        assert client.get(PENDING).json()[0]["run"]["approval_id"] == ticket
+        assert client.post(decide(line), json={"decision": "approve"}).json()["state"] == "approved"
+        assert client.post(resume(line), json={}).json()["erp_po_no"]

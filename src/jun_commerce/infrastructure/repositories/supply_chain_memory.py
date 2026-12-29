@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date
 from threading import RLock
 
@@ -54,6 +54,16 @@ class InMemoryDraftRepository:
         self._lock = RLock()
         self._data: dict[str, ReplenishmentDraft] = {}
 
+    def _purchase_rollback(self) -> Callable[[], None]:
+        with self._lock:
+            _data = self._data.copy()
+
+        def rollback() -> None:
+            with self._lock:
+                self._data = _data
+
+        return rollback
+
     def get_by_idempotency_key(self, idempotency_key: str) -> ReplenishmentDraft | None:
         with self._lock:
             return self._data.get(idempotency_key)
@@ -73,6 +83,18 @@ class InMemoryPurchaseOrderRepository:
         self._lock = RLock()
         self._orders: dict[str, PurchaseOrder] = {}
         self._ids: dict[str, str] = {}
+
+    def _purchase_rollback(self) -> Callable[[], None]:
+        with self._lock:
+            _orders = self._orders.copy()
+            _ids = self._ids.copy()
+
+        def rollback() -> None:
+            with self._lock:
+                self._orders = _orders
+                self._ids = _ids
+
+        return rollback
 
     def get(self, po_id: str) -> PurchaseOrder | None:
         with self._lock:

@@ -94,7 +94,7 @@ class SQLitePlanStore:
             );
             CREATE TABLE IF NOT EXISTS standalone_purchase_executions (
               run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
-              po_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL,
+              po_id TEXT UNIQUE, payload TEXT NOT NULL,
               updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE TABLE IF NOT EXISTS purchase_runs (
@@ -103,6 +103,21 @@ class SQLitePlanStore:
               plan_id TEXT NOT NULL REFERENCES purchase_plans(id)
             );
         """)
+
+        with self.transaction():
+            columns = self._db.execute("PRAGMA table_info(standalone_purchase_executions)")
+            if any(row[1] == "po_id" and row[3] for row in columns):
+                # SQLite cannot relax NOT NULL in place. Keep the original rows for rollback.
+                self._db.execute(
+                    "ALTER TABLE standalone_purchase_executions RENAME TO standalone_po_legacy"
+                )
+                self._db.execute("""CREATE TABLE standalone_purchase_executions (
+                    run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
+                    po_id TEXT UNIQUE, payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+                self._db.execute(
+                    "INSERT INTO standalone_purchase_executions SELECT * FROM standalone_po_legacy"
+                )
 
     def import_stock(self, snapshot: Snapshot) -> None:
         """A refresh replaces only the inventory snapshot, never plans, approvals or receipts."""
@@ -162,18 +177,36 @@ class SQLitePlanStore:
 
     def save_standalone_execution(self, execution: Execution) -> None:
         with self.transaction():
+            if execution.order is None and not execution.draft_only:
+                # Attach an existing replenishment ticket to its first actual workflow.
+                self._db.execute(
+                    """UPDATE standalone_purchase_executions SET run_id=?
+                       WHERE run_id=? AND approval_id=? AND po_id IS NULL""",
+                    (
+                        execution.run.run_id,
+                        f"draft:{execution.approval.approval_id}",
+                        execution.approval.approval_id,
+                    ),
+                )
             cursor = self._db.execute(
                 """INSERT INTO standalone_purchase_executions(run_id, approval_id, po_id, payload)
                    VALUES (?,?,?,?)
                    ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload,
+                       approval_id=excluded.approval_id, po_id=excluded.po_id,
                        updated_at=CURRENT_TIMESTAMP
-                   WHERE standalone_purchase_executions.approval_id=excluded.approval_id
-                     AND standalone_purchase_executions.po_id=excluded.po_id""",
+                   WHERE (standalone_purchase_executions.approval_id=excluded.approval_id
+                     AND (standalone_purchase_executions.po_id=excluded.po_id OR
+                          (standalone_purchase_executions.po_id IS NULL
+                           AND excluded.po_id IS NULL)))
+                     OR (standalone_purchase_executions.po_id IS NULL AND excluded.po_id IS NOT NULL
+                         AND standalone_purchase_executions.approval_id=?
+                         AND standalone_purchase_executions.approval_id<>excluded.approval_id)""",
                 (
                     execution.run.run_id,
                     execution.approval.approval_id,
-                    execution.order.po_id,
+                    execution.order.po_id if execution.order else None,
                     execution.model_dump_json(),
+                    execution.draft_approval.approval_id if execution.draft_approval else None,
                 ),
             )
             if cursor.rowcount != 1:
@@ -368,18 +401,36 @@ class PostgresPlanStore:
 
     def save_standalone_execution(self, execution: Execution) -> None:
         with self.transaction():
+            if execution.order is None and not execution.draft_only:
+                # Attach an existing replenishment ticket to its first actual workflow.
+                self._db.execute(
+                    """UPDATE standalone_purchase_executions SET run_id=%s
+                       WHERE run_id=%s AND approval_id=%s AND po_id IS NULL""",
+                    (
+                        execution.run.run_id,
+                        f"draft:{execution.approval.approval_id}",
+                        execution.approval.approval_id,
+                    ),
+                )
             cursor = self._db.execute(
                 """INSERT INTO standalone_purchase_executions(run_id, approval_id, po_id, payload)
                    VALUES (%s,%s,%s,%s::jsonb)
                    ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload,
+                       approval_id=excluded.approval_id, po_id=excluded.po_id,
                        updated_at=CURRENT_TIMESTAMP
-                   WHERE standalone_purchase_executions.approval_id=excluded.approval_id
-                     AND standalone_purchase_executions.po_id=excluded.po_id""",
+                   WHERE (standalone_purchase_executions.approval_id=excluded.approval_id
+                     AND (standalone_purchase_executions.po_id=excluded.po_id OR
+                          (standalone_purchase_executions.po_id IS NULL
+                           AND excluded.po_id IS NULL)))
+                     OR (standalone_purchase_executions.po_id IS NULL AND excluded.po_id IS NOT NULL
+                         AND standalone_purchase_executions.approval_id=%s
+                         AND standalone_purchase_executions.approval_id<>excluded.approval_id)""",
                 (
                     execution.run.run_id,
                     execution.approval.approval_id,
-                    execution.order.po_id,
+                    execution.order.po_id if execution.order else None,
                     execution.model_dump_json(),
+                    execution.draft_approval.approval_id if execution.draft_approval else None,
                 ),
             )
             if cursor.rowcount != 1:

@@ -1110,7 +1110,7 @@ def create_app(
         role = authenticated_role(key)
         case = supply_scenario(body)
         request_key = body.idempotency_key or uuid4().hex
-        with purchases.replenishing(case.sku, request_key) as orders:
+        with purchases.replenishing(case.sku, request_key, actor_role=role) as orders:
             checkpoint = case.service.run_end_to_end(
                 case.sku,
                 body.as_of or case.as_of,
@@ -1172,39 +1172,37 @@ def create_app(
             role = authenticated_role(key)
             RBACGuard.require(role, body.decision)
         service = c.supply_chain_service
-        purchases.sync()
         try:
-            approval = c.control_plane.get_approval(approval_id)
-        except KeyError as exc:
-            raise HTTPException(404, "Unknown approval") from exc
-        if account is not None:
-            role = derive_supply_chain_role(
-                account, for_approval=True, approval=approval, decision=body.decision
-            )
-            RBACGuard.require(role, body.decision)
-        po_id = approval.intent_id
-        po = service.po_repo.get(po_id)
-        if po is not None and po.approval_id != approval_id:
-            raise HTTPException(404, "Unknown purchase order approval")
-        try:
-            if po is None:
-                if body.decision == "approve":
-                    c.control_plane.approve_request(approval_id, role)
-                else:
-                    c.control_plane.reject_request(approval_id, role, body.reason)
-                snapshot = c.control_plane.get_approval(approval_id)
-            else:
-                with purchases.tracking(
-                    account,
-                    approval_id=approval_id,
-                    detail=body.reason,
-                    action="批准" if body.decision == "approve" else "驳回",
-                ):
+            with purchases.tracking(
+                account,
+                approval_id=approval_id,
+                detail=body.reason,
+                action="批准" if body.decision == "approve" else "驳回",
+            ):
+                try:
+                    approval = c.control_plane.get_approval(approval_id)
+                except KeyError as exc:
+                    raise HTTPException(404, "Unknown approval") from exc
+                if account is not None:
+                    role = derive_supply_chain_role(
+                        account, for_approval=True, approval=approval, decision=body.decision
+                    )
+                    RBACGuard.require(role, body.decision)
+                po_id = approval.intent_id
+                po = service.po_repo.get(po_id)
+                if po is not None and po.approval_id != approval_id:
+                    raise HTTPException(404, "Unknown purchase order approval")
+                if po is None:
                     if body.decision == "approve":
-                        snapshot = service.approve_purchase_order(po_id, role)
+                        c.control_plane.approve_request(approval_id, role)
                     else:
-                        service.reject_purchase_order(po_id, role, body.reason)
-                        snapshot = c.control_plane.get_approval(approval_id)
+                        c.control_plane.reject_request(approval_id, role, body.reason)
+                    snapshot = c.control_plane.get_approval(approval_id)
+                elif body.decision == "approve":
+                    snapshot = service.approve_purchase_order(po_id, role)
+                else:
+                    service.reject_purchase_order(po_id, role, body.reason)
+                    snapshot = c.control_plane.get_approval(approval_id)
         except UnauthorizedApproverError as exc:
             raise PermissionDenied("Not a required approver") from exc
         except (InvalidStateTransitionError, PurchaseOrderStateError) as exc:
@@ -1225,7 +1223,9 @@ def create_app(
         service = (
             c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
         )
-        with purchases.replenishing(case.sku, body.idempotency_key) as orders:
+        with purchases.replenishing(
+            case.sku, body.idempotency_key, actor_role=actor_role
+        ) as orders:
             # Implicit retries are scoped to the current demand. Explicit keys
             # still conflict if the caller changes quantities under the same key.
             default_key = case.key

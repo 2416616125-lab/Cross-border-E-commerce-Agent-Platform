@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from threading import Lock
 
 from jun_commerce.domain.supply_chain import CheckpointRepository, WorkflowCheckpoint
@@ -8,6 +9,18 @@ class InMemoryCheckpointStore(CheckpointRepository):
         self._lock = Lock()
         self._runs: dict[str, WorkflowCheckpoint] = {}
         self._keys: dict[str, str] = {}
+
+    def _purchase_rollback(self) -> Callable[[], None]:
+        with self._lock:
+            _runs = self._runs.copy()
+            _keys = self._keys.copy()
+
+        def rollback() -> None:
+            with self._lock:
+                self._runs = _runs
+                self._keys = _keys
+
+        return rollback
 
     def get(self, run_id: str) -> WorkflowCheckpoint | None:
         with self._lock:
