@@ -58,6 +58,7 @@ from jun_commerce.domain.shared import (
     RateConverter,
     StopReason,
 )
+from jun_commerce.domain.shared.text import unwrap_json_fence
 
 
 @dataclass(frozen=True)
@@ -315,6 +316,13 @@ class ProfitReconciliationService:
         return select_hypotheses(pack, report.discrepancies, self.llm)
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate selection field")
+    return fields
+
+
 def select_hypotheses(
     pack: EvidenceBackedHypothesisPack, items: Sequence[DiscrepancyItem], llm: LLMPort | None
 ) -> EvidenceBackedHypothesisPack:
@@ -349,4 +357,10 @@ def select_hypotheses(
         content = llm.complete(messages, temperature=0.0).content
     except Exception:
         return pack
-    return apply_hypothesis_template_selection(pack, items, content)
+    if not isinstance(content, str):
+        return pack
+    try:
+        rows = json.loads(unwrap_json_fence(content), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return pack
+    return apply_hypothesis_template_selection(pack, items, rows)

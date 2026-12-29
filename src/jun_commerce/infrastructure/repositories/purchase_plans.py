@@ -376,9 +376,18 @@ class PostgresPlanStore(_SupplierStore):
         self._active: ContextVar[psycopg.Connection[Row] | None] = ContextVar(
             "plan_connection", default=None
         )
+        self._supplier_table_ready = False
 
+    def supplier_overrides(self) -> dict[str, SupplierRecord]:
+        outermost = self._active.get() is None
         with self.transaction():
-            self._db.execute(_SUPPLIER_TABLE)
+            if not self._supplier_table_ready:
+                self._db.execute(_SUPPLIER_TABLE)
+            records = super().supplier_overrides()
+        # A nested transaction can still roll back the DDL.
+        if outermost:
+            self._supplier_table_ready = True
+        return records
 
     @property
     def _db(self) -> psycopg.Connection[Row]:

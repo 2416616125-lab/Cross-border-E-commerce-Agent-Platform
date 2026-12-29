@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -8,7 +7,6 @@ from datetime import date
 from enum import Enum
 
 from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money
-from jun_commerce.domain.shared.text import unwrap_json_fence
 
 from .models import (
     DeductionScopeItem,
@@ -443,22 +441,9 @@ def allowed_hypothesis_templates(item: DiscrepancyItem) -> tuple[HypothesisTempl
     )
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate selection field")
-    return fields
-
-
 def apply_hypothesis_template_selection(
-    pack: EvidenceBackedHypothesisPack, discrepancies: Sequence[DiscrepancyItem], raw_response: str
+    pack: EvidenceBackedHypothesisPack, discrepancies: Sequence[DiscrepancyItem], rows: object
 ) -> EvidenceBackedHypothesisPack:
-    if not isinstance(raw_response, str):
-        return pack
-    try:
-        rows = json.loads(unwrap_json_fence(raw_response), object_pairs_hook=_unique_fields)
-    except (ValueError, RecursionError):
-        return pack
     if (
         not isinstance(rows, list)
         or len(rows) != len(pack.hypotheses)

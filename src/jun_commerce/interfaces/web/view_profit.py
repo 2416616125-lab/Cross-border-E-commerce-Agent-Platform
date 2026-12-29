@@ -151,13 +151,15 @@ def _show_order(bridge: Bridge, *, manual: bool = False) -> None:
             currency = bridge["currency"]
             cost = bridge.get("cogs_converted") or bridge.get("cogs_usd")
             if isinstance(cost, dict):
-                cost = amount(cost["cents"])
-            pair = (str(fx["base_currency"]), str(fx["quote_currency"]))
-            operator = {("CNY", currency): "×", (currency, "CNY"): "÷"}.get(pair)
+                cost = f"{Decimal(cost['cents']) / 100:.2f}"
+            base, quote = fx.get("base_currency"), fx.get("quote_currency")
+            pair = f"{base}/{quote}" if base and quote else str(fx.get("direction") or "")
+            direction = fx.get("direction") or pair
+            operator = {f"CNY/{currency}": "×", f"{currency}/CNY": "÷"}.get(pair)
             if operator and cost is not None:
                 st.text(
                     f"商品成本 {bridge['cogs_cny']} CNY {operator} {fx['rate']} = {cost} {currency}"
-                    f"　 /　 {fx['direction']}　 /　 {fx['fx_date']}　 /　 来源 {source}"
+                    f"　 /　 {direction}　 /　 {fx['fx_date']}　 /　 来源 {source}"
                 )
     if bridge["stop_reason"] == "missing_fx":
         st.warning("缺少历史汇率。请补齐订单汇率、日期和来源，再核定商品成本与利润。")
@@ -220,7 +222,7 @@ def _show_order(bridge: Bridge, *, manual: bool = False) -> None:
                     bridge["business_date"],
                     bridge["as_of"],
                     bridge["caliber_version"],
-                    fx.get("direction") if fx else None,
+                    direction if fx else None,
                     fx.get("fx_date") if fx else None,
                     fx.get("fx_source") if fx else None,
                     option(str(row["item_name"])),
@@ -256,7 +258,9 @@ def _refund_check(client: WorkbenchApiClient, shop: Row, line: Row) -> None:
             st.warning("需先核定原始商品成本。")
             return
         with st.form(
-            "refund-" + token(shop["store_id"], line), border=False, enter_to_submit=False
+            "refund-" + token(shop["store_id"], line["id"], evidence),
+            border=False,
+            enter_to_submit=False,
         ):
             cols = st.columns(4)
             kind = cols[0].selectbox(

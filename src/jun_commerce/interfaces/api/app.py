@@ -10,7 +10,7 @@ from dataclasses import fields, is_dataclass, replace
 from datetime import date
 from decimal import Decimal
 from enum import Enum
-from threading import Lock
+from threading import Lock, RLock
 from typing import Annotated
 from uuid import uuid4
 
@@ -607,6 +607,7 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
+    c.control_plane._bind_shared_lock(RLock())
     configured_service = bool(c.settings.service_api_key) or (
         container is not None
         and (

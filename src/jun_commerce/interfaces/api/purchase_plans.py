@@ -391,12 +391,14 @@ def _bind_inventory(
             raise _CatalogValidationError from None
 
         if isinstance(client, ERPStubAdapter):
+            # Only imported offers and reviewed overrides can extend the ERP catalog.
             client.include_suppliers(
                 q.supplier_id
-                for case in staged.supply_cases.values()
+                for key, case in staged.supply_cases.items()
                 if case.service.supplier_catalog
                 for q in case.service.supplier_catalog.list_candidates(case.sku)
                 if q.compliance == "ok"
+                and (key not in baseline.supply_cases or q.supplier_id in changes)
             )
         if not blocked:
             # Keep references held by callers valid after successful validation.

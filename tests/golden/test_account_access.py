@@ -71,8 +71,9 @@ def test_workbench_change_and_admin_reset(monkeypatch):
 
         click("退出登录")
         login("admin")
-        page.sidebar.radio[1].set_value("账号启停").run()
-        page.selectbox(key="status_user").set_value("buyer_demo").run()
+        page.sidebar.radio[1].set_value("账号管理").run()
+        page.text_input(key="account_query").input("buyer_demo").run()
+        click("账号启停")
         page.text_input(key="reset-new-buyer_demo").input("changed-again")
         page.text_input(key="reset-confirm-buyer_demo").input("changed-again")
         page.checkbox(key="reset-ok-buyer_demo").check()
