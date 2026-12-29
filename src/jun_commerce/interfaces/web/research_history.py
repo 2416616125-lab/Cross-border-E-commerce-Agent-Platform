@@ -225,21 +225,9 @@ _DECIMALS = {
     "total_score",
     *SCORE_DIMENSIONS,
 }
-_STRUCTURED_FIELDS = {
-    "node_id",
-    "asin",
-    "record_id",
-    "sku",
-    "sku_key",
-    "category_id",
-    "product_id",
-    "supplier_id",
-    "offer_id",
-    "updated_at",
-    "created_at",
-    "as_of",
-    "date",
-}
+_CATEGORY_TREE = (
+    Path(__file__).resolve().parents[4] / "data/golden/product_research/categories.json"
+)
 _ISO_TIMESTAMP = re.compile(
     r"(?<!\w)[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?(?!\w|[.+-][0-9])"
@@ -278,10 +266,20 @@ def _parameters(values: dict[str, str]) -> dict[str, str]:
     return {k: _target(v) for k, v in values.items() if k in _PARAMS and v}
 
 
-def _project(value: Any, allowed: frozenset[str], *, stage: str = "") -> Any:
+def _project(
+    value: Any,
+    allowed: frozenset[str],
+    *,
+    stage: str = "",
+    catalog: frozenset[tuple[str, str]] = frozenset(),
+) -> Any:
     """Copy only result fields understood by the replay view, including nested lists."""
     if isinstance(value, dict):
         result: dict[str, object] = {}
+        if stage == "category" and value.get("source") == "memory.categories":
+            catalog = frozenset(
+                _category_ids(json.loads(_CATEGORY_TREE.read_text(encoding="utf-8")))
+            )
         for key, child in value.items():
             if key not in allowed:
                 continue
@@ -296,6 +294,8 @@ def _project(value: Any, allowed: frozenset[str], *, stage: str = "") -> Any:
                 keys = frozenset("12345")
             elif key == "paid_requests":
                 keys = frozenset({"source", "outcome"})
+            if key in ("node_id", "asin") and isinstance(child, int):
+                child = str(child)
             if isinstance(child, str):
                 if key in _DECIMALS and re.fullmatch(r"-?\d{1,8}\.\d+(?:E[+-]?\d+)?", child):
                     result[key] = child
@@ -313,21 +313,24 @@ def _project(value: Any, allowed: frozenset[str], *, stage: str = "") -> Any:
                 elif key == "updated_at" and _valid_timestamp(child):
                     result[key] = child
                 else:
-                    privacy = analyze_privacy(child)
-                    # Catalog identifiers can resemble phone numbers in free text.
+                    pair = (child, str(value.get("bsr_baseline")))
                     if (
-                        key in _STRUCTURED_FIELDS
-                        and re.fullmatch(r"[A-Za-z0-9._:-]+", child)
-                        and set(privacy.detected_types) <= {"phone", "private_number"}
+                        key == "node_id"
+                        and type(value.get("bsr_baseline")) is int
+                        and pair in catalog
                     ):
                         result[key] = child
                     else:
-                        result[key] = privacy.redacted_text
+                        result[key] = analyze_privacy(child).redacted_text
                 continue
-            result[key] = _project(child, keys)
+            result[key] = _project(
+                child,
+                keys,
+                catalog=catalog if key in ("data", "nodes", "children") else frozenset(),
+            )
         return result
     if isinstance(value, list):
-        return [_project(child, allowed) for child in value]
+        return [_project(child, allowed, catalog=catalog) for child in value]
     if isinstance(value, str) and not _safe_text(value):
         raise ValueError("结果含有无法安全归档的内容。")
     if value is None or isinstance(value, (int, float, bool, str)):
@@ -364,7 +367,11 @@ def _report_text(report: str, stages: Sequence[dict[str, object]]) -> str:
         if isinstance(updated_at, str) and _valid_timestamp(updated_at):
             timestamps.add(updated_at)
         data = row.get("data")
-        if row.get("stage") == "category" and isinstance(data, dict):
+        if (
+            row.get("stage") == "category"
+            and row.get("source") == "memory.categories"
+            and isinstance(data, dict)
+        ):
             categories.update(_category_ids(data.get("nodes")))
 
     spans: list[tuple[int, int]] = [
@@ -430,26 +437,15 @@ def _completion(
 
 
 def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatResponse:
-    if (
-        chat.intent == "full_pipeline"
-        and chat.mode == "full_pipeline"
-        and chat.report_markdown
-        and chat.pipeline_stage_results
-    ):
-        stages = [_stage(row) for row in chat.pipeline_stage_results]
-        tool = None
-    elif chat.intent in _STAGES and chat.tool_result and chat.mode in ("single_tool", "qna"):
-        stages = []
-        tool = _project(chat.tool_result, _RESULT, stage=chat.intent)
-        if not isinstance(tool, dict) or (not tool.get("data") and not tool.get("error")):
-            raise ValueError("单项调研缺少可保存的结果。")
-    else:
-        raise ValueError("仅可保存完整调研或单项调研结果。")
+    if chat.intent not in _STAGES or chat.mode != "single_tool" or not chat.tool_result:
+        raise ValueError("单项调研缺少可保存的结果。")
+    tool = _project(chat.tool_result, _RESULT, stage=chat.intent)
+    if not isinstance(tool, dict) or (not tool.get("data") and not tool.get("error")):
+        raise ValueError("单项调研缺少可保存的结果。")
     title = _target(chat.keyword)
     metadata = chat.model_dump(include=set(_USAGE))
-    if not stages:
-        metadata["report_markdown"] = ""
-    usage = _completion(metadata, title, chat.marketplace.value if chat.marketplace else "", stages)
+    metadata["report_markdown"] = ""
+    usage = _completion(metadata, title, chat.marketplace.value if chat.marketplace else "", ())
     return ProductResearchChatResponse(
         intent=chat.intent,
         intent_source=chat.intent_source,
@@ -459,8 +455,7 @@ def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatRespon
         mode=chat.mode,
         answer="",
         tool_result=tool,
-        pipeline_stages=[str(row["stage"]) for row in stages if row.get("status") != "skipped"],
-        pipeline_stage_results=stages,
+        pipeline_stages=[],
         **usage,
     )
 
@@ -472,6 +467,14 @@ def project_safe_record(item: Snapshot) -> Snapshot:
     estimate = None
     events: list[dict[str, object]] = []
     if item.chat is not None:
+        if (
+            item.stream
+            or item.estimate is not None
+            or item.chat.answer
+            or item.chat.intent_source is not None
+            or inputs.get("tool") != item.chat.intent
+        ):
+            raise ValueError("选品问答仅保留在当前会话。")
         chat = _chat_result(item.chat)
         title = chat.keyword
     elif item.estimate is not None:
@@ -563,8 +566,10 @@ class ResearchHistory:
             yield db
 
     def save(self, item: Snapshot, kind: str, status: str) -> None:
-        item = project_safe_record(item)
-        if kind not in {"完整调研", "单项查询", "单品利润测算", "选品问答"} or status not in {
+        expected = (
+            "单项查询" if item.chat else "单品利润测算" if item.estimate is not None else "完整调研"
+        )
+        if kind != expected or status not in {
             "未完成",
             "需补充信息",
             "已测算",
@@ -572,9 +577,9 @@ class ResearchHistory:
             "部分数据缺失",
             "查询已完成",
             "调研完成",
-            "问答已完成",
         }:
             raise ValueError("无效的记录类型或状态。")
+        item = project_safe_record(item)
         with self._connect() as db:
             db.execute(
                 "INSERT INTO research_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

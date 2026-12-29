@@ -542,7 +542,6 @@ class _Task:
     finished: float | None = None
     record_id: str = field(default_factory=lambda: uuid4().hex)
     storage_error: bool = False
-    saved_record_id: str | None = None
     estimate: dict[str, object] | None = None
 
     @property
@@ -727,7 +726,7 @@ class _Task:
         self.finished = monotonic()
         try:
             # Never save rejected inputs or raw exceptions.
-            if history and (self.chat or self.events or self.estimate):
+            if history and not _is_question(self) and (self.chat or self.events or self.estimate):
                 history.save(self.snapshot(), self.kind, self._final_status())
         except (sqlite3.Error, OSError, ValueError, TypeError):
             self.storage_error = True
@@ -1083,26 +1082,29 @@ class _Node:
     metric: str = ""
 
 
+_TERMINAL_STATUSES = ("completed", "failed", "stopped")
+
+
 def _pipeline_nodes(task: _Task, rows: dict[str, dict[str, Any]]) -> list[_Node]:
     order = [stage.value for stage in PIPELINE_STAGE_ORDER]
     executed = [
-        key
-        for key in order
-        if key in rows and rows[key].get("status") not in ("skipped", "pending", "running")
+        key for key in order if key in rows and rows[key].get("status") in _TERMINAL_STATUSES
     ]
     stop = executed[-1] if task.stop and executed else None
-    finished = bool(task.stop or task.complete or task.done.is_set())
+    finished = bool(
+        task.stop
+        or task.done.is_set()
+        or any(event.get("event") in ("complete", "early_stop", "done") for event in task.events)
+    )
     live = not (finished or task.error)
     nodes = []
     for key in order:
-        if live and (
-            (not rows and key == order[0]) or rows.get(key, {}).get("status") == "running"
-        ):
+        if live and rows.get(key, {}).get("status") == "running":
             nodes.append(_Node(key, "running", "进行中"))
         elif key in executed:
             row = rows[key]
-            label = _stage_label(row) if row.get("status") else "完成"
-            state = "stopped" if key == stop or row.get("status") == "failed" else "done"
+            label = "已停止" if row["status"] == "stopped" else _stage_label(row)
+            state = "stopped" if key == stop or row["status"] in ("failed", "stopped") else "done"
             if key == stop:
                 label = "提前停止"
             nodes.append(_Node(key, state, label, _stage_metric(row)))
@@ -1154,11 +1156,7 @@ def _flow(task: _Task, rows: dict[str, dict[str, Any]]) -> tuple[list[_Node], st
 
 def _progress(task: _Task) -> None:
     by_stage = {row["stage"]: row for row in task.stages}
-    completed = [
-        row
-        for row in by_stage.values()
-        if row.get("status") not in ("skipped", "pending", "running")
-    ]
+    completed = [row for row in by_stage.values() if row.get("status") in _TERMINAL_STATUSES]
     n = len(completed)
     elapsed = int((task.finished or monotonic()) - task.started)
     with panel("stage_status"):
@@ -1416,7 +1414,7 @@ def _usage(task: _Task) -> None:
 def _early_summary(task: _Task, data: dict[str, dict[str, Any]]) -> None:
     trend = data.get("trend", {})
     cost = data.get("profit", {})
-    reached = sum(row["status"] != "skipped" for row in task.stages)
+    reached = len({r["stage"] for r in task.stages if r.get("status") in _TERMINAL_STATUSES})
     with panel("stop_detail", "停止依据", f"已执行 {reached} 步，跳过 {9 - reached} 步"):
         if cost.get("net_profit"):
             st.html(
@@ -1469,7 +1467,7 @@ def _report(task: _Task) -> None:
     market = overview.get("marketplace", task.market)
     score = data.get("score", {}).get("total_score")
     margin = profit.get("profit_margin_pct")
-    executed = [r for r in stages if r.get("status") != "skipped"]
+    executed = [r for r in stages if r.get("status") in _TERMINAL_STATUSES]
     metrics: list[tuple[str, object]] = [("已执行", f"{len(executed)} / 9")]
     if task.stop and executed:
         metrics.append(("停止阶段", RESEARCH_STAGE_NAMES[executed[-1]["stage"]]))
@@ -1869,8 +1867,8 @@ def _record_detail(task: _Task, *, from_question: bool = False) -> None:
                 type="primary",
                 on_click="ignore",
             )
-    if from_question and not task.saved_record_id:
-        st.caption("这份报告不会自动保存。请在离开问答前保存或导出。")
+    if from_question:
+        st.caption("这份报告仅在当前问答中可见。请在离开前导出。")
     else:
         presentation.copy_field("记录编号", task.record_id)
     if task.estimate is not None:
@@ -1927,46 +1925,6 @@ def _full_research(
     st.rerun()
 
 
-def _open_saved(record_id: str) -> None:
-    st.session_state["rs_detail"] = record_id
-    go(RESEARCH, "调研记录与报告")
-
-
-def _question_save(session: _ResearchSession, task: _Task) -> None:
-    archive = session.archive
-    if archive is None or not task.done.is_set() or task.error or not task.chat:
-        return
-    if not _is_question(task):
-        return
-    tool = task.chat.tool_result
-    if not task.has_report and (
-        task.chat.mode != "single_tool" or not tool or tool.get("error") or tool.get("data") is None
-    ):
-        st.info("当前问答没有可归档的结构化调研结果，仍可在此查看。")
-        return
-    action = st.empty()
-    if not task.saved_record_id and action.button(
-        "保存到调研记录", icon=":material/bookmark_add:", key=f"rs_save_{task.record_id}"
-    ):
-        with session.lock:
-            if session.task is not task or session.archive is not archive:
-                return
-            if not task.saved_record_id:
-                try:
-                    archive.save(task.snapshot(), task.kind, task.status)
-                except ValueError:
-                    st.info("当前结果缺少可安全归档的调研对象或数据，仍可在此查看。")
-                    return
-                except (sqlite3.Error, OSError, TypeError):
-                    st.warning("保存失败，当前结果仍可查看。请检查本机存储后再试。")
-                    return
-                task.saved_record_id = task.record_id
-                presentation.notify("已保存到调研记录")
-    if task.saved_record_id:
-        action.caption("已保存到调研记录")
-        st.button("查看已保存报告", on_click=_open_saved, args=(task.saved_record_id,))
-
-
 def _question_result(task: _Task) -> None:
     if not task.done.is_set():
         _pending(task)
@@ -2000,21 +1958,19 @@ def _quick_research(
     task = session.task if session.task and _is_question(session.task) else None
     if task and task.has_report and st.session_state.get("rs_chat_report") == task.record_id:
         _record_detail(task, from_question=True)
-        _question_save(session, task)
         return
     with panel("quick_search", "咨询选品问题"):
         # Mount a fresh scroll area so a long previous result cannot hide the new answer.
         with st.container(key=f"rs_dialog_{task.record_id if task else 'empty'}"):
             if task:
                 _question_result(task)
-                _question_save(session, task)
                 if busy and task.done.is_set():
                     st.rerun()
             else:
                 st.html(
                     f'<div class="jc-question-start"><img src="{_RESEARCH_ICON}" alt="">'
                     "<h2>想调研哪款商品？</h2>"
-                    "<p>每次独立作答，问答不会自动保存。请勿输入客户信息。</p></div>"
+                    "<p>每次独立作答，问答仅保留在当前会话。请勿输入客户信息。</p></div>"
                 )
                 if client.offline:
                     st.info("当前使用离线样本，分析结果仅供参考。", icon=":material/info:")
@@ -2241,8 +2197,6 @@ def research(
             lock=session.lock,
             history=[item for item in session.history if not _is_question(item)],
         )
-        if session.task and not hasattr(session.task, "saved_record_id"):
-            session.task.saved_record_id = None
     session.archive = archive
     section = active_section() or "选品问答"
     if section != "选品问答":
