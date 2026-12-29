@@ -35,6 +35,7 @@ from jun_commerce.domain.supply_chain.supplier_scoring import (
     SupplierSelectionResult,
 )
 from jun_commerce.infrastructure.erp import (
+    ERPAdTrafficRepository,
     ERPStubAdapter,
     JunCommerceERPAdapter,
     build_erp_adapter,
@@ -268,6 +269,15 @@ def build_research_service(settings: Settings, llm: LLMPort | None) -> Streaming
     )
 
 
+def _ad_traffic_repository(
+    erp: JunCommerceERPAdapter, settings: Settings
+) -> ERPAdTrafficRepository:
+    store = (settings.service_store_name or "").strip()
+    return ERPAdTrafficRepository(
+        erp, allowed_store_ids=frozenset({store}) if store else frozenset()
+    )
+
+
 def build_default_container(
     settings: Settings | None = None,
     *,
@@ -356,6 +366,8 @@ def build_default_container(
             }
         )
     )
+    if isinstance(erp, JunCommerceERPAdapter):
+        ads[DEFAULT_ADS_CASE].service.traffic_repo = _ad_traffic_repository(erp, settings)
     for scenario in cases.values():
         scenario.service.erp_port = erp
         if not offline:
@@ -461,6 +473,7 @@ def build_workbench_container(
         if not isinstance(erp, JunCommerceERPAdapter):
             raise ValueError("Expected HTTP ERP adapter")
         runtime.erp_client = erp
+        runtime.ads_service.traffic_repo = _ad_traffic_repository(erp, configured)
         runtime.supply_chain_service.erp_port = erp
         for scenario in runtime.supply_cases.values():
             scenario.service.erp_port = erp

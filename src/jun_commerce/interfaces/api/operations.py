@@ -4,6 +4,8 @@ import os
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
+from functools import cache
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -11,17 +13,18 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import Field
 
-from jun_commerce.application.operations.advertising import AdScope, ad_report
+from jun_commerce.application.operations.advertising import AdScope, ad_report, inventory_horizon
 from jun_commerce.application.operations.followup import (
     EvidenceChangedError,
     advance,
     make_task,
     visible,
 )
-from jun_commerce.application.operations.overview import inbox, management_report
+from jun_commerce.application.operations.overview import inbox, management_report, portfolio_summary
 from jun_commerce.application.operations.reporting import (
     ComputedLine,
     Period,
+    ProductPlan,
     Row,
     Shop,
     profit_report,
@@ -34,6 +37,7 @@ from jun_commerce.application.operations.statements import (
 )
 from jun_commerce.application.profit_reconciliation_service import select_hypotheses
 from jun_commerce.config import AccountSettings
+from jun_commerce.domain.ads_operations import BusinessModel
 from jun_commerce.domain.profit_reconciliation import (
     DiscrepancyItem,
     EvidenceBackedHypothesisPack,
@@ -61,6 +65,8 @@ from jun_commerce.domain.profit_reconciliation.p1_analysis import (
 from jun_commerce.domain.shared import LLMMessage, LLMPort, Money
 from jun_commerce.domain.shared.accounts import Account, FeatureCode, has_feature, require_feature
 from jun_commerce.domain.shared.control_plane import PermissionDenied
+from jun_commerce.domain.supply_chain import PurchaseOrderStatus
+from jun_commerce.domain.supply_chain.replenishment import select_daily_avg
 from jun_commerce.infrastructure.repositories.operations import (
     ChangedError,
     OperationsJournal,
@@ -258,6 +264,75 @@ def _shop(account: Account, store_id: str, feature: FeatureCode) -> Shop:
         if shop.store_id == store_id:
             return shop
     raise PermissionDenied("store")
+
+
+def _live_inventory(c: AppContainer, shop: Shop) -> Callable[[str], ProductPlan | None]:
+    cases = {
+        case.sku: case for case in sorted(c.supply_cases.values(), key=lambda case: case.as_of)
+    }
+
+    @cache
+    def read(sku: str) -> ProductPlan | None:
+        case = cases.get(sku)
+        service = case.service if case else c.supply_chain_service
+        day = case.as_of if case else shop.as_of
+        stock = service.inventory_repo.get_inventory(sku, day)
+        if stock is None:
+            return None
+        if stock.has_negative_inventory:
+            raise ValueError("Invalid supply inventory")
+        daily = select_daily_avg(service.sales_repo.get_sales_windows(sku, day))
+        inbound = [
+            item
+            for item in service.in_transit_repo.list_in_transit(sku, day)
+            if item.confirmed and item.qty > 0 and item.eta_available >= day
+        ]
+        eta = min((i.eta_available for i in inbound), default=None)
+        static = shop.ads.plans.get(sku) if shop.ads else None
+        return ProductPlan(
+            static.mode if static else BusinessModel.BOUTIQUE,
+            static.goal if static else "库存控险",
+            stock.on_hand + stock.fba,
+            daily or (static.daily_units if static else Decimal(0)),
+            sum(i.qty for i in inbound if i.eta_available == eta),
+            eta,
+        )
+
+    return read
+
+
+def _supply_summary(c: AppContainer, shop: Shop, read: Callable[[str], ProductPlan | None]) -> Row:
+    skus = set(shop.products)
+    if shop.ads:
+        skus.update(shop.ads.plans)
+        skus.update(f.sku for f in shop.ads.facts if f.store_id == shop.store_id)
+    svc = c.supply_chain_service
+    keys = {case.key for case in c.supply_cases.values() if case.sku in skus}
+    if svc.checkpoint_repo:
+        keys.update(
+            cp.idempotency_key for cp in svc.checkpoint_repo.list_all() if cp.sku_key in skus
+        )
+    active = pending = high = 0
+    for key in keys:
+        po = svc.po_repo.get_by_idempotency_key(key)
+        if po:
+            pending += int(po.sku_key in skus and po.status == PurchaseOrderStatus.PENDING_APPROVAL)
+        else:
+            draft = svc.draft_repo.get_by_idempotency_key(key)
+            if draft and draft.sku_key in skus:
+                active += 1
+    for sku in skus:
+        live = read(sku)
+        plan = live or (shop.ads.plans.get(sku) if shop.ads else None)
+        if not plan:
+            continue
+        cover, eta, risk_eta = inventory_horizon(plan, shop.as_of)
+        if not plan.inventory or (
+            (live is not None or (cover is not None and eta is not None and eta >= 0))
+            and (cover or Decimal(0)) < risk_eta
+        ):
+            high += 1
+    return dict(active_drafts=active, pending_pos=pending, high_risk_skus=high)
 
 
 def _owners(c: AppContainer, account: Account, shop: Shop, grant: FeatureCode) -> list[str]:
@@ -638,6 +713,7 @@ def bind_operations(
             body.scope(shop),
             finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE),
             group=body.group,
+            live_inventory=_live_inventory(current(), shop),
         )
         report["owners"] = _owners(current(), actor, shop, FeatureCode.ADS_OPERATE)
         return report
@@ -646,8 +722,15 @@ def bind_operations(
     def create_task(request: Request, body: NewTask) -> Row:
         actor = request.state.account
         shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        live = _live_inventory(current(), shop)
         owners = _owners(current(), actor, shop, FeatureCode.ADS_OPERATE)
-        task = make_task(shop, actor.username, body.model_dump(mode="json"), owners)
+        task = make_task(
+            shop,
+            actor.username,
+            body.model_dump(mode="json"),
+            owners,
+            live,
+        )
         db = database()
         prior = db.history(shop.store_id, "task").get(task["key"])
         if prior:
@@ -657,16 +740,27 @@ def bind_operations(
         else:
             events = [db.append(shop.store_id, "task", task["key"], 0, actor.username, task)]
         return visible(
-            shop, events, actor, finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE)
+            shop,
+            events,
+            actor,
+            finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE),
+            live_inventory=live,
         )
 
     @api.post(BASE + "tasks")
     def tasks(request: Request, body: StoreQuery) -> Row:
         actor = request.state.account
         shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        live = _live_inventory(current(), shop)
         history = database().history(shop.store_id, "task")
         items = [
-            visible(shop, events, actor, finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE))
+            visible(
+                shop,
+                events,
+                actor,
+                finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE),
+                live_inventory=live,
+            )
             for events in history.values()
         ]
         return dict(
@@ -678,45 +772,74 @@ def bind_operations(
     def task_action(request: Request, body: TaskAction) -> Row:
         actor = request.state.account
         shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        live = _live_inventory(current(), shop)
         db = database()
-        history = db.history(shop.store_id, "task").get(body.key)
-        if not history or history[-1]["version"] != body.version:
-            raise ChangedError
-        fields = advance(
-            shop,
-            history[-1],
-            body.model_dump(mode="json"),
-            actor,
-            _owners(current(), actor, shop, FeatureCode.ADS_OPERATE),
-            current().control_plane,
-            _today(),
-        )
-        if body.action == "preview":
-            return dict(status="preview", plan=fields["plan"], external_write=False)
-        event = db.append(shop.store_id, "task", body.key, body.version, actor.username, fields)
+        plane = current().control_plane
+        with plane._ad_task_transition():
+            history = db.history(shop.store_id, "task").get(body.key)
+            if not history or history[-1]["version"] != body.version:
+                raise ChangedError
+            fields = advance(
+                shop,
+                history[-1],
+                body.model_dump(mode="json"),
+                actor,
+                _owners(current(), actor, shop, FeatureCode.ADS_OPERATE),
+                plane,
+                _today(),
+                live,
+            )
+            if body.action == "preview":
+                return dict(status="preview", plan=fields["plan"], external_write=False)
+            event = db.append(shop.store_id, "task", body.key, body.version, actor.username, fields)
         return visible(
-            shop, [*history, event], actor, finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE)
+            shop,
+            [*history, event],
+            actor,
+            finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE),
+            live_inventory=live,
         )
 
     @api.post(BASE + "management")
     def overview(request: Request, body: OverviewQuery) -> Row:
         account: Account = request.state.account
-        shop = _shop(account, body.store_id, FeatureCode.MANAGEMENT_VIEW)
+        require_feature(account, FeatureCode.MANAGEMENT_VIEW)
+        _, stores = _scope(account)
+        shop = next((store for store in stores if store.store_id == body.store_id), None)
+        if shop is None:
+            raise PermissionDenied("store")
+        period = body.period(shop)
+        c = current()
+        readers = {store.store_id: _live_inventory(c, store) for store in stores}
+        live = readers[shop.store_id]
         db = database()
+        histories = {store.store_id: db.history(store.store_id, "issue") for store in stores}
+        work = {store.store_id: db.history(store.store_id, "task") for store in stores}
         tasks = [
-            visible(shop, events, account, finance=True)
-            for events in db.history(shop.store_id, "task").values()
+            visible(shop, events, account, finance=True, live_inventory=live)
+            for events in work[shop.store_id].values()
         ]
         for item in tasks:
             item["can_approve"] = False
         report, lines = management_report(
             shop,
-            body.period(shop),
+            period,
             body.window,
-            db.history(shop.store_id, "issue"),
+            histories[shop.store_id],
             tasks,
             _today(),
             month_snapshots=db.history(shop.store_id, "month"),
+            live_inventory=live,
+        )
+        report["business_summary"] = portfolio_summary(
+            stores,
+            period,
+            histories=histories,
+            tasks={key: [events[-1] for events in rows.values()] for key, rows in work.items()},
+            supply={
+                store.store_id: _supply_summary(c, store, readers[store.store_id])
+                for store in stores
+            },
         )
         return dict(**report, lines=[_line(r) for r in lines])
 
@@ -731,9 +854,10 @@ def bind_operations(
         for shop in stores:
             if sample and shop.store_id != "US-DEMO":
                 continue
+            live = _live_inventory(current(), shop)
             tasks = (
                 [
-                    visible(shop, events, account, finance=finance)
+                    visible(shop, events, account, finance=finance, live_inventory=live)
                     for events in db.history(shop.store_id, "task").values()
                 ]
                 if advertising
@@ -744,6 +868,7 @@ def bind_operations(
                     shop,
                     finance=finance,
                     advertising=advertising,
+                    live_inventory=live,
                     actor=account.username,
                     tasks=tasks,
                     today=_today(),

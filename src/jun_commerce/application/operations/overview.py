@@ -4,7 +4,9 @@ from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
 
-from .advertising import AdScope, ad_report
+from jun_commerce.domain.ads_operations import group_and_aggregate_funnel
+
+from .advertising import AdScope, LiveInventory, ad_report
 from .reporting import ComputedLine, Period, Row, Shop, profit_report
 from .statements import History, statement_report
 
@@ -42,6 +44,7 @@ def management_report(
     tasks: list[Row],
     today: date,
     month_snapshots: Mapping[str, list[Row]] | None = None,
+    live_inventory: LiveInventory = None,
 ) -> tuple[Row, list[ComputedLine]]:
     report, lines = profit_report(shop, period, month_snapshots=month_snapshots)
     total, previous = report["total"], report["previous"]
@@ -53,7 +56,16 @@ def management_report(
         )
         for i in cash["issues"]
     )
-    ads = ad_report(shop, AdScope(period, shop.currency, window), finance=True) if shop.ads else {}
+    ads = (
+        ad_report(
+            shop,
+            AdScope(period, shop.currency, window),
+            finance=True,
+            live_inventory=live_inventory,
+        )
+        if shop.ads
+        else {}
+    )
     targets = shop.ads.goals if shop.ads else {}
     target = Decimal(targets["profit_rate_bps"]) / 100 if "profit_rate_bps" in targets else None
     for row in report["products"]:
@@ -82,6 +94,7 @@ def inbox(
     tasks: list[Row],
     actor: str,
     today: date,
+    live_inventory: LiveInventory = None,
 ) -> list[Row]:
     items: list[Row] = []
     dates = dict(start=shop.default.start.isoformat(), end=shop.default.end.isoformat())
@@ -153,7 +166,11 @@ def inbox(
             }
             for currency, window in sorted(groups):
                 report = ad_report(
-                    shop, AdScope(shop.default, currency, window), finance=False, details=False
+                    shop,
+                    AdScope(shop.default, currency, window),
+                    finance=False,
+                    details=False,
+                    live_inventory=live_inventory,
                 )
                 rows = [r for r in report["rows"] if r["ready"] and (r["over"] or 0) > 0]
                 if rows:
@@ -172,3 +189,64 @@ def inbox(
                         ),
                     )
     return items
+
+
+def portfolio_summary(
+    shops: list[Shop],
+    period: Period,
+    *,
+    histories: dict[str, History],
+    tasks: dict[str, list[Row]],
+    supply: dict[str, Row],
+    research_summary: Row | None = None,
+    service_summary: Row | None = None,
+) -> Row:
+    """Only project the caller's authorized stores, keeping all monetary groups separate."""
+    stores: list[Row] = []
+    for shop in shops:
+        key = shop.store_id
+        work = tasks.get(key, [])
+        entry: Row = dict(
+            store_id=key,
+            name=shop.name,
+            currency=shop.currency,
+            pending_approvals=sum(t["status"] == "pending" for t in work),
+            pending_reviews=sum(t["status"] == "observing" for t in work),
+            supply_chain=supply[key],
+        )
+        stores.append(entry)
+        if not shop.covered(period):
+            entry["status"] = "outside_coverage"
+            continue
+        report, _ = profit_report(shop, period)
+        cash = statement_report(shop, "", histories.get(key, {}), [], period=period)
+        traffic = group_and_aggregate_funnel(
+            [f for f in shop.ads.facts if f.store_id == key and period.includes(f.business_date)]
+            if shop.ads
+            else [],
+            observation_cutoff=shop.as_of,
+        )
+        entry.update(
+            status="connected",
+            net=report["total"].get("net"),
+            profit=report["total"].get("profit"),
+            unresolved_count=cash["count"],
+            blocked_ads=len(traffic.blocked_records),
+            ads=[
+                dict(
+                    currency=m.group_key.currency,
+                    window=m.group_key.attribution_window_days,
+                    spend=m.spend.cents,
+                    sales=m.attributed_sales.cents,
+                    acos=m.acos_display,
+                    roas=m.roas_display,
+                )
+                for m in traffic.groups
+            ],
+        )
+    missing = dict(status="not_connected", note="数据源未接入")
+    return dict(
+        stores=stores,
+        research=missing.copy() if research_summary is None else research_summary,
+        service=missing.copy() if service_summary is None else service_summary,
+    )
