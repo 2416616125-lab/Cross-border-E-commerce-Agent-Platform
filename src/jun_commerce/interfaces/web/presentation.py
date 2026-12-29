@@ -6,8 +6,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import TypeVar
 
 import streamlit as st
+from streamlit.errors import StreamlitAPIException
+
+T = TypeVar("T")
 
 _ROOT = Path(__file__).parent
 _MARK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
@@ -334,7 +338,9 @@ def _toolbar(pages: list[str], grants: set[str], profile: str, role: str) -> Non
     with st.container(key="jc_top", horizontal=True, vertical_alignment="center", wrap=False):
         st.html(_BRAND)
         st.html(f'<span class="jc-scope">{scope}</span>', width="content")
-        if pages and st.button("", icon=":material/search:", key="jc_find", help="查找功能"):
+        if pages and st.button(
+            "搜索功能", icon=":material/search:", key="jc_find", help="查找功能"
+        ):
             _search(pages, grants)
         with st.popover("", icon=":material/help:", help="帮助", key="jc_help"):
             st.subheader("工作台帮助", anchor=False)
@@ -653,3 +659,71 @@ def download(
         icon=":material/download:",
         on_click="ignore",
     )
+
+
+def notify(message: str, *, icon: str = ":material/check_circle:") -> None:
+    try:
+        st.toast(message, icon=icon)
+    except StreamlitAPIException:
+        st.toast(message)
+
+
+def status_tag(text: str, tone: str = "info") -> str:
+    return f'<span class="jc-tag {escape(tone)}">{escape(text)}</span>'
+
+
+def skeleton(lines: int = 3) -> str:
+    bars = '<span class="jc-skeleton-line"></span>' * max(0, lines)
+    return f'<div class="jc-skeleton" role="status" aria-label="加载中">{bars}</div>'
+
+
+def paginate(
+    items: Sequence[T],
+    *,
+    key: str,
+    default_size: int = 10,
+    sizes: Sequence[int] = (10, 20, 50),
+    label: str = "条记录",
+) -> tuple[list[T], int, int]:
+    options = list(dict.fromkeys(size for size in sizes if size > 0)) or [max(1, default_size)]
+    index = options.index(default_size) if default_size in options else 0
+    page_key = f"{key}_page"
+
+    def select_page(number: int) -> None:
+        st.session_state[page_key] = number
+
+    with st.container(key=f"jc_pager_{key}", horizontal=True, vertical_alignment="center"):
+        st.caption(f"共 {len(items)} {label}", width="content")
+        size = st.selectbox(
+            "每页条数",
+            options,
+            index=index,
+            key=f"{key}_size",
+            format_func=lambda n: f"{n} 条/页",
+            label_visibility="collapsed",
+            width=110,
+            on_change=select_page,
+            args=(1,),
+        )
+        pages = max(1, (len(items) + size - 1) // size)
+        page = min(pages, max(1, st.session_state.get(page_key, 1)))
+        select_page(page)
+        st.button(
+            "上一页", key=f"{key}_prev", disabled=page == 1, on_click=select_page, args=(page - 1,)
+        )
+        st.caption(f"{page} / {pages}", width="content")
+        st.button(
+            "下一页",
+            key=f"{key}_next",
+            disabled=page == pages,
+            on_click=select_page,
+            args=(page + 1,),
+        )
+    start = (page - 1) * size
+    return list(items[start : start + size]), page, pages
+
+
+def copy_field(label: str, value: str) -> None:
+    with st.container():
+        st.html(f'<span class="jc-copy-row">{escape(label)}</span>')
+        st.code(value, language=None)

@@ -17,12 +17,57 @@ def _styled(fig: go.Figure) -> go.Figure:
         colorway=["#1677ff", "#77adff", "#ff9850", "#37b897"],
         font=dict(family="PingFang SC, Microsoft YaHei, sans-serif", color="#475467", size=13),
         legend=dict(orientation="h", y=1.03, x=0),
-        margin=dict(l=24, r=22, t=56 if fig.layout.title.text else 35, b=28),
+        margin=dict(l=20, r=20, t=56 if fig.layout.title.text else 36, b=24),
         height=fig.layout.height or 340,
-        hoverlabel=dict(font_size=13),
+        hoverlabel=dict(
+            bgcolor="#ffffff", bordercolor="#d4dae4", font=dict(color="#171b23", size=13)
+        ),
     )
     fig.update_xaxes(automargin=True, showgrid=False)
-    fig.update_yaxes(automargin=True, gridcolor="#e7eef1")
+    fig.update_yaxes(automargin=True, gridcolor="#eef2f7")
+    return fig
+
+
+def _stock_field(item: object, name: str) -> object:
+    return item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+
+
+def build_inventory_comparison_chart(items: Sequence[object]) -> go.Figure:
+    axes = {
+        "on_hand": "本地可售",
+        "fba": "平台可售",
+        "reserved": "预留库存",
+        "unavailable": "不可用库存",
+        "in_transit": "确认在途",
+    }
+    fig = _styled(go.Figure())
+    for item in items:
+        sku = _stock_field(item, "sku")
+        if (
+            not sku
+            or _stock_field(item, "stop_reason")
+            or _stock_field(item, "status") == "stopped"
+        ):
+            continue
+        values = [_stock_field(item, field) for field in axes]
+        if any(type(value) is not int or value < 0 for value in values):
+            continue
+        fig.add_scatterpolar(
+            name=str(sku),
+            theta=list(axes.values()),
+            r=values,
+            mode="lines+markers",
+            fill="toself",
+            hovertemplate="%{theta}: %{r:,} 件<extra>%{fullData.name}</extra>",
+        )
+    fig.update_layout(
+        polar=dict(
+            radialaxis=dict(rangemode="tozero", gridcolor="#eef2f7", tickformat=",d"),
+            angularaxis=dict(rotation=90, direction="clockwise", gridcolor="#eef2f7"),
+        ),
+        margin=dict(l=64, r=64, t=48, b=32),
+        legend=dict(y=1.18),
+    )
     return fig
 
 
