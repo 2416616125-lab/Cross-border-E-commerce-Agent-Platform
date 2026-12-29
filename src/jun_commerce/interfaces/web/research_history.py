@@ -1,6 +1,7 @@
 """Private, per-account snapshots on the Streamlit host. No HTTP clients or credentials."""
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -8,6 +9,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -24,6 +26,7 @@ from jun_commerce.domain.product_research.models import (
     SizeTier,
 )
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
+from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.numeric_spans import isolated_identifier
 from jun_commerce.interfaces.api.schemas import ProductResearchChatResponse
 
@@ -45,214 +48,213 @@ class Snapshot(BaseModel):
 
 _STAGES = {stage.value for stage in PipelineStage}
 _PARAMS = RESEARCH_PARAM_KEYS | {"target", "tool"}
-_USAGE = frozenset(
-    [
-        "research_data_mode",
-        "direct_attempts",
-        "cache_hits",
-        "paid_attempts",
-        "paid_limit",
-        "paid_limited",
-        "paid_requests",
-        "llm_provider",
-        "llm_attempts",
-        "report_source",
-        "report_reason",
-        "narrative_summary",
-        "narrative_action",
-        "report_fallback_used",
-        "early_stop",
-        "early_stop_reason",
-        "report_markdown",
-    ]
+_CATEGORY_TREE = (
+    Path(__file__).resolve().parents[4] / "data/golden/product_research/categories.json"
 )
-_RESULT = frozenset(
-    [
-        "stage",
-        "index",
-        "status",
-        "tool_name",
-        "data",
-        "source",
-        "evidence",
-        "confidence",
-        "updated_at",
-        "cached",
-        "error",
-        "partial_failure",
-    ]
+
+_SOURCES = {
+    *_STAGES,
+    "calculator.profit",
+    "pipeline",
+    "local.fee_schedule",
+    "SearchApi (Amazon Search)",
+    "SearchApi (Amazon Product)",
+    "SearchApi (Google Trends)",
+    "SearchApi (1688)",
+    "SearchApi (Alibaba)",
+    "SearchApi (1688 / Alibaba)",
+    "用户评分参数",
+    "市场、趋势、竞品、利润与供应商样本",
+    "memory.suggestions / keyword_fallbacks",
+    *(
+        f"{prefix}.{name}"
+        for prefix in ("memory", "golden", "http")
+        for name in (
+            "market",
+            "trends",
+            "competitors",
+            "categories",
+            "reviews",
+            "suggestions",
+            "suppliers",
+        )
+    ),
+}
+_STOPS = {
+    "trend_down",
+    "trend_indeterminate",
+    "profit_below_target",
+    "profit_indeterminate",
+    "趋势下行",
+    "利润率低于目标",
+}
+_MESSAGES = _STOPS | {
+    "空样本",
+    "趋势数据不足",
+    "无匹配评论数据",
+    "无匹配供应商",
+    "未提供成本参数，待补充成本",
+}
+_ENUMS = {
+    "marketplace": {m.value for m in Marketplace},
+    "currency": {"USD", "GBP", "JPY", "CAD", "EUR", "CNY"},
+    "stage": _STAGES,
+    "tool_name": _STAGES,
+    "status": {"completed", "failed", "stopped", "skipped", "running"},
+    "confidence": {"low", "medium", "high", "Low", "Medium", "High"},
+    "direction": {"up", "down", "stable"},
+    "grade": set("ABCD"),
+    "recommended_action": {"go", "caution", "abandon"},
+    "recommendation": {"go", "caution", "abandon"},
+    "size_tier": {t.value for t in SizeTier},
+    "platform": {"1688", "Alibaba"},
+    "fulfillment": {"FBA", "FBM", "Amazon"},
+    "research_data_mode": {"golden", "http"},
+    "report_source": {"llm", "rules", "fallback"},
+    "source": _SOURCES,
+    "early_stop_reason": _STOPS,
+    "stop_reason": _STOPS,
+    "note": _MESSAGES,
+    "error": _MESSAGES,
+    "evidence": _MESSAGES,
+    "report_reason": _MESSAGES,
+}
+_USAGE = {
+    "research_data_mode",
+    "direct_attempts",
+    "cache_hits",
+    "paid_attempts",
+    "paid_limit",
+    "paid_limited",
+    "llm_attempts",
+    "report_source",
+    "early_stop_reason",
+    "report_reason",
+}
+_RESULT = {
+    "stage",
+    "index",
+    "status",
+    "tool_name",
+    "source",
+    "evidence",
+    "confidence",
+    "updated_at",
+    "cached",
+    "error",
+    "partial_failure",
+}
+_FEES = (
+    "selling_price",
+    "cost_price",
+    "referral_fee",
+    "fba_fulfillment",
+    "storage_fee",
+    "shipping_fee",
+    "import_duty",
+    "total_fees",
+    "net_profit",
 )
-_DATA = frozenset(
-    [
-        "keyword",
-        "marketplace",
-        "total_product_count",
-        "price_stats",
-        "rating_stats",
-        "review_stats",
-        "brand_count",
-        "brand_concentration",
-        "top_brands",
-        "new_product_count",
-        "new_product_ratio",
-        "note",
-        "currency",
-        "cents",
-        "mean",
-        "median",
-        "minimum",
-        "maximum",
-        "std_dev",
-        "sample_count",
-        "brand",
-        "product_count",
-        "share",
-        "timeframe",
-        "direction",
-        "growth_rate",
-        "yoy_growth",
-        "peak_months",
-        "trend_data",
-        "trend_evidence",
-        "earlier_period",
-        "recent_period",
-        "earlier_avg",
-        "recent_avg",
-        "formula",
-        "rank",
-        "year",
-        "month",
-        "label",
-        "value",
-        "competitors",
-        "competitor_count",
-        "price_min",
-        "price_max",
-        "avg_rating",
-        "asins",
-        "asin",
-        "title",
-        "price",
-        "rating",
-        "review_count",
-        "bsr",
-        "estimated_monthly_sales",
-        "listing_quality_score",
-        "selling_price",
-        "cost_price",
-        "referral_fee",
-        "fba_fulfillment",
-        "storage_fee",
-        "shipping_fee",
-        "import_duty",
-        "total_fees",
-        "net_profit",
-        "profit_margin",
-        "profit_margin_pct",
-        "fee_schedule_version",
-        "root_query",
-        "max_depth",
-        "nodes",
-        "is_estimated",
-        "node_id",
-        "name",
-        "level",
-        "bsr_baseline",
-        "estimated_size",
-        "children",
-        "total_reviews",
-        "average_rating",
-        "rating_distribution",
-        "positive_ratio",
-        "neutral_ratio",
-        "negative_ratio",
-        "praise_points",
-        "pain_points",
-        "improvement_suggestions",
-        "seed_keyword",
-        "keywords",
-        "core_keywords",
-        "long_tail_keywords",
-        "low_competition_keywords",
-        "used_fallback",
-        "word_count",
-        "search_volume",
-        "competition",
-        "suggested_cpc",
-        "is_long_tail",
-        "product_name",
-        "platforms",
-        "offers",
-        "min_price",
-        "max_price",
-        "supplier_name",
-        "platform",
-        "unit_price",
-        "moq",
-        "store_rating",
-        "revenue_estimate",
-        "url",
-        "total_score",
-        "dimension_scores",
-        "weights",
-        "grade",
-        "recommended_action",
-        "advice",
-        "failed",
-    ]
-)
-# Decimal fields use the API's exact decimal serialization. Free text, including
-# evidence and report prose, always goes through the shared privacy check.
+_REVIEW = {
+    "positive_ratio",
+    "neutral_ratio",
+    "negative_ratio",
+    "review_count",
+    "average_rating",
+    "total_reviews",
+}
+_METRICS = {
+    "keyword",
+    "root_query",
+    "seed_keyword",
+    "marketplace",
+    "currency",
+    "timeframe",
+    "size_tier",
+    "total_product_count",
+    "brand_count",
+    "brand_concentration",
+    "new_product_count",
+    "new_product_ratio",
+    "note",
+    "direction",
+    "growth_rate",
+    "yoy_growth",
+    "competitor_count",
+    "avg_rating",
+    "profit_margin",
+    "profit_margin_pct",
+    "fee_schedule_version",
+    "max_depth",
+    "is_estimated",
+    "used_fallback",
+    "total_score",
+    "grade",
+    "recommended_action",
+    "recommendation",
+    "failed",
+    "stop_reason",
+    *_REVIEW,
+}
+_COMPETITOR = {
+    "asin",
+    "rating",
+    "review_count",
+    "bsr",
+    "monthly_sales",
+    "estimated_monthly_sales",
+    "is_prime",
+    "fulfillment",
+}
+_OFFER = {"platform", "moq", "rating", "store_rating", "estimated_revenue", "lead_time_days"}
+_KEYWORD = {"keyword", "search_volume", "cpc", "competition_score", "opportunity_score"}
+_STATS = {"mean", "median", "minimum", "maximum", "std_dev"}
+_POINT = {"label", "value", "month", "year", "rank"}
+_FLAGS = {
+    "cached",
+    "partial_failure",
+    "failed",
+    "paid_limited",
+    "is_prime",
+    "is_estimated",
+    "used_fallback",
+}
 _DECIMALS = {
-    "mean",
-    "median",
-    "minimum",
-    "maximum",
-    "std_dev",
-    "share",
+    *_STATS,
+    *SCORE_DIMENSIONS,
+    *_REVIEW,
+    "rating",
+    "store_rating",
+    "avg_rating",
+    "value",
     "brand_concentration",
     "new_product_ratio",
     "growth_rate",
     "yoy_growth",
     "earlier_avg",
     "recent_avg",
-    "value",
-    "rating",
-    "avg_rating",
     "profit_margin",
     "profit_margin_pct",
-    "average_rating",
-    "positive_ratio",
-    "neutral_ratio",
-    "negative_ratio",
-    "store_rating",
     "total_score",
-    *SCORE_DIMENSIONS,
-}
-_CATEGORY_TREE = (
-    Path(__file__).resolve().parents[4] / "data/golden/product_research/categories.json"
-)
-_ISO_TIMESTAMP = re.compile(
-    r"(?<!\w)[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})?(?!\w|[.+-][0-9])"
-)
-_CREDENTIAL = re.compile(
-    r"(?i)(?:password|passwd|secret|token|api[ _-]?key|authorization|bearer\s+|\bsk-)"
-)
+    "cpc",
+    "competition_score",
+    "opportunity_score",
+    "estimated_revenue",
+} - {"review_count", "total_reviews"}
 
 
-def _valid_timestamp(value: str) -> bool:
-    if not _ISO_TIMESTAMP.fullmatch(value):
+def _valid_date(value: str) -> bool:
+    # Only wire-format dates. fromisoformat alone accepts arbitrary separators.
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}(?:-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-5][0-9])?)?)?",
+        value,
+    ):
         return False
     try:
-        datetime.fromisoformat(value)
+        datetime.fromisoformat((value + "-01" if len(value) == 7 else value).replace("Z", "+00:00"))
     except ValueError:
         return False
     return True
-
-
-def _safe_text(value: str) -> bool:
-    return not _CREDENTIAL.search(value) and analyze_privacy(value).original_export_allowed
 
 
 class SessionOnlyError(ValueError):
@@ -288,8 +290,6 @@ def _catalog() -> dict[str, str]:
 def is_safe_asin(value: str) -> bool:
     if not value.isascii() or not re.fullmatch(r"[A-Z0-9]{10}", value.upper()):
         return False
-    if _CREDENTIAL.search(value):
-        return False
     privacy = analyze_privacy(value)
     if privacy.original_export_allowed:
         return True
@@ -306,7 +306,7 @@ def is_safe_asin(value: str) -> bool:
 def _target(value: str) -> str:
     value = value.strip()
     canonical = _catalog().get(value.casefold())
-    if canonical and _safe_text(value) and _safe_text(canonical):
+    if canonical:
         return canonical
     if is_safe_asin(value):
         return value.upper()
@@ -328,7 +328,7 @@ def _parameter(key: str, value: str) -> str:
         if len(codes) <= 20 and all(is_safe_asin(code) for code in codes):
             return value.upper()
         raise SessionOnlyError("无效的商品编号。")
-    if not _safe_text(value):
+    if not analyze_privacy(value).original_export_allowed:
         raise SessionOnlyError("参数无法安全归档。")
     if key == "category_name":
         return _target(value)
@@ -358,173 +358,277 @@ def _parameters(values: dict[str, str]) -> dict[str, str]:
     return {k: _parameter(k, v) for k, v in values.items() if k in _PARAMS and v}
 
 
-def _project(
-    value: Any,
-    allowed: frozenset[str],
-    *,
-    stage: str = "",
-    catalog: frozenset[tuple[str, str]] = frozenset(),
-) -> Any:
-    """Copy only result fields understood by the replay view, including nested lists."""
-    if isinstance(value, dict):
-        result: dict[str, object] = {}
-        if stage == "category" and value.get("source") == "memory.categories":
-            catalog = frozenset(
-                _category_ids(json.loads(_CATEGORY_TREE.read_text(encoding="utf-8")))
-            )
-        for key, child in value.items():
-            if key not in allowed:
-                continue
-            keys = _DATA
-            if key == "data" and stage == "review":
-                keys = _DATA | {"reviews"}
-            elif key == "reviews":
-                keys = frozenset({"asin", "rating", "text", "marketplace", "sentiment", "aspect"})
-            elif key in ("weights", "dimension_scores"):
-                keys = frozenset(SCORE_DIMENSIONS)
-            elif key == "rating_distribution":
-                keys = frozenset("12345")
-            elif key == "paid_requests":
-                keys = frozenset({"source", "outcome"})
-            if key in ("node_id", "asin") and isinstance(child, int):
-                child = str(child)
-            if isinstance(child, str):
-                if key in _DECIMALS and re.fullmatch(r"-?\d{1,8}\.\d+(?:E[+-]?\d+)?", child):
-                    result[key] = child
-                    continue
-                if _CREDENTIAL.search(child):
-                    if key not in {
-                        "evidence",
-                        "note",
-                        "report_reason",
-                        "narrative_summary",
-                        "narrative_action",
-                    }:
-                        raise ValueError("结果含有无法安全归档的内容。")
-                    result[key] = "内容未归档"
-                elif key == "updated_at" and _valid_timestamp(child):
-                    result[key] = child
-                else:
-                    pair = (child, str(value.get("bsr_baseline")))
-                    if (
-                        key == "node_id"
-                        and type(value.get("bsr_baseline")) is int
-                        and pair in catalog
-                    ):
-                        result[key] = child
-                    else:
-                        result[key] = analyze_privacy(child).redacted_text
-                continue
-            result[key] = _project(
-                child,
-                keys,
-                catalog=catalog if key in ("data", "nodes", "children") else frozenset(),
-            )
-        return result
-    if isinstance(value, list):
-        return [_project(child, allowed, catalog=catalog) for child in value]
-    if isinstance(value, str) and not _safe_text(value):
-        raise ValueError("结果含有无法安全归档的内容。")
-    if value is None or isinstance(value, (int, float, bool, str)):
-        return value
-    raise ValueError("不支持的结果格式。")
-
-
-def _stage(row: dict[str, object]) -> dict[str, object]:
-    stage = row.get("stage")
-    if not isinstance(stage, str) or stage not in _STAGES:
-        raise ValueError("未知调研阶段。")
-    return dict(_project(row, _RESULT, stage=stage))
-
-
-def _category_ids(nodes: object) -> Iterator[tuple[str, str]]:
-    if not isinstance(nodes, list):
-        return
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        node_id, bsr = node.get("node_id"), node.get("bsr_baseline")
-        if isinstance(node_id, str) and isinstance(bsr, int):
-            yield node_id, str(bsr)
-        yield from _category_ids(node.get("children"))
-
-
-def _report_text(report: str, stages: Sequence[dict[str, object]]) -> str:
-    if _CREDENTIAL.search(report):
-        raise ValueError("结果含有无法安全归档的内容。")
-    categories: set[tuple[str, str]] = set()
-    timestamps: set[str] = set()
-    for row in stages:
-        updated_at = row.get("updated_at")
-        if isinstance(updated_at, str) and _valid_timestamp(updated_at):
-            timestamps.add(updated_at)
-        data = row.get("data")
-        if (
-            row.get("stage") == "category"
-            and row.get("source") == "memory.categories"
-            and isinstance(data, dict)
+def _fields(raw: dict[str, Any], keys: set[str]) -> dict[str, Any]:
+    """Select scalar values by field type. Containers require their own schema."""
+    out: dict[str, Any] = {}
+    for key in sorted(keys & raw.keys()):
+        value = raw[key]
+        if key in _ENUMS:
+            if isinstance(value, str) and value in _ENUMS[key]:
+                out[key] = value
+        elif key in _FLAGS:
+            if type(value) is bool:
+                out[key] = value
+        elif key in {"keyword", "seed_keyword", "root_query", "asin"}:
+            if isinstance(value, str):
+                if key != "asin" and (canonical := _catalog().get(value.casefold())):
+                    out[key] = canonical
+                elif key != "seed_keyword" and is_safe_asin(value):
+                    out[key] = value.upper()
+        elif key in {"updated_at", "created_at", "month", "label"}:
+            if isinstance(value, str) and _valid_date(value):
+                out[key] = value
+        elif key == "timeframe":
+            if isinstance(value, str) and (period := normalize_timeframe(value)):
+                out[key] = period
+        elif key == "fee_schedule_version":
+            if isinstance(value, str) and value in _fee_options()[key]:
+                out[key] = value
+        elif type(value) is int or (type(value) is float and math.isfinite(value)):
+            out[key] = value
+        elif (
+            key in _DECIMALS
+            and isinstance(value, str)
+            and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?", value)
         ):
-            categories.update(_category_ids(data.get("nodes")))
+            # Re-serialize API decimals without rounding monetary ratios through float.
+            try:
+                out[key] = str(Decimal(value))
+            except InvalidOperation:
+                continue
+    return out
 
-    spans: list[tuple[int, int]] = [
-        match.span() for match in _ISO_TIMESTAMP.finditer(report) if match[0] in timestamps
-    ]
-    for match in re.finditer(r"\(([0-9]+)(?=, BSR ([0-9]+), )", report):
-        if (match[1], match[2]) not in categories:
-            continue
-        if analyze_privacy(match[1]).detected_types != ("private_number",):
-            continue
-        spans.append(match.span(1))
 
-    parts: list[str] = []
-    start = 0
-    for left, right in sorted(spans):
-        if left < start:
+def _amounts(raw: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key in keys:
+        if key not in raw:
             continue
-        parts.append(analyze_privacy(report[start:left]).redacted_text)
-        parts.append(report[left:right])
-        start = right
-    parts.append(analyze_privacy(report[start:]).redacted_text)
-    return "".join(parts)
+        amount = raw[key]
+        # The domain JSON fallback serializes Money as its exact display value.
+        if isinstance(amount, str):
+            number, _, currency = amount.partition(" ")
+            if currency in _ENUMS["currency"] and re.fullmatch(r"-?[0-9]+\.[0-9]{2}", number):
+                result[key] = {
+                    "cents": Money.from_str(number, currency).cents,
+                    "currency": currency,
+                }
+        elif amount is None:
+            result[key] = None
+        elif isinstance(amount, dict) and type(amount.get("cents")) is int:
+            money = _fields(amount, {"currency", "cents"})
+            if "currency" in money:
+                result[key] = money
+    return result
+
+
+def _rows(value: object) -> Iterator[dict[str, Any]]:
+    if isinstance(value, list):
+        for row in value:
+            if isinstance(row, dict):
+                yield row
+
+
+@cache
+def _categories() -> set[tuple[str, str, int]]:
+    def walk(nodes: object) -> Iterator[tuple[str, str, int]]:
+        for node in _rows(nodes):
+            yield node["node_id"], node["name"], node["bsr_baseline"]
+            yield from walk(node.get("children"))
+
+    return set(walk(json.loads(_CATEGORY_TREE.read_text(encoding="utf-8"))))
+
+
+def _nodes(value: object) -> list[dict[str, Any]]:
+    result = []
+    for node in _rows(value):
+        code, name, bsr = node.get("node_id"), node.get("name"), node.get("bsr_baseline")
+        if (
+            isinstance(code, str)
+            and isinstance(name, str)
+            and type(bsr) is int
+            and (code, name, bsr) in _categories()
+        ):
+            result.append(
+                {
+                    "node_id": code,
+                    "name": name,
+                    "bsr_baseline": bsr,
+                    **_fields(node, {"level", "estimated_size"}),
+                    "children": _nodes(node.get("children")),
+                }
+            )
+    return result
+
+
+def _review(raw: dict[str, Any]) -> dict[str, Any]:
+    result = _fields(raw, _REVIEW)
+    if isinstance(codes := raw.get("asins"), list):
+        result["asins"] = [
+            code.upper() for code in codes if isinstance(code, str) and is_safe_asin(code)
+        ]
+    return result
+
+
+def _metrics(raw: dict[str, Any], stage: str, source: object) -> dict[str, Any]:
+    if stage == "review":
+        review = _review(raw)
+        if isinstance(analysis := raw.get("analysis"), dict):
+            review["analysis"] = _review(analysis)
+        return review
+    result = _fields(raw, _METRICS) | _amounts(
+        raw, (*_FEES, "price_min", "price_max", "min_price", "max_price")
+    )
+    for key in ("weights", "dimension_scores"):
+        if isinstance(scores := raw.get(key), dict):
+            result[key] = _fields(scores, set(SCORE_DIMENSIONS))
+    for key in ("price_stats", "rating_stats", "review_stats"):
+        if isinstance(stats := raw.get(key), dict):
+            result[key] = _fields(stats, {"sample_count", "currency", *_STATS})
+            if key == "price_stats":
+                result[key].update(_amounts(stats, sorted(_STATS)))
+    for key in ("trend_data", "peak_months"):
+        if key in raw:
+            points = (_fields(point, _POINT) for point in _rows(raw[key]))
+            result[key] = [p for p in points if "label" in p and "value" in p]
+    if isinstance(trend := raw.get("trend_evidence"), dict):
+        result["trend_evidence"] = _fields(trend, {"earlier_avg", "recent_avg"})
+    if stage == "category":
+        if source == "memory.categories":
+            result["nodes"] = _nodes(raw.get("nodes"))
+        elif "nodes" in raw:
+            result["nodes"] = []
+    if "competitors" in raw:
+        result["competitors"] = [
+            item | _amounts(row, ("price",))
+            for row in _rows(raw["competitors"])
+            if "asin" in (item := _fields(row, _COMPETITOR))
+        ]
+    for key in ("offers", "suppliers"):
+        if key in raw:
+            result[key] = [
+                _fields(row, _OFFER)
+                | _amounts(row, ("unit_price", "estimated_revenue", "revenue_estimate"))
+                for row in _rows(raw[key])
+            ]
+    if "keywords" in raw:
+        result["keywords"] = [
+            item | _amounts(row, ("cpc", "suggested_cpc"))
+            for row in _rows(raw["keywords"])
+            if (item := _fields(row, _KEYWORD)).get("keyword", "").casefold() in _catalog()
+        ]
+    return result
+
+
+def _stage(row: dict[str, Any]) -> dict[str, Any]:
+    result = _fields(row, _RESULT)
+    if "stage" not in result:
+        raise ValueError("未知调研阶段。")
+    if (
+        result["stage"] == "profit"
+        and isinstance(version := row.get("source"), str)
+        and version in _fee_options()["fee_schedule_version"]
+    ):
+        result["source"] = version
+    if isinstance(data := row.get("data"), dict):
+        result["data"] = _metrics(data, result["stage"], result.get("source"))
+    if row.get("error"):
+        result.setdefault("error", "阶段异常")
+    return result
+
+
+def _metric_lines(data: dict[str, Any], indent: str = "") -> Iterator[str]:
+    """Render only projected fields. The order is independent of the input JSON."""
+    for key, value in sorted(data.items()):
+        label = f"{indent}- {key}"
+        if isinstance(value, dict) and "cents" in value:
+            yield f"{label} · {value['cents']} 分 ({value['currency']})"
+        elif isinstance(value, dict):
+            yield label
+            yield from _metric_lines(value, indent + "  ")
+        elif isinstance(value, list):
+            for index, entry in enumerate(value, 1):
+                if isinstance(entry, dict):
+                    yield f"{label} {index}"
+                    yield from _metric_lines(entry, indent + "  ")
+                else:
+                    yield f"{label} · {entry}"
+        else:
+            yield f"{label} · {value if value is not None else '未提供'}"
+
+
+def _build_archived_markdown(
+    title: str, market: str, rows: Sequence[dict[str, Any]], stop: object
+) -> str:
+    lines = [f"# {title} · {market}", ""]
+    if stop:
+        lines.extend([f"提前停止 · {stop}", ""])
+    lines.extend(["| 阶段 | 状态 | 来源 | 证据 | 置信度 | 更新时间 |", "|---|---|---|---|---|---|"])
+    for row in rows:
+        evidence = (
+            row.get("error")
+            or row.get("evidence")
+            or ("见下方结构化指标" if row.get("data") else "—")
+        )
+        lines.append(
+            f"| {row['stage']} | {row.get('status', '—')} | {row.get('source', '—')} | "
+            f"{evidence} | {row.get('confidence', '—')} | {row.get('updated_at', '—')} |"
+        )
+    for row in rows:
+        data = row.get("data")
+        if not data:
+            continue
+        lines.extend(["", f"## {row['stage']}", ""])
+        if row["stage"] == "profit":
+            lines.extend(["### 扣费范围表（分）", "", "| 项目 | 金额 |", "|---|---|"])
+            for key in _FEES:
+                amount = data.get(key)
+                price = f"{amount['cents']} {amount['currency']}" if amount else "未提供"
+                lines.append(f"| {key} | {price} |")
+            data = {k: v for k, v in data.items() if k not in _FEES}
+            lines.append("")
+            if "profit_margin" in data:
+                lines.append(f"- 利润率 {data.pop('profit_margin')}")
+        lines.extend(_metric_lines(data))
+    return "\n".join(lines)
 
 
 def _completion(
-    data: dict[str, object], title: str, market: str, rows: Sequence[dict[str, object]]
+    data: dict[str, Any], title: str, market: str, rows: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    """Project the fallback JSON separately so its keys and values follow the result schema."""
-    report = data.get("report_markdown", "")
-    if not isinstance(report, str):
-        raise ValueError("无法归档此报告格式。")
-    if not data.get("report_fallback_used"):
-        result = dict(_project(data, _USAGE - {"report_markdown"}))
-        if "report_markdown" in data:
-            result["report_markdown"] = _report_text(report, rows)
-        return result
-    payload = json.loads(report)
-    if not isinstance(payload, dict) or not isinstance(payload.get("stage_results"), dict):
-        raise ValueError("缺少可供归档的报告明细。")
-    stages = {
-        name: _project(row, _RESULT, stage=name)
-        for name, row in payload["stage_results"].items()
-        if name in _STAGES and isinstance(row, dict)
-    }
-    if not stages:
-        raise ValueError("缺少可供归档的报告明细。")
-    stop_keys = frozenset(
-        {"stage", "reason_code", "message", "recommendation", "target_profit_margin"}
+    result = _fields(data, _USAGE)
+    report = data.get("report_markdown") or data.get("report")
+    if (
+        not report
+        or not isinstance(report, (str, dict))
+        or (isinstance(report, str) and not report.strip())
+    ):
+        raise SessionOnlyError("缺少可保存的调研结果。")
+    if isinstance(report, str) and report.lstrip().startswith("{"):
+        try:
+            report = json.loads(report)
+        except (ValueError, RecursionError):
+            report = None
+    if isinstance(report, dict):
+        if isinstance(stop := report.get("early_stop"), dict):
+            result.update(
+                _fields({"early_stop_reason": stop.get("reason_code")}, {"early_stop_reason"})
+            )
+        if isinstance(details := report.get("stage_results"), dict):
+            seen = {row["stage"] for row in rows if row.get("data")}
+            for stage in PipelineStage:
+                name = stage.value
+                if name not in seen and isinstance(detail := details.get(name), dict):
+                    row = _stage({**detail, "stage": name})
+                    row.setdefault("status", "failed" if row.get("error") else "completed")
+                    rows[:] = [existing for existing in rows if existing["stage"] != name]
+                    rows.append(row)
+    if not rows:
+        raise SessionOnlyError("缺少可供归档的报告明细。")
+    result["report_markdown"] = _build_archived_markdown(
+        title, market, rows, result.get("early_stop_reason")
     )
-    result = dict(_project(data, _USAGE - {"report_markdown"}))
-    result["report_markdown"] = json.dumps(
-        {
-            "keyword": title,
-            "marketplace": market,
-            "stage_results": stages,
-            "early_stop": _project(payload.get("early_stop"), stop_keys),
-            "error": _project(payload.get("error"), frozenset()),
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
+    result["report_reason"] = "归档摘要根据结构化结果重建。"
     return result
 
 
@@ -543,12 +647,11 @@ def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatRespon
     if chat.intent not in _STAGES or chat.mode != "single_tool" or not chat.tool_result:
         raise ValueError("单项调研缺少可保存的结果。")
     title = _target(chat.keyword)
-    tool = _project(chat.tool_result, _RESULT, stage=chat.intent)
+    tool = _stage({**chat.tool_result, "stage": chat.intent})
     if not isinstance(tool, dict) or not _completed_result(tool):
         raise ValueError("单项调研缺少可保存的结果。")
-    metadata = chat.model_dump(include=set(_USAGE))
-    metadata["report_markdown"] = ""
-    usage = _completion(metadata, title, chat.marketplace.value if chat.marketplace else "", ())
+    usage = _fields(chat.model_dump(), _USAGE)
+    usage.setdefault("early_stop_reason", None)
     return ProductResearchChatResponse(
         intent=chat.intent,
         intent_source=chat.intent_source,
@@ -559,6 +662,7 @@ def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatRespon
         answer="",
         tool_result=tool,
         pipeline_stages=[],
+        report_markdown="",
         **usage,
     )
 
@@ -587,7 +691,7 @@ def project_safe_record(item: Snapshot) -> Snapshot:
         if not all(re.fullmatch(r"\d+(?:\.\d+)?", x) for x in (price, cost)):
             raise ValueError("测算缺少有效的售价或采购成本。")
         title = f"售价 {price} · 采购成本 {cost}"
-        estimate = _project(item.estimate, _RESULT)
+        estimate = _stage({**item.estimate, "stage": "profit"})
         if item.stream or not estimate or not _completed_result(estimate):
             raise ValueError("缺少测算结果。")
     elif item.stream:
@@ -605,16 +709,13 @@ def project_safe_record(item: Snapshot) -> Snapshot:
             if name == "stage" and isinstance(data, dict):
                 row = _stage(data)
                 stages.append(row)
-                events.append({"event": name, "data": row})
-        completion = _completion(terminal, title, item.market, stages)
-        if not completion.get("report_markdown", "").strip():
-            raise SessionOnlyError("缺少可保存的调研结果。")
+
+        completion = _completion(terminal, title, Marketplace(item.market).value, stages)
+        events.extend({"event": "stage", "data": row} for row in stages)
         events.append({"event": "complete", "data": completion})
     else:
         raise ValueError("缺少结构化调研结果。")
-    if not re.fullmatch(r"[0-9a-f]{32}", item.record_id) and (
-        not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", item.record_id) or not _safe_text(item.record_id)
-    ):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", item.record_id):
         raise ValueError("无效的记录编号。")
     return Snapshot(
         record_id=item.record_id,
@@ -771,4 +872,10 @@ class ResearchHistory:
                 "SELECT snapshot FROM research_v1 WHERE owner=? AND record_id=?",
                 (self.owner, record_id),
             ).fetchone()
-        return Snapshot.model_validate_json(row[0]) if row else None
+        if not row:
+            return None
+        item = Snapshot.model_validate_json(row[0])
+        # Older research rows may still contain original copy. Never export it on replay.
+        if item.stream or item.estimate is not None or "tool" in item.inputs:
+            return project_safe_record(item)
+        return item

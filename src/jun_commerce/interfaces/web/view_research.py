@@ -1,3 +1,4 @@
+import json
 import re
 import sqlite3
 from collections.abc import Mapping
@@ -89,16 +90,16 @@ def _market_summary(ui: ModuleType, data: object) -> None:
         return
     stats = data.get("price_stats")
     items = [
-        ("关键词", data["keyword"]),
-        ("站点", data["marketplace"]),
+        ("关键词", data.get("keyword", "—")),
+        ("站点", data.get("marketplace", "—")),
         ("商品样本", data["total_product_count"]),
     ]
     if stats:
         items.extend(
             [
-                ("价格范围", f"{_price(stats['minimum'])} – {_price(stats['maximum'])}"),
-                ("中位价", _price(stats["median"])),
-                ("报价数", stats["sample_count"]),
+                ("价格范围", f"{_price(stats.get('minimum'))} – {_price(stats.get('maximum'))}"),
+                ("中位价", _price(stats.get("median"))),
+                ("报价数", stats.get("sample_count", "—")),
             ]
         )
     else:
@@ -124,10 +125,10 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
             "供应商",
             [
                 {
-                    "平台": offer["platform"],
-                    "供应商": offer["supplier_name"],
-                    "报价": _price(offer["unit_price"]),
-                    "最小起订量": offer["moq"],
+                    "平台": offer.get("platform", "—"),
+                    "供应商": offer.get("supplier_name") or "—",
+                    "报价": _price(offer.get("unit_price")),
+                    "最小起订量": offer.get("moq", "—"),
                     "店铺评分": offer.get("store_rating"),
                     "预估营收": _price(offer.get("revenue_estimate")),
                     "联系信息": offer.get("contact_info"),
@@ -143,18 +144,18 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
         return
     if "competitors" in data:
         if data["competitors"]:
-            ui.text(f"竞品样本 {data['competitor_count']} 条")
+            ui.text(f"竞品样本 {data.get('competitor_count', len(data['competitors']))} 条")
             _result_table(
                 ui,
                 "竞品",
                 [
                     {
                         "ASIN": item["asin"],
-                        "商品名称": item["title"],
+                        "商品名称": item.get("title") or item.get("asin", "—"),
                         "价格": _price(item.get("price")),
                         "评分": item.get("rating"),
                         "评价数": item.get("review_count"),
-                        "品牌": item.get("brand"),
+                        "品牌": item.get("brand") or "—",
                         "畅销排名": item.get("bsr"),
                         "预估月销量": item.get("estimated_monthly_sales"),
                         "详情页质量分": item.get("listing_quality_score"),
@@ -166,7 +167,7 @@ def _show_research_data(ui: ModuleType, data: object) -> None:
     elif "trend_data" in data:
         fig = build_trend_series_chart(data["trend_data"])
     elif "positive_ratio" in data:
-        ui.text(f"评论样本 {data['total_reviews']} 条")
+        ui.text(f"评论样本 {data.get('total_reviews', data.get('review_count', '—'))} 条")
         fig = build_review_sentiment_chart(data)
     elif "dimension_scores" in data:
         fig = build_composite_score_radar(data)
@@ -207,9 +208,9 @@ _STAGE_GAPS = {
 
 
 def _stage_label(row: Mapping[str, object]) -> str:
-    if row["status"] == "skipped":
+    if row.get("status") == "skipped":
         return "跳过"
-    if row["status"] != "completed":
+    if row.get("status") != "completed":
         return _STAGE_GAPS.get(str(row.get("error")), "失败")
     data = row.get("data")
     if isinstance(data, Mapping) and data.get("used_fallback"):
@@ -332,9 +333,9 @@ def _tool_details(ui: ModuleType, data: Mapping[str, object]) -> None:
             categories.append(
                 {
                     "类目": node["name"],
-                    "层级": node["level"],
+                    "层级": node.get("level", "—"),
                     "畅销排名基准": node["bsr_baseline"],
-                    "预估规模": node["estimated_size"],
+                    "预估规模": node.get("estimated_size", "—"),
                 }
             )
             pending.extend(reversed(node.get("children", [])))
@@ -612,7 +613,10 @@ class _Task:
     def report(self) -> str:
         if self.chat:
             return self.chat.report_markdown
-        return str(self.complete.get("report_markdown", ""))
+        report = self.complete.get("report_markdown") or self.complete.get("report")
+        if isinstance(report, dict):
+            return json.dumps(report, ensure_ascii=False, indent=2)
+        return report if isinstance(report, str) else ""
 
     @property
     def pipeline(self) -> bool:
@@ -1277,8 +1281,8 @@ def _overview(data: dict[str, dict[str, Any]], target: str | None = None) -> Non
                         [
                             (
                                 v["title"][:64].rstrip() + "…"
-                                if len(v["title"]) > 64
-                                else v["title"],
+                                if len(v.get("title") or "") > 64
+                                else v.get("title") or v.get("asin", "—"),
                                 _price(v.get("price")),
                                 v.get("rating"),
                                 v.get("review_count"),
@@ -1372,7 +1376,16 @@ def _usage(task: _Task) -> None:
     result = task.chat.model_dump() if task.chat else task.complete
     if result.get("research_data_mode") == "golden":
         st.caption("离线样本 · 未发起在线采集，仅供演练。")
-    elif result.get("research_data_mode") == "http":
+    elif result.get("research_data_mode") == "http" and all(
+        result.get(key) is not None
+        for key in (
+            "paid_attempts",
+            "paid_limit",
+            "direct_attempts",
+            "llm_attempts",
+            "paid_limited",
+        )
+    ):
         count, limit = result["paid_attempts"], result["paid_limit"]
         cached = sum(bool(r.get("cached")) for r in task.stages) + result.get("cache_hits", 0)
         if task.chat and task.chat.tool_result:
@@ -1452,7 +1465,7 @@ def _early_summary(task: _Task, data: dict[str, dict[str, Any]]) -> None:
         elif task.stop == _STOP_LABELS["trend_down"]:
             evidence = trend.get("trend_evidence") or {}
             growth = trend.get("growth_rate")
-            if evidence:
+            if evidence.get("earlier_avg") is not None and evidence.get("recent_avg") is not None:
                 st.html(
                     numbers(
                         [
@@ -1620,8 +1633,8 @@ def _show_estimate(market: str, params: dict[str, str], row: dict[str, Any]) -> 
         st.html(
             numbers(
                 [
-                    ("售价", _price(cost["selling_price"])),
-                    ("单件净利润", _price(cost["net_profit"])),
+                    ("售价", _price(cost.get("selling_price"))),
+                    ("单件净利润", _price(cost.get("net_profit"))),
                     ("利润率", f"{Decimal(cost['profit_margin_pct']):.2f}%"),
                 ],
                 accent=1,
@@ -1828,11 +1841,18 @@ def _records(session: _ResearchSession) -> None:
         args=("rs_detail", None),
     )
     task = next((item for item in session.history if item.record_id == selected), None)
-    if task is None and session.archive:
+    if session.archive and (
+        task is None or (task.done.is_set() and not task.session_note and not task.storage_error)
+    ):
+        task = None
         try:
             snapshot = session.archive.read(selected)
             if snapshot:
                 task = _Task.restore(snapshot)
+                if task.kind != "选品问答":
+                    st.caption(
+                        "归档保留结构化指标与来源依据，外部商品文案和评论原文仅在运行会话中展示。"
+                    )
         except (sqlite3.Error, OSError, ValueError):
             pass
     if task is None:

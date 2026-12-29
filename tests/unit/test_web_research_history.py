@@ -8,7 +8,6 @@ from unittest.mock import patch
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.interfaces.web import app, view_research
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.research_history import Record, ResearchHistory, Snapshot, _stage
@@ -47,7 +46,17 @@ def _snapshot(index, market="US"):
         timeframe="",
         inputs={},
         elapsed=3,
-        events=({"event": "complete", "data": {"report_markdown": f"已保存的报告 {index}"}},),
+        events=(
+            {
+                "event": "stage",
+                "data": {
+                    "stage": "market_overview",
+                    "status": "completed",
+                    "data": {"total_product_count": index},
+                },
+            },
+            {"event": "complete", "data": {"report_markdown": f"已保存的报告 {index}"}},
+        ),
     )
 
 
@@ -102,7 +111,10 @@ def test_history_page_query_back_jump_and_reset_never_start_research(monkeypatch
         assert _open_rows(page)[0] == "record-014"
         page.button(key="rs_open_record-012").click().run()
         assert not page.exception and not _open_rows(page)
-        assert any("已保存的报告 12" in item.value for item in page.markdown)
+        page.segmented_control[0].set_value("报告原文").run()
+        assert any(
+            "total_product_count" in item.value and "12" in item.value for item in page.markdown
+        )
         _click(page, "返回列表")
         assert page.text_input(key="rs_find_keyword").value == "desk"
         assert page.selectbox(key="rs_find_market").value == "US"
@@ -366,9 +378,7 @@ def test_direct_save_filters_tool_and_estimate_fields(tmp_path):
     chat.tool_result["evidence"] = "secret=synthetic-marker"
     archive.save(item, "单项查询", "查询已完成")
     saved = archive.read(item.record_id)
-    assert saved.query == chat.keyword and saved.chat.tool_result["data"]["top_brands"] == [
-        {"brand": "Clean"}
-    ]
+    assert saved.query == chat.keyword and "top_brands" not in saved.chat.tool_result["data"]
     estimate = {
         "data": {
             "profit_margin_pct": "20.50",
@@ -403,16 +413,19 @@ def test_category_projection_preserves_only_structured_numbers():
     ]
     stage = _stage({"stage": "category", "source": "memory.categories", "data": {"nodes": nodes}})
     saved = stage["data"]["nodes"]
-    assert saved[0]["node_id"] == node_id
-    assert saved[0]["name"] == "[private_number]"
-    assert saved[1]["node_id"] == "[email]"
-    assert "415" not in saved[2]["node_id"]
+    assert saved == []
 
 
 @pytest.mark.parametrize("value", ["token-165793011", "secret.165793011", "api_key:165793011"])
 def test_category_projection_rejects_credentials_in_structured_ids(value):
-    with pytest.raises(ValueError, match="无法安全归档"):
-        _stage({"stage": "category", "data": {"nodes": [{"node_id": value}]}})
+    row = _stage(
+        {
+            "stage": "category",
+            "source": "memory.categories",
+            "data": {"nodes": [{"node_id": value, "name": "Toys & Games", "bsr_baseline": 9000}]},
+        }
+    )
+    assert row["data"]["nodes"] == []
 
 
 def test_report_and_stage_privacy_projection_preserves_business_metrics(tmp_path):
@@ -437,7 +450,7 @@ def test_report_and_stage_privacy_projection_preserves_business_metrics(tmp_path
     archive.save(item, "完整调研", "调研完成")
     task = view_research._Task.restore(archive.read(item.record_id))
     assert task.stages[0]["data"]["profit_margin"] == ratio
-    assert task.report.startswith("Desk lamp")
+    assert task.report.startswith("# smart desk lamp · US") and ratio in task.report
     with archive._connect() as db:
         [(query, body)] = db.execute("SELECT query,snapshot FROM research_v1").fetchall()
     for text in (query, body, task.report):
@@ -463,7 +476,7 @@ def test_archive_checks_catalog_before_preserving_identifiers(tmp_path, source, 
         "status": "completed",
         "data": {
             "nodes": [
-                {"node_id": "165793011", "bsr_baseline": bsr},
+                {"node_id": "165793011", "name": "Toys & Games", "bsr_baseline": bsr},
                 {
                     "node_id": phone,
                     "bsr_baseline": 9000,
@@ -485,8 +498,7 @@ def test_archive_checks_catalog_before_preserving_identifiers(tmp_path, source, 
     assert phone not in title + body
     task = view_research._Task.restore(archive.read(item.record_id))
     nodes = task.stages[0]["data"]["nodes"]
-    assert nodes[1]["node_id"] == analyze_privacy(phone).redacted_text
-    assert (nodes[0]["node_id"] == "165793011") is trusted
+    assert [node["node_id"] for node in nodes] == (["165793011"] if trusted else [])
     assert ("165793011" in task.report) is trusted
     assert task.stages[0]["updated_at"] == stamp and stamp in task.report
     with pytest.raises(ValueError):
@@ -524,9 +536,8 @@ def test_fallback_json_export_uses_projected_stages(tmp_path):
     )
     archive.save(_snapshot(1).model_copy(update={"events": events}), "完整调研", "提前停止")
     task = view_research._Task.restore(archive.read("record-001"))
-    report = json.loads(task.report)
-    assert report["keyword"] == task.query and report["early_stop"] == {"reason_code": "trend_down"}
-    assert report["stage_results"]["trend"]["data"] == {"direction": "down"}
+    assert task.report.startswith("# " + task.query) and "trend_down" in task.report
+    assert task.stages[0]["data"] == {"direction": "down"} and "down" in task.report
     assert "raw-marker" not in task.report
 
 
@@ -637,7 +648,12 @@ def test_canonical_target_reopens_with_report(tmp_path, canonical):
     page = archive.search(canonical, "完整调研", "US", page_size=1)
     assert page.total == 1 and page.rows[0].query == canonical
     restored = view_research._Task.restore(archive.read(task.record_id))
-    assert restored.query == canonical and restored.has_report and restored.report == task.report
+    assert (
+        restored.query == canonical
+        and restored.has_report
+        and restored.report.startswith("# " + canonical)
+    )
+    assert task.report == "已保存的报告 1" and task.report not in restored.report
 
 
 @pytest.mark.parametrize("keyword", [_MOUSE, _CUSTOM])
@@ -683,4 +699,160 @@ def test_custom_report_caption_and_browser_export(monkeypatch):
         assert not any("未能写入" in w.value for w in page.warning)
         assert not page.exception and not session.archive.records("", "")
         run.assert_called_once()
+    app.st.cache_resource.clear()
+
+
+@pytest.mark.parametrize("path", ["markdown", "fallback", "direct", "report_dict", "markdown_dict"])
+def test_archive_only_closed_metrics_even_for_trusted_target(tmp_path, path):
+    archive = ResearchHistory(tmp_path, "owner")
+    poison = "无线鼠标 密码 synthetic-title-marker"
+    other = "口令 synthetic-external-marker"
+    stamp = "2026-01-15T12:30:00+08:00"
+    asin = "B000000001"
+    price = {"currency": "USD", "cents": 2599}
+    products = {
+        "competitors": [
+            {
+                "asin": asin,
+                "price": price,
+                "title": poison,
+                "brand": other,
+                "url": other,
+                "seller": other,
+                "rating": other,
+                "bsr": [other],
+            }
+        ],
+        "note": other,
+    }
+    node = {"node_id": "11036491", "name": "Mice", "bsr_baseline": 500}
+    data = {
+        "competitor": products,
+        "category": {"nodes": [node, {**node, "name": other}]},
+        "review": {
+            "reviews": [{"text": other}],
+            "analysis": {"pain_points": [other], "positive_ratio": 0.8},
+        },
+        "supplier": {
+            "offers": [
+                {
+                    "name": other,
+                    "supplier_name": other,
+                    "contact": other,
+                    "url": other,
+                    "platform": "1688",
+                    "moq": 20,
+                    "unit_price": price,
+                }
+            ]
+        },
+        "score": {"total_score": 87, "dimension_scores": {"demand": 90, "unknown": other}},
+        "keyword": {"keywords": [{"keyword": other}, {"keyword": _MOUSE, "search_volume": 42}]},
+        "market_overview": {"top_brands": [other], "brand_count": 3, "brand_concentration": 0.3},
+        "trend": {"direction": "up", "trend_data": [{"label": other, "value": 5}]},
+    }
+    stages = {
+        name: {
+            "stage": name,
+            "data": metrics,
+            "status": "completed",
+            "evidence": other,
+            "confidence": "high",
+            "source": "memory.categories" if name == "category" else other,
+            "updated_at": stamp if name == "competitor" else other,
+        }
+        for name, metrics in data.items()
+    }
+    payload = {"stage_results": stages, "question": other}
+    terminal = {
+        "report_markdown": "# " + poison,
+        "report_reason": other,
+        "narrative_summary": other,
+        "paid_requests": [{"source": other}],
+        "answer": other,
+        "raw_query": other,
+    }
+    events = [{"event": "stage", "data": stage} for stage in stages.values()]
+    if path in {"fallback", "report_dict", "markdown_dict"}:
+        events = []
+        if path == "fallback":
+            products["competitors"][0]["price"] = "25.99 USD"
+        terminal.pop("report_markdown")
+        terminal["report_fallback_used"] = True
+        terminal["report" if path == "report_dict" else "report_markdown"] = (
+            json.dumps(payload, ensure_ascii=False) if path == "fallback" else payload
+        )
+    events.append({"event": "complete", "data": terminal})
+    task = view_research._Task(_MOUSE, True)
+    if path == "direct":
+        for event in events:
+            task.record(event)
+        archive.save(task.snapshot(), "完整调研", "调研完成")
+    else:
+
+        def stream(*args, on_event, **kwargs):
+            for event in events:
+                on_event(event)
+
+        with (
+            patch.object(WorkbenchApiClient, "research_pipeline_stream", side_effect=stream) as run,
+            WorkbenchApiClient() as client,
+        ):
+            task.run(client, archive, 0, False)
+        run.assert_called_once()
+        assert poison in task.report and not task.storage_error and not task.session_note
+    with archive._connect() as db:
+        [(query, body)] = db.execute("SELECT query,snapshot FROM research_v1").fetchall()
+    saved = archive.read(task.record_id)
+    restored = view_research._Task.restore(saved)
+    assert query == restored.query == _MOUSE
+    metrics = {row["stage"]: row["data"] for row in restored.stages}
+    assert metrics["competitor"]["competitors"] == [{"asin": asin, "price": price}]
+    assert metrics["category"]["nodes"] == [{**node, "children": []}]
+    assert metrics["score"] == {"total_score": 87, "dimension_scores": {"demand": 90}}
+    assert metrics["review"] == {"analysis": {"positive_ratio": 0.8}}
+    assert metrics["supplier"]["offers"] == [{"platform": "1688", "moq": 20, "unit_price": price}]
+    assert metrics["keyword"]["keywords"] == [{"keyword": _MOUSE, "search_volume": 42}]
+    assert metrics["market_overview"] == {"brand_count": 3, "brand_concentration": 0.3}
+    assert restored.report.startswith("# " + _MOUSE)
+    assert not restored.complete.get("report_fallback_used")
+    assert poison in task.report
+    for text in (query, body, saved.model_dump_json(), restored.report):
+        assert "synthetic-title-marker" not in text and "synthetic-external-marker" not in text
+    for value in (asin, "2599", "87", "11036491", stamp):
+        assert value in restored.report and value in body
+
+
+def test_same_session_history_exports_only_archived_metrics(monkeypatch):
+    page = _page(monkeypatch)
+    session = page.session_state["research_session"]
+    marker = "无线鼠标 密码 synthetic-title-marker"
+    task = view_research._Task(_MOUSE, True)
+    for stage, data in (
+        ("competitor", {"competitors": [{"asin": "B000000001", "title": marker}]}),
+        ("supplier", {"offers": [{"platform": "1688", "supplier_name": marker, "moq": 12}]}),
+    ):
+        task.record(
+            {"event": "stage", "data": {"stage": stage, "status": "completed", "data": data}}
+        )
+    task.record({"event": "complete", "data": {"report_markdown": marker}})
+    task.finish(session.archive)
+    assert task.report == marker and not task.session_note and not task.storage_error
+    session.history.append(task)
+    page.sidebar.radio[1].set_value("调研记录与报告").run()
+    with patch.object(view_research.st, "download_button") as download:
+        _click(page, "查看详情")
+        assert any("归档保留结构化指标" in c.value for c in page.caption)
+        exports = [c for c in download.call_args_list if c.args and c.args[0] == "导出报告"]
+        assert exports and all(
+            c.kwargs["mime"] == "text/markdown"
+            and "B000000001" in c.args[1]
+            and marker not in c.args[1]
+            for c in exports
+        )
+    page.segmented_control[0].set_value("九步依据").run()
+    for stage in ("competitor", "supplier"):
+        page.button(key="rs_step_" + stage).click().run()
+        assert not page.exception and not page.error
+    assert task.report == marker
     app.st.cache_resource.clear()
