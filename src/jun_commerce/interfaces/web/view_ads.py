@@ -35,7 +35,7 @@ from .view_operations import (
     submit_action,
     token,
 )
-from .view_term_review import term_reviews
+from .view_term_review import search_policy_panel, term_reviews
 
 
 def _sample_design() -> dict[str, object]:
@@ -296,6 +296,13 @@ def analysis(client: WorkbenchApiClient, data: Row) -> None:
     query = _filters(data, link)
     if not query:
         return
+    ads_view = st.segmented_control(
+        "投放视图", ["投放诊断", "品牌词与合规规则"], default="投放诊断", key="ads_view"
+    )
+    if ads_view == "品牌词与合规规则":
+        shop = next(s for s in data["stores"] if s["store_id"] == query["store_id"])
+        search_policy_panel(client, query["store_id"], shop["products"])
+        return
     report = client.operations("ads", **query)
     total, rows = report["total"], report["rows"]
     if report["alerts"] or report["blocked"]:
@@ -386,7 +393,8 @@ def analysis(client: WorkbenchApiClient, data: Row) -> None:
                 copy_field("商品 SKU", rows[index]["sku"])
         with right:
             download("导出投放", "投放明细.csv", headers, values)
-    _diagnostic(client, query, rows[index], data, report["owners"])
+    focus = rows[index] | {"search_policy": report.get("search_policy", {})}
+    _diagnostic(client, query, focus, data, report["owners"])
 
 
 def ads(client: WorkbenchApiClient) -> None:

@@ -241,6 +241,7 @@ REQUIRED_POSTGRES_FILES = (
     "migrations/002_accounts_persistence.sql",
     "migrations/003_unified_persistence.sql",
     "migrations/004_account_session_audiences.sql",
+    "migrations/006_runtime_config.sql",
     "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
 )
 
@@ -590,4 +591,5 @@ def test_unified_tables_are_probed(smoke):
         "support_events",
         "support_orders",
         "research_history",
+        "runtime_config",
     } <= smoke.TABLES

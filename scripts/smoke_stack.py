@@ -12,6 +12,7 @@ from jun_commerce.infrastructure.repositories import open_postgres_connection
 from jun_commerce.interfaces.web.api_client import validate_remote_base_url
 
 TABLES = {
+    "runtime_config",
     "procurement_stock",
     "purchase_plans",
     "purchase_runs",

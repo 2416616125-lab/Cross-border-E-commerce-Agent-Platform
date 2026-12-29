@@ -275,6 +275,7 @@ def ad_report(
     finance: bool,
     group: str = "campaign",
     details: bool = True,
+    search_policy_meta: Row | None = None,
     live_inventory: LiveInventory = None,
 ) -> Row:
     data = shop.ads
@@ -357,4 +358,15 @@ def ad_report(
         if details:
             _details(row, facts, metrics, data, cutoff, period.end)
         rows.append(row)
+    if search_policy_meta is not None:
+        shared["search_policy"] = {
+            key: search_policy_meta[key]
+            for key in (
+                "source",
+                "policy_version",
+                "linked_rule_ids",
+                "active_linked_rules",
+                "filtered_linked_rule_ids",
+            )
+        } | dict(external_write=False, auto_negative_keywords=False)
     return shared | dict(rows=sorted(rows, key=lambda r: -r["spend"]))

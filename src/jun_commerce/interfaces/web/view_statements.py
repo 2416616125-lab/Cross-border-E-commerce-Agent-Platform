@@ -1,8 +1,12 @@
 """Statement review, matched evidence, dispute tracking and monthly versions."""
 
+import csv
+import json
 from datetime import date, timedelta
 from decimal import Decimal
+from io import StringIO
 
+import httpx
 import streamlit as st
 
 from .api_client import WorkbenchApiClient
@@ -135,7 +139,20 @@ def _follow(
     if status == "claimed":
         choices.insert(0, "reply")
     if status == "review":
-        choices.insert(0, "verify")
+        choices = ["verify"]
+        recorder = item.get("recorded_by")
+        st.text(
+            f"待复核凭证　{item['reference']}　·　申报追回 {amount(item['candidate'])}"
+            f"　·　登记人 {recorder or '历史记录（未标注）'}"
+        )
+        if recorder == actor or (
+            item.get("legacy_unattributed_receipt") and item.get("owner") == actor
+        ):
+            st.warning(
+                "职责分离（SoD）：当前账号为凭证登记人或责任人，不能自填自核，"
+                "请由其他独立财务账号复核销差。"
+            )
+            return
     key = token(scope, item["key"], item["version"], item["source"])
     a, b, c = st.columns([1.3, 1, 1])
     action = a.selectbox("处理方式", choices, format_func=ACTIONS.__getitem__, key="action_" + key)
@@ -145,8 +162,6 @@ def _follow(
         value=date.fromisoformat(item["due"]) if item["due"] else date.today() + timedelta(days=3),
         key="bill_due_" + key,
     )
-    if status == "review":
-        st.text(f"待复核凭证　{item['reference']}　·　申报追回 {amount(item['candidate'])}")
     if action == "assign":
         _fee_review(client, scope, item, owner)
     if st.session_state.get("bill_current") != key:
@@ -348,6 +363,92 @@ def _batches(bill: Row, scope: Row) -> None:
         )
 
 
+def _payload(fmt: str, content: str, note: str) -> Row:
+    if fmt == "json":
+        items = json.loads(content)
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise ValueError
+    elif note:
+        reader = csv.DictReader(StringIO(content, newline=""), strict=True)
+        names = reader.fieldnames or []
+        if len(names) != len(set(names)):
+            raise ValueError
+        items = list(reader)
+    else:
+        return {"csv_content": content}
+    if note:
+        for item in items:
+            if None in item or not isinstance(item.get("summary", ""), str):
+                raise ValueError
+            item["summary"] = " · ".join(filter(None, [item.get("summary"), note]))
+        if fmt == "csv":
+            out = StringIO()
+            writer = csv.DictWriter(out, fieldnames=list(dict.fromkeys([*names, "summary"])))
+            writer.writeheader()
+            writer.writerows(items)
+            return {"csv_content": out.getvalue()}
+    return {"items": items}
+
+
+def _evidence(client: WorkbenchApiClient, store_id: str, month: str) -> None:
+    st.caption("仅做内部凭证台账留痕与对账关联，不直连银行，也不会自动冲回已核定净成本。")
+    st.caption(
+        "必填 reference、evidence_date（YYYY-MM-DD）、amount（金额文本）。"
+        "可关联 issue_key、batch_id。"
+    )
+    with st.form("evidence_" + token(store_id, month), enter_to_submit=False):
+        a, b = st.columns(2)
+        kind = a.selectbox(
+            "凭证类型",
+            ["bank_receipt", "platform_dispute"],
+            format_func={"bank_receipt": "银行回单", "platform_dispute": "平台争议"}.__getitem__,
+        )
+        fmt = b.selectbox("导入格式", ["csv", "json"])
+        content = st.text_area("凭证明细（CSV 含表头或 JSON 数组）", max_chars=200000)
+        key = a.text_input("幂等键（选填）")
+        note = b.text_input("备注（选填，追加到每条摘要）")
+        submit = st.form_submit_button("导入凭证")
+    if submit:
+        try:
+            result = client.operations_evidence_import(
+                store_id=store_id,
+                month=month,
+                evidence_type=kind,
+                format=fmt,
+                idempotency_key=key.strip() or None,
+                **_payload(fmt, content, note.strip()),
+            )
+        except (ValueError, csv.Error, httpx.HTTPError):
+            st.error("导入失败，请核对格式、币种、关联编号和幂等键。")
+        else:
+            st.success("已存在相同导入记录。" if result.get("replayed") else "凭证已导入。")
+    try:
+        ledger = client.operations_evidence_list(store_id, month) or {}
+    except httpx.HTTPError:
+        st.warning("暂时无法读取凭证台账。")
+        return
+    if rows := ledger.get("items"):
+        st.html(
+            grid(
+                ["凭证编号", "日期", "币种", "金额", "差异", "批次", "摘要"],
+                [
+                    (
+                        r["reference"],
+                        r["evidence_date"],
+                        r["currency"],
+                        amount(r["amount_cents"]),
+                        r.get("issue_key", "—"),
+                        r.get("batch_id", "—"),
+                        r.get("summary", ""),
+                    )
+                    for r in rows
+                ],
+            )
+        )
+    else:
+        st.caption("本账期暂无导入凭证。")
+
+
 def statements(client: WorkbenchApiClient) -> None:
     source = catalog(client)
     data = filtered_catalog(source, "months") if source else None
@@ -362,6 +463,8 @@ def statements(client: WorkbenchApiClient) -> None:
         if link.get("month") in shop["months"]:
             st.session_state[key] = link["month"]
         month = right.selectbox("结算账期", shop["months"], key=key)
+        if month is None:
+            return
         scope_note(data, shop, dated=False)
     scope = {"store_id": shop["store_id"], "month": month}
     bill = client.operations("statements", **scope)
@@ -386,12 +489,15 @@ def statements(client: WorkbenchApiClient) -> None:
             st.warning(
                 f"{bill['unknown']} 笔收扣方向待确认，已知差额 {amount(bill['known'])}，暂不合计。"
             )
-    views = ["账单与回款", "差异跟进与预审", "月末复核锁定"]
+    views = ["账单与回款", "差异跟进与预审", "月末复核锁定", "回单与争议凭证"]
     if link.get("issue") or link.get("find"):
         st.session_state["bill_view"] = views[1]
     view = st.segmented_control("对账视图", views, default=views[0], key="bill_view")
     if not view or view == views[0]:
         _batches(bill, scope)
+        return
+    if view == views[3]:
+        _evidence(client, shop["store_id"], month)
         return
     if view == views[2]:
         _month(client, scope, bill, shop)
@@ -521,6 +627,11 @@ def statements(client: WorkbenchApiClient) -> None:
             st.warning("来源记录已变化，原处理意见保留在历史中，请重新核对。")
         st.text("待核原因　" + item["hypothesis"])
         st.text("下一步　" + item["next"])
+        if item["status"] == "verified":
+            st.text(
+                f"登记人 {item.get('recorded_by') or '历史记录（未标注）'}　·　"
+                f"复核人 {item.get('verified_by') or '—'}"
+            )
         if item["history"]:
             st.html(
                 grid(

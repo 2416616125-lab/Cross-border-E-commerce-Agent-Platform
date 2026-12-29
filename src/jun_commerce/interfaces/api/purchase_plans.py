@@ -7,6 +7,7 @@ from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from threading import RLock
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -40,6 +41,7 @@ from jun_commerce.domain.supply_chain.models import (
 from jun_commerce.domain.supply_chain.supplier_scoring import SupplierExclusion
 from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
 from jun_commerce.infrastructure.erp.procurement_snapshot import Snapshot
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
 from jun_commerce.infrastructure.repositories.procurement_v2_snapshot import (
     ERPExchangeRates,
@@ -271,6 +273,7 @@ def _bind_inventory(
     store: SQLitePlanStore | PostgresPlanStore,
     initial: Snapshot,
     adapter: ERPStubAdapter | JunCommerceERPAdapter,
+    runtime_lock: RLock,
 ) -> None:
     baseline = copy(container)
     original_factory = container.procurement_v2_service.imported_port_factory
@@ -328,15 +331,33 @@ def _bind_inventory(
         *,
         strict: bool = False,
     ) -> None:
+        with runtime_lock:
+            publish_locked(raw, client, changes, strict=strict)
+
+    def publish_locked(
+        raw: Snapshot,
+        client: ERPStubAdapter | JunCommerceERPAdapter,
+        changes: dict[str, SupplierRecord],
+        *,
+        strict: bool = False,
+    ) -> None:
         nonlocal stock, erp, applied, day
+        active_llm = container.llm
+        offline = container.settings.llm_provider == "stub" or isinstance(
+            active_llm, StubLLMAdapter
+        )
+        supply_llm = None if offline else active_llm
+        baseline.procurement_v2_service._llm = active_llm
         effective = _effective_stock(raw, changes)
-        staged = copy(baseline)
+        staged = copy(container)
+        staged.supply_chain_service = baseline.supply_chain_service
         staged.supply_cases = dict(baseline.supply_cases)
         blocked = frozenset(key for key, r in changes.items() if r.effective_status != "ok")
         planner = copy(baseline.procurement_v2_service)
         if blocked:
-            planner = build_procurement_v2_service_from_golden(container.llm, blocked=blocked)
+            planner = build_procurement_v2_service_from_golden(active_llm, blocked=blocked)
             planner.fx_port = baseline.procurement_v2_service.fx_port
+        planner._llm = active_llm
         if client is not baseline.supply_chain_service.erp_port:
             staged.supply_chain_service = replace(baseline.supply_chain_service, erp_port=client)
         if changes and raw.source == "模拟 ERP" and isinstance(client, ERPStubAdapter):
@@ -368,6 +389,9 @@ def _bind_inventory(
             raise _CatalogValidationError from None
         if strict and unpriced:
             raise _CatalogValidationError
+        staged.supply_chain_service = replace(staged.supply_chain_service, llm=supply_llm)
+        for key, case in list(staged.supply_cases.items()):
+            staged.supply_cases[key] = replace(case, service=replace(case.service, llm=supply_llm))
         stores = frozenset[str]()
         if effective.source != "模拟 ERP":
             stores = frozenset(p.store_name for p in effective.products)
@@ -452,7 +476,11 @@ def _bind_inventory(
 
 
 def plan_service(
-    container: AppContainer, *, workbench: bool = False, use_environment: bool = True
+    container: AppContainer,
+    *,
+    workbench: bool = False,
+    use_environment: bool = True,
+    runtime_lock: RLock | None = None,
 ) -> PurchasePlans:
     erp = container.supply_chain_service.erp_port
     path = None
@@ -482,7 +510,7 @@ def plan_service(
             isinstance(erp, (ERPStubAdapter, JunCommerceERPAdapter))
             and not container.settings.service_api_key
         ):
-            _bind_inventory(plans, container, store, store.stock(), erp)
+            _bind_inventory(plans, container, store, store.stock(), erp, runtime_lock or RLock())
         plans.sync()
         return plans
     except BaseException:

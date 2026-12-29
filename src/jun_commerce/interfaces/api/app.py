@@ -21,6 +21,7 @@ from pydantic import Field
 
 from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
+from jun_commerce.application.operations.statements import SoDViolationError
 from jun_commerce.application.procurement_v2_service import UnknownProcurementScenarioError
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.application.profit_reconciliation_service import ReconciliationReport
@@ -128,6 +129,11 @@ from jun_commerce.infrastructure.repositories.research_history import (
     ResearchHistoryStore,
     build_research_history_store,
 )
+from jun_commerce.infrastructure.repositories.runtime_config import (
+    InMemoryRuntimeConfigStore,
+    PostgresRuntimeConfigStore,
+    RuntimeConfigStore,
+)
 from jun_commerce.infrastructure.repositories.service_cases import service_journal
 from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
@@ -138,6 +144,10 @@ from jun_commerce.logging import redact_pii
 
 from . import LLM_PATHS
 from . import schemas as s
+from .admin_config import POLICIES as ADMIN_CONFIG_POLICIES
+from .admin_config import apply_runtime_config, bind_admin_config
+from .data_lab import POLICIES as DATA_LAB_POLICIES
+from .data_lab import bind_data_lab, provisioned_role
 from .deps import (
     DEFAULT_ADS_CASE,
     AdsScenario,
@@ -205,6 +215,8 @@ def _actor(request: Request) -> Account:
 
 _ROUTE_POLICIES = {
     **PLAN_POLICIES,
+    **ADMIN_CONFIG_POLICIES,
+    **DATA_LAB_POLICIES,
     **OPERATIONS_POLICIES,
     ("POST", "/api/v1/auth/login"): "public",
     ("POST", "/api/v1/auth/logout"): "auth",
@@ -638,15 +650,28 @@ def create_app(
     history_store: ResearchHistoryStore = (
         InMemoryResearchHistoryStore() if research_from_env else build_research_history_store()
     )
-    purchases = plan_service(c, use_environment=not research_from_env)
+    runtime_lock = RLock()
+    purchases = plan_service(c, runtime_lock=runtime_lock, use_environment=not research_from_env)
     try:
         operations_db = journal(configured=not research_from_env)
     except BaseException:
         purchases.store.close()
         raise
 
+    runtime_config_store: RuntimeConfigStore = InMemoryRuntimeConfigStore()
+
+    lab_settings: Settings | None = None
+
+    def lab_container() -> AppContainer:
+        if lab_settings is None:
+            return c
+        scoped = copy(c)
+        scoped.settings = lab_settings
+        return scoped
+
     @asynccontextmanager
     async def lifespan(server: FastAPI) -> AsyncIterator[None]:
+        nonlocal runtime_config_store, lab_settings
         nonlocal c, demo_store, inquiry_cache, purchases, operations_db, history_store
         if not research_from_env:
             yield
@@ -657,6 +682,7 @@ def create_app(
         offline_history = history_store
         offline_purchases = purchases
         offline_operations_db = operations_db
+        offline_config = runtime_config_store
         try:
             with ExitStack() as resources:
                 configured = get_settings()
@@ -673,8 +699,34 @@ def create_app(
                     knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
                 )
                 c.bind_accounts(accounts)
+                # Service keys must not change the workbench purchase or account backends.
+                lab_settings = c.settings.model_copy(
+                    update=configured.model_dump(
+                        include={"service_api_key", "service_admin_api_key", "database_url"}
+                    )
+                )
+                c.settings = c.settings.model_copy(
+                    update=configured.model_dump(
+                        include={
+                            "openai_api_key",
+                            "deepseek_api_key",
+                            "openai_base_url",
+                            "deepseek_base_url",
+                        }
+                    )
+                )
+                if configured.database_url:
+                    runtime_config_store = PostgresRuntimeConfigStore(
+                        configured.database_url.get_secret_value()
+                    )
+                    try:
+                        record = runtime_config_store.load()
+                        if record.version:
+                            apply_runtime_config(c, record.values)
+                    except Exception:
+                        raise RuntimeError("Runtime configuration unavailable") from None
                 server.state.container = c
-                purchases = plan_service(c, workbench=True)
+                purchases = plan_service(c, workbench=True, runtime_lock=runtime_lock)
                 resources.callback(purchases.store.close)
                 operations_db = journal(workbench=True)
                 resources.callback(operations_db.close)
@@ -685,6 +737,8 @@ def create_app(
             history_store = offline_history
             purchases = offline_purchases
             operations_db = offline_operations_db
+            lab_settings = None
+            runtime_config_store = offline_config
             c, demo_store = previous, previous_store
             server.state.container = c
 
@@ -743,6 +797,23 @@ def create_app(
                 raise AuthenticationError
             if request.query_params:
                 raise HTTPException(422, "Invalid request")
+        if policy == "data_lab":
+            keys = request.headers.getlist("x-api-key")
+            if len(keys) != 1:
+                raise AuthenticationError
+            lab = lab_container()
+            if lab.settings.service_api_key or lab.settings.service_admin_api_key:
+                provisioned = provisioned_role(lab, keys[0])
+                if provisioned is None:
+                    raise PermissionDenied("data_lab")
+                role = provisioned
+            else:
+                role = active_customer_service().api_key_resolver.resolve_role(keys[0])
+            if role not in {Role.CS_AGENT, Role.SAFETY_OFFICER, Role.ADMIN}:
+                raise PermissionDenied("data_lab")
+            request.state.credential = keys[0]
+            request.state.data_lab_role = role
+            return
         if policy in {"service_cases", "operations"} and "authorization" not in request.headers:
             raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
@@ -796,6 +867,8 @@ def create_app(
     api.state.container = c
     bind_purchase_plans(api, lambda: purchases)
     bind_operations(api, lambda: c, lambda: operations_db)
+    bind_admin_config(api, lambda: c, lambda: runtime_config_store, runtime_lock=runtime_lock)
+    bind_data_lab(api, lab_container, active_customer_service, lambda: operations_db)
 
     @api.exception_handler(AccountStorageError)
     async def unavailable(request: Request, exc: AccountStorageError) -> JSONResponse:
@@ -912,6 +985,8 @@ def create_app(
 
     @api.exception_handler(PermissionDenied)
     async def forbidden(request: Request, exc: PermissionDenied) -> JSONResponse:
+        if isinstance(exc, SoDViolationError):
+            return JSONResponse({"detail": str(exc)}, 403)
         return JSONResponse({"detail": "Forbidden"}, 403)
 
     @api.exception_handler(ConcurrencyLimitExceeded)

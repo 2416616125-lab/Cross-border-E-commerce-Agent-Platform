@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from html import escape
 from typing import Any
 
@@ -270,7 +271,78 @@ def _listing(business: dict[str, Account]) -> None:
         _permissions(chosen)
 
 
+def _runtime_config(client: WorkbenchApiClient) -> None:
+    st.caption(
+        "仅管理非密钥运行参数；API Key、数据库凭据与代理密钥仅通过环境变量维护，"
+        "不接收、不入库、不回显。"
+    )
+    if message := st.session_state.pop("runtime_saved", None):
+        st.success(message)
+    try:
+        cfg: dict[str, Any] = client.admin_get_runtime_config()
+    except httpx.HTTPError:
+        st.warning("无法读取运行配置。")
+        return
+    if not cfg:
+        return
+    st.text(
+        f"版本 {cfg['version']} · 更新人 {cfg['updated_by'] or '—'}"
+        f" · 更新时间 {cfg['updated_at'] or '—'}"
+    )
+    providers = ["stub", "deepseek", "openai", "anthropic", "local_sft"]
+    levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+    with st.form("runtime_" + str(cfg["version"]), enter_to_submit=False):
+        a, b = st.columns(2)
+        margin = a.text_input("目标利润率（0 到 1）", str(cfg["default_target_profit_margin"]))
+        fields: dict[str, object] = dict(
+            default_marketplace=a.text_input("默认站点", cfg["default_marketplace"]),
+            default_currency=a.text_input("默认币种", cfg["default_currency"]),
+            cache_ttl_hours=a.number_input("缓存时长（小时）", 1, 720, cfg["cache_ttl_hours"]),
+            research_max_paid_requests=a.number_input(
+                "调研付费请求上限", 0, 12, cfg.get("research_max_paid_requests", 4)
+            ),
+            log_level=a.selectbox("日志级别", levels, index=levels.index(cfg["log_level"])),
+            scraper_delay_seconds=b.number_input(
+                "抓取间隔（秒）", 0.0, 60.0, float(cfg["scraper_delay_seconds"])
+            ),
+            scraper_max_retries=b.number_input("最大重试次数", 0, 10, cfg["scraper_max_retries"]),
+            scraper_timeout_seconds=b.number_input(
+                "抓取超时（秒）", 0.0, 120.0, float(cfg["scraper_timeout_seconds"])
+            ),
+            llm_provider=b.selectbox(
+                "模型提供方", providers, index=providers.index(cfg["llm_provider"])
+            ),
+            deepseek_model=b.text_input("DeepSeek 模型", cfg["deepseek_model"]),
+            openai_model=b.text_input("OpenAI 模型", cfg["openai_model"] or "").strip() or None,
+        )
+        submit = st.form_submit_button("保存运行配置")
+    if submit:
+        try:
+            value = Decimal(margin)
+            if not value.is_finite() or not 0 <= value <= 1:
+                raise InvalidOperation
+            client.admin_update_runtime_config(
+                **fields, default_target_profit_margin=str(value), expected_version=cfg["version"]
+            )
+        except InvalidOperation:
+            st.error("目标利润率须为 0 到 1 之间的小数。")
+        except httpx.HTTPError:
+            st.error("保存失败，请核对参数并刷新配置版本。")
+        else:
+            st.session_state["runtime_saved"] = "运行配置已保存。"
+            st.rerun()
+
+
 def admin(client: WorkbenchApiClient) -> None:
+    section = active_section()
+    if section == "账号管理":
+        admin_view = st.segmented_control(
+            "管理视图", ["账号与权限", "系统运行配置"], default="账号与权限", key="admin_view"
+        )
+        if admin_view == "系统运行配置":
+            _runtime_config(client)
+            return
+
     result = client.admin_list_accounts()
     accounts = result["accounts"]
     entries = result["audit_entries"]
@@ -279,7 +351,6 @@ def admin(client: WorkbenchApiClient) -> None:
     business = {row["username"]: row for row in accounts if row["account_type"] == "business"}
     if message := st.session_state.pop("change_message", None):
         notify(message)
-    section = active_section()
     if section == "账号管理":
         with st.container(key="page_actions", horizontal=True, horizontal_alignment="right"):
             st.button(
