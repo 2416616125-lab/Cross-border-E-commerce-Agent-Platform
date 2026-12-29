@@ -3,13 +3,13 @@
 import json
 from dataclasses import replace
 from datetime import date, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
 from jun_commerce.domain.supply_chain import select_supplier
-from jun_commerce.interfaces.web import app
+from jun_commerce.interfaces.web import app, view_plans, view_supply
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.presentation import SUPPLY
 
@@ -168,7 +168,10 @@ def test_editor_budget_withdraw_resubmit_and_status_preserve_plan_and_reason(sto
     assert any("超出计划预算" in w.value for w in page.warning)
     assert next(b for b in page.button if b.label == "提交采购计划").disabled
     page.text_input(key=budget.key).input("2400").run()
-    click(page, "提交采购计划")
+    with patch.object(app.st, "toast") as toast:
+        click(page, "提交采购计划")
+        toast.assert_called_once()
+    assert len(page.get("download_button")) >= 2
     (plan,) = client.procurement_plans()
     assert plan["purpose"] == "元旦促销" and plan["budget"]["cents"] == 240000
     click(page, "前往采购执行")
@@ -263,3 +266,127 @@ def test_ticket_query_date_pages_rejection_and_automatic_clamping(stock_page):
     assert not any(b.label == "批准" for b in page.button)
     page.sidebar.radio[1].set_value("采购分析").run()
     assert len(page.get("plotly_chart")) == 4
+
+
+@pytest.mark.parametrize(
+    ("grant", "write"),
+    [
+        ("supply_chain:view", False),
+        ("supply_chain:plan", True),
+        ("supply_chain:buy", True),
+        ("approval:decide", None),
+    ],
+)
+def test_operations_grants_and_legacy_routes(grant, write):
+    client = Mock()
+    with (
+        patch.object(view_supply, "active_section") as active,
+        patch.object(view_supply, "st") as ui,
+        patch.object(view_plans, "plans_view") as plans,
+        patch.object(view_plans, "execute_view") as execute,
+        patch.object(view_plans, "status_view") as status,
+        patch.object(view_supply, "_draft") as draft,
+    ):
+        ui.session_state = {}
+        ui.segmented_control.return_value = None
+        active.return_value = "采购作业"
+        view_supply.supply(client, {grant})
+        if write is None:
+            ui.segmented_control.assert_not_called()
+            plans.assert_not_called()
+        else:
+            expected = ["计划编制", "在途与到货"]
+            if write:
+                expected = ["计划编制", "待执行与撤回", "在途与到货", "补货草稿"]
+            assert ui.segmented_control.call_args.args[1] == expected
+            plans.assert_called_once_with(client, write)
+        plans.reset_mock()
+        for section in ("采购计划", "采购执行", "采购状态", "补货草稿"):
+            active.return_value = section
+            view_supply.supply(client, {grant})
+        assert plans.called == status.called == (write is not None)
+        assert execute.called == draft.called == bool(write)
+
+
+def test_operations_target_consumes_focus_only_in_execution(stock_page):
+    page, client = stock_page
+    target = _sample_plans(client)[0]["plan_id"]
+    page.session_state["plan_focus"] = target
+    page.session_state["plan_notice"] = "已定位采购计划"
+    page.session_state["supply_ops_tab"] = "待执行与撤回"
+    with (
+        patch.object(view_supply, "active_section", return_value="采购作业"),
+        patch.object(app.st, "toast") as toast,
+        patch.object(view_plans, "plans_view") as plans,
+        patch.object(view_plans, "status_view") as status,
+        patch.object(view_supply, "_draft") as draft,
+    ):
+        page.run()
+        assert not page.exception
+        assert page.selectbox(key="selected_execute").value == target
+        assert page.session_state["execute_page"] == 2
+        toast.assert_called_once_with("已定位采购计划", icon=":material/check_circle:")
+        assert "plan_focus" not in page.session_state
+        assert "plan_notice" not in page.session_state
+        plans.assert_not_called()
+        status.assert_not_called()
+        draft.assert_not_called()
+
+
+def test_batch_summaries_and_analysis_reset(stock_page):
+    page, client = stock_page
+    click(page, "计算补货计划")
+    click(page, "带入采购表单")
+    click(page, "增加批次")
+    headers = [item.label for item in page.expander if "小计" in item.label]
+    assert len(headers) == 2 and all("SUP-B" in title and "件" in title for title in headers)
+    assert any("未保存" in item.value for item in page.caption)
+    assert not client.procurement_plans()
+    _sample_plans(client, 1)
+    page.sidebar.radio[1].set_value("采购分析").run()
+    page.text_input(key="analysis_keyword").input("无匹配记录").run()
+    click(page, "重置筛选")
+    assert page.text_input(key="analysis_keyword").value == ""
+    assert page.selectbox(key="selected_analysis").value
+
+
+@pytest.mark.parametrize("state", ["approved", "scheduled"])
+@pytest.mark.parametrize("grant", ["supply_chain:view", "supply_chain:buy", "supply_chain:plan"])
+def test_status_actions_require_plan_and_confirmation(state, grant):
+    client = Mock()
+    line = {
+        "run_id": "run-1",
+        "line_no": 1,
+        "sku_key": "SKU",
+        "status": state,
+        "order_date": "2027-01-01",
+    }
+    plan = {"lines": [line], "version": 1}
+    with (
+        patch.object(view_plans, "panel"),
+        patch.object(view_plans, "_plan_list", return_value=plan),
+        patch.object(view_plans, "_history"),
+        patch.object(view_plans, "st") as ui,
+    ):
+        ui.selectbox.return_value = "run-1"
+        ui.checkbox.return_value = False
+        view_plans.status_view(client, {grant})
+        if grant == "supply_chain:plan":
+            label = "更新到货跟踪" if state == "scheduled" else "确认下单至模拟 ERP"
+            assert ui.button.call_args.args == (label,)
+            assert ui.button.call_args.kwargs["disabled"]
+        else:
+            ui.button.assert_not_called()
+            ui.checkbox.assert_not_called()
+        client.supply_chain_resume.assert_not_called()
+
+
+def test_legacy_segment_switch_updates_navigation_without_creating_a_draft(stock_page):
+    page, client = stock_page
+    page.sidebar.radio[1].set_value("采购计划").run()
+    with patch.object(WorkbenchApiClient, "supply_chain_replenish") as draft:
+        page.segmented_control(key="supply_ops_selection").set_value("补货草稿").run()
+        assert not page.exception and page.main.radio(key="jc_task").value == "补货草稿"
+        assert page.text_input(key="replenish_sku").value == ""
+        draft.assert_not_called()
+    assert not client.procurement_plans()

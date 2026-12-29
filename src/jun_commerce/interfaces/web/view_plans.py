@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from contextlib import AbstractContextManager, nullcontext
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -17,17 +18,27 @@ from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.labels import option
 from jun_commerce.interfaces.web.presentation import (
     SUPPLY,
+    copy_field,
+    download,
     facts,
     go,
     grid,
+    notify,
     numbers,
     panel,
     remember,
+    task_destination,
 )
 from jun_commerce.interfaces.web.purchase_charts import batch_analysis
 from jun_commerce.interfaces.web.purchase_lists import clear_filters, date_span, in_span, paginate
 
 Document = dict[str, Any]
+OPERATIONS = {
+    "采购计划": "计划编制",
+    "采购执行": "待执行与撤回",
+    "采购状态": "在途与到货",
+    "补货草稿": "补货草稿",
+}
 _STATES = {
     "draft": "草稿",
     "submitted": "已提交",
@@ -57,9 +68,18 @@ def _money(price: Document, qty: int = 1) -> str:
     return f"{price['currency']} {Decimal(price['cents']) * qty / 100:,.2f}"
 
 
+def _destination(section: str) -> str:
+    st.session_state["supply_ops_tab"] = OPERATIONS[section]
+    return task_destination(section)
+
+
+def _open_plans() -> None:
+    go(SUPPLY, _destination("采购计划"))
+
+
 def _redirect(section: str, plan_id: str, notice: str) -> None:
     remember(notice)
-    st.session_state.update(jc_target=section, plan_focus=plan_id, plan_notice=notice)
+    st.session_state.update(jc_target=_destination(section), plan_focus=plan_id, plan_notice=notice)
     st.rerun()
 
 
@@ -67,17 +87,23 @@ def _focus(section: str, plan_id: str) -> None:
     if section == "采购计划":
         st.session_state.pop("plan_prefill", None)
     st.session_state["plan_focus"] = plan_id
-    go(SUPPLY, section)
+    go(SUPPLY, _destination(section))
 
 
 def prefill(sku: str, qty: int, supplier: str) -> None:
     st.session_state.update(plan_prefill=(sku, qty, supplier), plan_form=uuid4().hex)
-    go(SUPPLY, "采购计划")
+    _open_plans()
 
 
 def _cancel_prefill() -> None:
     st.session_state.pop("plan_prefill", None)
     st.session_state["plan_form"] = uuid4().hex
+
+
+def _lines_changed(previous: list[Document], lines: list[Document]) -> bool:
+    if not lines:
+        return bool(previous)
+    return lines != [{field: saved[field] for field in lines[0]} for saved in previous]
 
 
 def _save(
@@ -95,7 +121,7 @@ def _save(
                 "budget_cents" not in body
                 or body["budget_cents"] == (draft.get("budget") or {}).get("cents")
             )
-            and body["lines"] == [{k: r[k] for k in body["lines"][0]} for r in draft["lines"]]
+            and not _lines_changed(draft["lines"], body["lines"])
         ):
             result = client.change_plan(draft["plan_id"], "submit", {"version": draft["version"]})
         elif draft:
@@ -254,6 +280,11 @@ def supplier_review(result: SupplierSelectionResult) -> None:
         st.text("未通过合规筛选　" + "、".join(result.excluded_supplier_ids))
 
 
+def _initial_quantity(quote: Document, old: Document, prefill_qty: int) -> int:
+    minimum, carton = quote["minimum_qty"], quote["carton"]
+    return int(old.get("order_qty") or prefill_qty or (minimum + carton - 1) // carton * carton)
+
+
 def _editor(
     client: WorkbenchApiClient,
     catalog: list[Document],
@@ -357,77 +388,92 @@ def _editor(
             + ("（推荐）" if q["recommended"] else "")
             for code, q in choices.items()
         }
-        a, b, c = st.columns([2, 1, 1])
-        code = a.selectbox(
-            f"{product} · 第 {index + 1} 批供应商",
-            list(choices),
-            index=list(choices).index(preferred) if preferred in choices else None,
-            placeholder="请重新选择合格供应商",
-            format_func=labels.__getitem__,
-            key=prefix + "_supplier",
-            disabled=smart,
-        )
-        if code is None or code not in choices:
-            st.warning("原供应商已不在合规目录，请为该批次重新选择供应商。")
-            invalid = True
-            continue
-        quote = choices[code]
-        minimum, carton = quote["minimum_qty"], quote["carton"]
-        default = (minimum + carton - 1) // carton * carton
-        count = b.number_input(
-            "采购数量",
-            1,
-            10**9,
-            old.get("order_qty") or (qty if product == sku else default),
-            step=carton,
-            key=prefix + "_qty",
-        )
-        order = c.date_input(
-            "下单日",
-            value=date.fromisoformat(old["order_date"]) if old else date.today(),
-            key=prefix + "_date",
-        )
-        eta = order + timedelta(days=quote["lead_time_days"])
-        price = quote["unit_price"]
-        if (quote.get("valid_from") and order.isoformat() < quote["valid_from"]) or (
-            quote.get("valid_to") and order.isoformat() > quote["valid_to"]
-        ):
-            invalid = True
-            st.warning("下单日不在报价有效期内，请调整日期或供应商。")
-        total += count * price["cents"]
-        st.caption(
-            f"{code}　商品最低 {minimum} 件　箱规 {carton} 件　供应商起订参考 {quote['moq']} 件"
-            f"　预计到货 {eta}　小计 {_money(price, count)}"
-        )
-        if count < quote["moq"]:
-            reference = (quote["moq"] + carton - 1) // carton * carton
-            st.warning(
-                f"低于供应商起订量。按整箱补足需 {reference} 件，额外增加 "
-                f"{_money(price, reference - count)}。请核实能否按原量采购。"
+        group: AbstractContextManager[Any] = nullcontext()
+        if len(batches) > 1:
+            selected = st.session_state.get(prefix + "_supplier", preferred)
+            title = f"{product} · 第 {index + 1} 批"
+            if selected in choices:
+                current = choices[selected]
+                initial = _initial_quantity(current, old, qty if product == sku else 0)
+                amount = st.session_state.get(prefix + "_qty", initial)
+                subtotal = _money(current["unit_price"], amount)
+                title += f" · {selected} · {amount} 件 · 小计 {subtotal}"
+            else:
+                title += " · 请重新选择供应商"
+            group = st.expander(title, expanded=selected not in choices)
+        with group:
+            a, b, c = st.columns([2, 1, 1])
+            code = a.selectbox(
+                f"{product} · 第 {index + 1} 批供应商",
+                list(choices),
+                index=list(choices).index(preferred) if preferred in choices else None,
+                placeholder="请重新选择合格供应商",
+                format_func=labels.__getitem__,
+                key=prefix + "_supplier",
+                disabled=smart,
             )
-        if count < minimum or count % carton:
-            invalid = True
-            st.warning("数量需满足商品最低采购量，并按整箱采购。")
-        batch = (product, code, order)
-        if batch in seen:
-            invalid = True
-            st.warning("同一商品、供应商和下单日只能有一批，请合并数量或调整下单日。")
-        seen.add(batch)
-        spent[product] += count * price["cents"]
-        quantities[product] += count
-        if quote["budget"] and spent[product] > quote["budget"]["cents"]:
-            invalid = True
-            st.warning("超出商品预算 " + _money(quote["budget"]))
-        lines.append(
-            dict(
-                sku_key=product,
-                supplier_id=code,
-                unit_price=price,
-                order_qty=count,
-                order_date=order.isoformat(),
-                expected_arrival_date=eta.isoformat(),
+            if code is None or code not in choices:
+                st.warning("原供应商已不在合规目录，请为该批次重新选择供应商。")
+                invalid = True
+                continue
+            quote = choices[code]
+            minimum, carton = quote["minimum_qty"], quote["carton"]
+            count = b.number_input(
+                "采购数量",
+                1,
+                10**9,
+                _initial_quantity(quote, old, qty if product == sku else 0),
+                step=carton,
+                key=prefix + "_qty",
             )
-        )
+            order = c.date_input(
+                "下单日",
+                value=date.fromisoformat(old["order_date"]) if old else date.today(),
+                key=prefix + "_date",
+            )
+            eta = order + timedelta(days=quote["lead_time_days"])
+            price = quote["unit_price"]
+            if (quote.get("valid_from") and order.isoformat() < quote["valid_from"]) or (
+                quote.get("valid_to") and order.isoformat() > quote["valid_to"]
+            ):
+                invalid = True
+                st.warning("下单日不在报价有效期内，请调整日期或供应商。")
+            total += count * price["cents"]
+            st.caption(
+                f"{code}　商品最低 {minimum} 件　箱规 {carton} 件　供应商起订参考 {quote['moq']} 件"
+                f"　预计到货 {eta}　小计 {_money(price, count)}"
+            )
+            if count < quote["moq"]:
+                reference = (quote["moq"] + carton - 1) // carton * carton
+                st.warning(
+                    f"低于供应商起订量。按整箱补足需 {reference} 件，额外增加 "
+                    f"{_money(price, reference - count)}。请核实能否按原量采购。"
+                )
+            if count < minimum or count % carton:
+                invalid = True
+                st.warning("数量需满足商品最低采购量，并按整箱采购。")
+            batch = (product, code, order)
+            if batch in seen:
+                invalid = True
+                st.warning("同一商品、供应商和下单日只能有一批，请合并数量或调整下单日。")
+            seen.add(batch)
+            spent[product] += count * price["cents"]
+            quantities[product] += count
+            if quote["budget"] and spent[product] > quote["budget"]["cents"]:
+                invalid = True
+                st.warning("超出商品预算 " + _money(quote["budget"]))
+            lines.append(
+                dict(
+                    sku_key=product,
+                    supplier_id=code,
+                    unit_price=price,
+                    order_qty=count,
+                    order_date=order.isoformat(),
+                    expected_arrival_date=eta.isoformat(),
+                )
+            )
+    if _lines_changed(previous, lines):
+        st.caption("采购批次有未保存的更改。")
     if lines:
         st.html(
             facts(
@@ -475,8 +521,8 @@ def _editor(
 
 
 def _choose(plans: list[Document], section: str) -> Document | None:
-    if notice := st.session_state.pop("plan_notice", None):
-        st.success(notice)
+    if section != "analysis" and (notice := st.session_state.pop("plan_notice", None)):
+        notify(notice)
     if not plans:
         if section == "plans":
             st.caption("暂无计划记录。")
@@ -487,7 +533,7 @@ def _choose(plans: list[Document], section: str) -> Document | None:
         for ref, p in by_id.items()
     }
     key = "selected_" + section
-    focus = st.session_state.pop("plan_focus", None)
+    focus = None if section == "analysis" else st.session_state.pop("plan_focus", None)
     # A keyed selectbox can retain the last page's text even if its options changed.
     # Synchronize both its displayed label and the plan used for the action.
     selected = focus if focus in by_id else st.session_state.get(key)
@@ -510,25 +556,23 @@ def _choose(plans: list[Document], section: str) -> Document | None:
     )
     if plan["notes"]:
         st.text(plan["notes"])
-    st.html(
-        grid(
-            ["商品 / SKU", "供应商", "数量", "单价", "采购金额", "下单日", "预计到货", "进度"],
-            [
-                (
-                    r["sku_key"],
-                    r["supplier_id"],
-                    r["order_qty"],
-                    _money(r["unit_price"]),
-                    _money(r["unit_price"], r["order_qty"]),
-                    r["order_date"],
-                    r["expected_arrival_date"],
-                    _STATES[r["status"]],
-                )
-                for r in plan["lines"]
-            ],
-            products=True,
+    copy_field("计划编号", ref)
+    headers = ["商品 / SKU", "供应商", "数量", "单价", "采购金额", "下单日", "预计到货", "进度"]
+    rows = [
+        (
+            r["sku_key"],
+            r["supplier_id"],
+            r["order_qty"],
+            _money(r["unit_price"]),
+            _money(r["unit_price"], r["order_qty"]),
+            r["order_date"],
+            r["expected_arrival_date"],
+            _STATES[r["status"]],
         )
-    )
+        for r in plan["lines"]
+    ]
+    st.html(grid(headers, rows, products=True))
+    download("导出计划明细", f"采购明细-{ref}.csv", headers, rows)
     for line in plan["lines"]:
         review = line.get("purchase_review")
         if review and review["quantity"] < review["supplier_moq"]:
@@ -619,15 +663,19 @@ def _history(plan: Document) -> None:
         for line in plan["lines"]:
             if line["detail"]:
                 st.text(f"第 {line['line_no']} 批　{line['detail']}")
-    st.html(
-        grid(
-            ["时间（UTC）", "处理人", "动作", "说明"],
-            [
-                (e["at"][:19].replace("T", " "), e["actor"], e["action"], e["detail"])
-                for e in plan["history"]
-            ],
-        )
-    )
+    headers = ["时间（UTC）", "处理人", "动作", "说明"]
+    events = [
+        (e["at"][:19].replace("T", " "), e["actor"], e["action"], e["detail"])
+        for e in plan["history"]
+    ]
+    st.html(grid(headers, events))
+    download("导出操作记录", f"采购记录-{plan['plan_id']}.csv", headers, events)
+    for line in plan["lines"]:
+        batch = f"第 {line['line_no']} 批"
+        if line["run_id"]:
+            copy_field(batch + "运行编号", line["run_id"])
+        if line["approval_id"]:
+            copy_field(batch + "审批编号", line["approval_id"])
 
 
 def plans_view(client: WorkbenchApiClient, can_write: bool) -> None:
@@ -749,15 +797,14 @@ def _plan_list(plans: list[Document], scope: str) -> Document | None:
     if not visible:
         st.session_state.pop("plan_focus", None)
         if notice := st.session_state.pop("plan_notice", None):
-            st.success(notice)
+            notify(notice)
         if plans:
             st.caption("没有匹配记录，请调整搜索条件。")
         else:
             st.button(
                 "前往采购计划",
                 icon=":material/arrow_forward:",
-                on_click=go,
-                args=(SUPPLY, "采购计划"),
+                on_click=_open_plans,
             )
         return None
     if len(visible) > 1:
@@ -870,9 +917,6 @@ def status_view(client: WorkbenchApiClient, grants: set[str]) -> None:
         if not plan:
             return
         _history(plan)
-        for line in plan["lines"]:
-            if line["run_id"]:
-                st.caption(f"第 {line['line_no']} 批　运行编号 {line['run_id']}")
         if "approval:decide" in grants and any(
             r["status"] == "pending_approval" for r in plan["lines"]
         ):
@@ -925,15 +969,22 @@ def analysis_view(client: WorkbenchApiClient) -> str:
             st.caption("提交计划后可查看批次进度与采购金额。")
             return ""
         a, b, c = st.columns([2, 1, 1])
-        keyword = a.text_input("搜索计划、商品、供应商或审批编号").strip().casefold()
+        query = a.text_input("搜索计划、商品、供应商或审批编号", key="analysis_keyword")
+        keyword = query.strip().casefold()
         states = b.multiselect(
-            "计划状态", list(_STATES), format_func=_STATES.__getitem__, placeholder="全部状态"
+            "计划状态",
+            list(_STATES),
+            format_func=_STATES.__getitem__,
+            placeholder="全部状态",
+            key="analysis_state",
         )
         versions = c.multiselect(
             "策略版本",
             sorted({r["policy_version"] for p in plans for r in p["lines"] if r["policy_version"]}),
             placeholder="全部版本",
+            key="analysis_versions",
         )
+        st.button("重置筛选", on_click=clear_filters, args=("analysis",))
         filtered = [
             p
             for p in plans

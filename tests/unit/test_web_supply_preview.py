@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 import pytest
@@ -12,7 +12,7 @@ from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.repositories.supply_chain_golden import load_stop_cases
 from jun_commerce.interfaces.api.deps import build_default_container
-from jun_commerce.interfaces.web import app
+from jun_commerce.interfaces.web import app, view_supply
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.labels import option
 from jun_commerce.interfaces.web.presentation import SUPPLY
@@ -47,6 +47,10 @@ def test_acc_011_013_preview_has_policy_and_supplier_scores_without_a_draft(page
     ):
         _click(page, "计算补货计划")
         result = page.session_state["stock_plan"]
+        assert not page.metric
+        assert any(
+            "建议补货量" in el.proto.body and "240" in el.proto.body for el in page.get("html")
+        )
         assert (result.net_gap, result.suggested_qty) == (230, 240)
         assert result.deducted_shipment_ids == ("S1",)
         assert result.draft_policy.required_approvers == ("采购经理",)
@@ -64,10 +68,14 @@ def test_acc_011_013_preview_has_policy_and_supplier_scores_without_a_draft(page
         start.assert_not_called()
 
 
-def test_sku_search_clears_old_results_and_warns_on_supplier_minimum(page: AppTest) -> None:
+def test_sku_switch_keeps_stale_result_until_refresh(page: AppTest) -> None:
     _click(page, "计算补货计划")
+    previous = page.session_state["stock_plan"].sku
     page.text_input(key="stock_query").input("TEE").run()
     assert not page.metric
+    assert any("已过期" in w.value for w in page.warning)
+    assert all(b.label != "带入采购表单" for b in page.button)
+    assert page.session_state["stock_plan"].sku == previous
     _click(page, "计算补货计划")
     assert any("72 件低于 SUP-B 起订量 100 件" in item.value for item in page.warning)
     assert any(b.label == "带入采购表单" for b in page.button)
@@ -152,7 +160,9 @@ def test_inbox_approval_retains_reference_and_requires_explicit_resume(page: App
     with patch.object(WorkbenchApiClient, "supply_chain_resume") as resume:
         page.button(key=f"approve-{ticket}").click().run()
         assert any("CNY 4,800.00" in row.proto.body for row in page.get("html"))
-        _click(page, "确认批准")
+        with patch.object(app.st, "toast") as toast:
+            _click(page, "确认批准")
+            toast.assert_called_once()
         resume.assert_not_called()
         assert [p.run.approval_id for p in client.pending_purchases()] == [second["approval_id"]]
     order = client.supply_chain_resume(first["run_id"])
@@ -194,7 +204,7 @@ def test_acc_012_stops_are_read_only_and_never_offer_an_order(page: AppTest) -> 
 
 
 def test_v2_clarification_and_assumption_evidence(page: AppTest) -> None:
-    page.toggle(key="stock_compare").set_value(True).run()
+    page.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     page.text_area(key="purchase_goal").input("未来30天 预算10万 高利润")
     _click(page, "生成采购方案")
     assert "请确认预算币种" in page.info[0].value and "请确认利润指标" in page.info[0].value
@@ -218,7 +228,7 @@ def test_v2_clarification_and_assumption_evidence(page: AppTest) -> None:
 
 
 def test_v2_conflicts_and_missing_data_do_not_generate_false_success(page: AppTest) -> None:
-    page.toggle(key="stock_compare").set_value(True).run()
+    page.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     for scenario, status, warning in (
         ("constraint_conflict_infeasible", "infeasible", "没有可行采购方案"),
         ("missing_data_all", "incomplete_data", "请补充交期"),
@@ -284,3 +294,58 @@ def test_message_center_routes_assigned_work_to_the_inbox_without_deciding(page:
         assert page.button(key="approve-" + ticket)
         assert page.button(key="reject-" + ticket)
         approve.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("grant", "inventory", "budget", "approval"),
+    [
+        ("supply_chain:view", True, False, False),
+        ("supply_chain:plan", False, True, False),
+        ("supply_chain:buy", False, False, False),
+        ("approval:decide", False, False, True),
+    ],
+)
+def test_supply_single_grant_isolation(grant, inventory, budget, approval):
+    client = Mock()
+    with (
+        patch.object(view_supply, "active_section", side_effect=["补货计划", "采购审批"]),
+        patch.object(view_supply, "st") as ui,
+        patch.object(view_supply, "_plan") as preview,
+        patch.object(view_supply, "_procurement_v2") as compare,
+        patch.object(view_supply, "_approvals") as inbox,
+    ):
+        view_supply.supply(client, {grant})
+        view_supply.supply(client, {grant})
+        assert preview.called == inventory
+        assert compare.called == budget
+        assert inbox.called == approval
+        if inventory:
+            preview.assert_called_once_with(client, False)
+        ui.segmented_control.assert_not_called()
+
+
+def test_stock_mode_deselection_preserves_read_only_preview(page: AppTest) -> None:
+    switch = page.segmented_control(key="stock_mode")
+    assert switch.options == ["单品库存补货", "预算方案规划（V2）"]
+    with patch.object(WorkbenchApiClient, "supply_chain_replenish") as draft:
+        switch.set_value(None).run()
+        assert not page.exception
+        assert page.selectbox(key="stock_sku").value
+        draft.assert_not_called()
+
+
+def test_explanation_shows_run_and_formats_money(page: AppTest) -> None:
+    page.sidebar.radio[1].set_value("采购分析").run()
+    next(t for t in page.text_input if t.label == "解释运行编号").input("run-1")
+    result = {
+        "sku": "TEE-RD-S",
+        "subject_type": "run_checkpoint",
+        "summary": "等待审批",
+        "grounded_facts": ["TEE-RD-S", "run-1", "等待审批"],
+        "total": {"currency": "CNY", "cents": 123456},
+    }
+    with patch.object(WorkbenchApiClient, "supply_chain_explain", return_value=result) as explain:
+        _click(page, "决策解释")
+        explain.assert_called_once_with("run-1")
+    assert any(item.value == "run-1" for item in page.code)
+    assert any("CNY 1,234.56" in item.proto.body for item in page.get("html"))
