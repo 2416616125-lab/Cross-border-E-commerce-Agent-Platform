@@ -103,3 +103,32 @@ def test_lookup_preserves_access_and_routes_to_the_requested_service() -> None:
     assert list(search_results([SERVICE], grants, "退货率")) == [(SERVICE, "退货根因分析")]
     assert parse_service_intent_rule_based("退货政策").intent is ServiceIntent.POLICY_SEARCH
     assert parse_service_intent_rule_based("退货率").intent is ServiceIntent.RMA_RETURN_RATE
+
+
+def test_grouped_tools_preserve_selection_and_route_deep_links():
+    from unittest.mock import MagicMock
+
+    from jun_commerce.interfaces.web import view_research as view
+
+    ui = MagicMock()
+    ui.session_state = {"jc_target": "评论分析"}
+    ui.segmented_control.return_value = None
+    with (
+        patch.object(view, "active_section", return_value="单项调研") as section,
+        patch.object(view, "_single_research") as single,
+        patch.object(view, "_calculator") as calculator,
+    ):
+        client = MagicMock()
+        view.research(client, ui)
+        assert single.call_args.args[2] == "review"
+        assert "jc_target" not in ui.session_state
+        assert ui.segmented_control.call_args.kwargs["default"] == "评论分析"
+        view.research(client, ui)
+        assert ui.session_state["rs_tool"] == "评论分析"
+        ui.segmented_control.side_effect = ["利润与寻源", None]
+        view.research(client, ui)
+        calculator.assert_called_once()
+        section.return_value = "趋势分析"
+        view.research(client, ui)
+        assert single.call_args.args[2] == "trend"
+        assert ui.session_state["rs_tool"] == "趋势分析"

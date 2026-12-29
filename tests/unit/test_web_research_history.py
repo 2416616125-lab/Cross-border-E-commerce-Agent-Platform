@@ -229,3 +229,47 @@ def test_storage_failure_keeps_visible_result_and_does_not_retry(monkeypatch, tm
         assert any("ergonomic wireless mouse" in item.value for item in page.main.text)
         assert save.call_count == 1
     app.st.cache_resource.clear()
+
+
+def test_question_save_is_explicit_once_and_reopens_snapshot(monkeypatch):
+    page = _page(monkeypatch)
+    page.chat_input[0].set_value("维生素AD 产品调研").run()
+    session = page.session_state["research_session"]
+    task = session.task
+    assert task.done.wait(5) and task.has_report
+    assert not session.archive.records("", "")
+    with (
+        patch.object(view_research, "_research_chat") as chat,
+        patch.object(WorkbenchApiClient, "research_pipeline_stream") as stream,
+        patch.object(view_research.presentation, "notify") as notify,
+    ):
+        page.run()
+        _click(page, "保存到调研记录")
+        assert task.saved_record_id == task.record_id
+        notify.assert_called_once_with("已保存到调研记录")
+        page.run()
+        assert not any(b.label == "保存到调研记录" for b in page.button)
+        assert len(session.archive.records("", "")) == 1
+        assert session.archive.read(task.record_id).chat == task.chat
+        _click(page, "查看已保存报告")
+        assert page.session_state["rs_detail"] == task.record_id
+        assert any("jc-pipe-track" in h.proto.body for h in page.get("html"))
+        chat.assert_not_called()
+        stream.assert_not_called()
+
+
+def test_single_question_storage_error_can_retry_without_collection(monkeypatch):
+    page = _page(monkeypatch)
+    page.chat_input[0].set_value("ergonomic wireless mouse 市场概览").run()
+    session = page.session_state["research_session"]
+    task = session.task
+    assert task.done.wait(5) and task.chat.tool_result
+    with patch.object(view_research, "_research_chat") as chat:
+        page.run()
+        with patch.object(ResearchHistory, "save", side_effect=OSError("private")):
+            _click(page, "保存到调研记录")
+        assert any("保存失败" in w.value and "private" not in w.value for w in page.warning)
+        assert task.saved_record_id is None and not session.archive.records("", "")
+        _click(page, "保存到调研记录")
+        assert session.archive.read(task.record_id).chat == task.chat
+        chat.assert_not_called()
