@@ -41,19 +41,31 @@ def rendered(page: AppTest) -> str:
     )
 
 
+def _bridge_values(page: AppTest, label: str) -> list[str]:
+    marker = f"<span>{label}</span><strong"
+    return [
+        cell.split(">", 1)[1].split("</strong>", 1)[0]
+        for el in page.get("html")
+        if "<span>净销售</span>" in el.proto.body and "<span>成本与扣费</span>" in el.proto.body
+        for cell in el.proto.body.split(marker)[1:]
+    ]
+
+
 def test_acc_027_to_030_and_040_041_order_and_multi_sku(page: AppTest) -> None:
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.selectbox(key="profit_store").select("US").run()
     page.text_input(key="profit_orders").input("P1").run()
     assert "1400.00 CNY ÷ 7 = 200.00 USD" in rendered(page)
     assert "580.00" in rendered(page)
+    assert any(code.value == "P1" for code in page.code)
     for order, hint in [("P2", "215.38 USD"), ("P3", "缺少历史汇率"), ("P4", "广告费用")]:
         page.text_input(key="profit_orders").input(order).run()
         assert hint in rendered(page)
         if order in ("P3", "P4"):
-            assert [el.value for el in page.metric[1:]] == ["N/A", "N/A"]
+            assert _bridge_values(page, "贡献利润") == ["N/A"]
+            assert _bridge_values(page, "贡献率") == ["N/A"]
     page.text_input(key="profit_orders").input("unknown").run()
-    assert not page.metric and "未匹配" in rendered(page)
+    assert not _bridge_values(page, "贡献率") and "未匹配" in rendered(page)
     page.text_input(key="profit_orders").input("").run()
     page.multiselect(key="profit_skus").set_value(["SKU-A", "SKU-B"]).run()
     assert "82.73%" in rendered(page)
@@ -65,20 +77,26 @@ def test_acc_027_to_030_and_040_041_order_and_multi_sku(page: AppTest) -> None:
 def test_acc_031_041_tracing_and_unknown_signs(page: AppTest) -> None:
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.sidebar.radio[1].set_value("结算对账").run()
+    assert page.segmented_control(key="bill_view").value == "账单与回款"
+    assert not page.main.radio
+    page.selectbox(key="settle_store").select("S1").run()
+    assert "a1、a2" in rendered(page)
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
+    assert "orders/e4" in rendered(page)
     for store, hint in [
-        ("S1", "a1、a2"),
         ("S2", "适用费率版本缺失"),
         ("S3", "多扣 10,000"),
         ("S4", "方向待确认"),
     ]:
         page.selectbox(key="settle_store").select(store).run()
         assert hint in rendered(page)
-        if store == "S1":
-            assert "orders/e4" in rendered(page)
     assert "收扣方向待确认" in rendered(page) and "平台流水 a2" not in rendered(page)
     assert "争议预审" not in [b.label for b in page.form_submit_button]
     next(w for w in page.text_input if w.label == "订单、单据或原因").input("no-such-order").run()
     assert page.info and "保存跟进" not in [b.label for b in page.form_submit_button]
+    next(b for b in page.button if b.label == "重置筛选").click().run()
+    assert next(w for w in page.text_input if w.label == "订单、单据或原因").value == ""
+    assert any(w.label == "核对差异" for w in page.selectbox)
 
 
 def test_refund_evidence_and_month_end_example(page: AppTest) -> None:
@@ -91,8 +109,11 @@ def test_refund_evidence_and_month_end_example(page: AppTest) -> None:
     submit(page, "核验成本回转依据")
     assert "待补充检验记录编号" in rendered(page)
     submit(page, "试算")
-    assert "250.00" in rendered(page) and page.metric[1].value == "300.00"
+    assert "250.00" in rendered(page) and _bridge_values(page, "贡献利润")[0] == "300.00"
     page.sidebar.radio[1].set_value("结算对账").run()
+    assert page.segmented_control(key="bill_view").value == "账单与回款"
+    assert not page.main.radio
+    page.segmented_control(key="bill_view").set_value("月末复核锁定").run()
     next(t for t in page.text_input if t.label == "调整凭证编号").input("REF-12")
     next(t for t in page.text_input if t.label == "调整依据").input("补扣履约费")
     next(t for t in page.number_input if "对利润" in t.label).set_value(-3.5)
@@ -202,16 +223,20 @@ def test_sku_lookup_manual_line_and_explanation(page: AppTest) -> None:
     page.text_input(key="profit_orders").input("P1").run()
     assert "可复算事实" in rendered(page) and "待验证假设" in rendered(page)
     submit(page, "按明细试算")
-    assert page.metric[-1].value == "35.29%"
+    assert _bridge_values(page, "贡献率")[-1] == "35.29%"
     page.text_input(key="按明细试算-fx_source").input("")
     submit(page, "按明细试算")
-    assert "缺少历史汇率" in rendered(page) and page.metric[-1].value == "N/A"
-    assert page.metric[2].value == "35.29%" and page.text_input(key="profit_orders").value == "P1"
+    assert "缺少历史汇率" in rendered(page) and _bridge_values(page, "贡献率")[-1] == "N/A"
+    assert _bridge_values(page, "贡献率")[0] == "35.29%"
+    assert page.text_input(key="profit_orders").value == "P1"
 
 
 def test_fee_handoff_uses_selected_transaction_without_sample_data(page: AppTest) -> None:
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.sidebar.radio[1].set_value("结算对账").run()
+    assert page.segmented_control(key="bill_view").value == "账单与回款"
+    assert not page.main.radio
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
     page.selectbox(key="settle_store").select("S2").run()
     assert "平台流水 a2　·　预期 3.00　·　实际 6.00 USD" in rendered(page)
     assert next(t for t in page.text_input if t.label == "费率版本").value == "old"
@@ -253,12 +278,15 @@ def test_one_profit_screen_handles_multiple_skus_and_order_lines(page):
     assert "退款处置" not in [w.label for w in page.selectbox]
     assert "RMA-1842" not in rendered(page)
     page.text_input(key="profit_orders").input("none").run()
-    assert not page.exception and not page.metric and page.info
+    assert not page.exception and not _bridge_values(page, "贡献率") and page.info
 
 
 def test_operator_sees_pending_settlement_evidence_and_can_assign_in_place(page):
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.sidebar.radio[1].set_value("结算对账").run()
+    assert page.segmented_control(key="bill_view").value == "账单与回款"
+    assert not page.main.radio
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
     assert not page.exception and not page.error
     assert all(v in rendered(page) for v in ["9,260", "9,140", "120", "P-82", "A-82"])
     page.text_input(key="bill_note").input("核对仓储费")
@@ -279,6 +307,8 @@ def test_ad_anomaly_and_task_keep_the_same_campaign(page):
     submit(page, "创建优化任务")
     assert page.sidebar.radio[1].value == "优化跟进"
     assert "campaign-A" in rendered(page) and "TEE-WH-M" in rendered(page)
+    chosen = next(w for w in page.selectbox if w.label == "查看任务").value
+    assert {chosen, "campaign-A"} <= {code.value for code in page.code}
     page.text_input(key="action_note").input("降低竞价 10%")
     next(t for t in page.text_input if t.label == "停止条件").input("获客成本超过上限")
     next(t for t in page.text_input if t.label == "回退办法").input("恢复原出价")
@@ -342,6 +372,9 @@ def test_home_issues_and_analysis_keep_filters_across_navigation(page):
 def test_bill_and_order_navigation_return_to_same_filters(page):
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.sidebar.radio[1].set_value("结算对账").run()
+    assert page.segmented_control(key="bill_view").value == "账单与回款"
+    assert not page.main.radio
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
     field = next(t for t in page.text_input if t.label == "订单、单据或原因")
     field.input("US-1916").run()
     issue = next(w for w in page.selectbox if w.label == "核对差异").value
@@ -350,6 +383,7 @@ def test_bill_and_order_navigation_return_to_same_filters(page):
     assert "ST-1211" in rendered(page) and "TEE-RD-S" in rendered(page)
     _continue(page, "返回结算差异")
     assert page.sidebar.radio[1].value == "结算对账"
+    assert page.segmented_control(key="bill_view").value == "差异跟进与预审"
     assert next(t for t in page.text_input if t.label == "订单、单据或原因").value == "US-1916"
     assert next(w for w in page.selectbox if w.label == "核对差异").value == issue
     assert not page.success

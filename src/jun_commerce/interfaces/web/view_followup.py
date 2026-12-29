@@ -5,7 +5,7 @@ from datetime import date
 import streamlit as st
 
 from .api_client import WorkbenchApiClient
-from .presentation import ADS, download, facts, grid, numbers, panel, remember
+from .presentation import ADS, copy_field, download, facts, grid, numbers, panel, remember
 from .view_operations import (
     Row,
     amount,
@@ -431,10 +431,15 @@ def tasks(client: WorkbenchApiClient, data: Row) -> None:
         select = "task_" + token(shop["store_id"])
         if link.get("task") in items:
             st.session_state[select] = link["task"]
-        chosen = st.selectbox(
+        selector, task_id, campaign_id = st.columns([3, 2, 2], vertical_alignment="bottom")
+        chosen = selector.selectbox(
             "查看任务",
             list(items),
             format_func=lambda k: items[k]["goal"] + " · " + items[k]["sku"] + " · " + k[:6],
             key=select,
         )
+        with task_id:
+            copy_field("任务编号", chosen)
+        with campaign_id:
+            copy_field("广告活动编号", items[chosen]["campaign"])
     _details(client, items[chosen], report["owners"], actor)

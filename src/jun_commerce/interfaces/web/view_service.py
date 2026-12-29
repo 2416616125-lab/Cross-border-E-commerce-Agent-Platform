@@ -12,19 +12,16 @@ import streamlit as st
 from pydantic import ValidationError
 
 from jun_commerce.application.service_cases import CaseQuery, ChatTurn, Context, Event
-from jun_commerce.domain.service_compliance.models import RMARecord, RMAStage
 from jun_commerce.domain.service_compliance.p2_governance import SupportedLanguage
 from jun_commerce.domain.service_compliance.privacy import redact_outbound_text
 from jun_commerce.domain.service_compliance.returns_and_rma import (
     compute_return_rate,
 )
-from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
     load_golden_service_cases,
 )
 from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
-    load_service_p2_cases,
 )
 from jun_commerce.interfaces.api import schemas as s
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
@@ -53,8 +50,14 @@ from jun_commerce.interfaces.web.service_records import (
     reset_search,
     saved,
     search_box,
+    show_confirmation,
     stamp,
 )
+
+from .view_service_analytics import history_audit as _history
+from .view_service_analytics import service_metrics as _metrics
+
+__all__ = ["_history", "_metrics", "service"]
 
 _ACTIONS = {
     "unknown_language": "未识别到支持的语言",
@@ -87,7 +90,8 @@ def _safety_notice() -> None:
 
 def _references(draft: dict[str, Any]) -> None:
     with panel("order_facts", "订单信息"):
-        st.text(draft["order_facts_summary"] or "尚无已核实的订单信息。")
+        summary = draft["order_facts_summary"] or "尚无已核实的订单信息。"
+        st.html(facts([("已核实信息", summary)]))
         missing = draft["missing_evidence"]
         if missing:
             st.caption("待补充　" + "、".join(_label(key) for key in missing))
@@ -104,12 +108,13 @@ def _references(draft: dict[str, Any]) -> None:
                 f'<div class="jc-rule"><b>{escape(claim["source"])}　{escape(claim["section"])}</b>'
                 f"<span>{'核验通过' if passed else '待核实'}</span></div>"
             )
-            st.text(claim["quoted_text"])
+            evidence = [("引用原文", claim["quoted_text"])]
             if i < len(checks):
                 check = checks[i]
-                st.text("核验依据　" + check["reason"])
+                evidence.append(("核验依据", check["reason"]))
                 if check.get("matched_rule_id"):
-                    st.text("规则编号　" + check["matched_rule_id"])
+                    evidence.append(("规则编号", check["matched_rule_id"]))
+            st.html(facts(evidence))
         if draft["resolution_path"]:
             st.caption(draft["resolution_path"])
 
@@ -131,7 +136,9 @@ def _reason_counts(records: list[dict[str, Any]]) -> list[tuple[str, int]]:
     return counts.most_common()
 
 
-def _return_report(report: dict[str, Any], counts: list[tuple[str, int]]) -> None:
+def _return_report(
+    report: dict[str, Any], counts: list[tuple[str, int]], *, stale: bool = False
+) -> None:
     slices = report["slices"]
     total = sum(n for _, n in counts)
     rates = [row["return_rate"] for row in slices]
@@ -188,12 +195,15 @@ def _return_report(report: dict[str, Any], counts: list[tuple[str, int]]) -> Non
             for r in rates
         ]
         st.html(grid(headers, rows))
-        download(
-            "导出分组明细",
-            "退货分组.csv",
-            ["统计期间", *headers],
-            [(report["window_label"], *row) for row in rows],
-        )
+        if stale:
+            st.button("导出分组明细", disabled=True, icon=":material/download:")
+        else:
+            download(
+                "导出分组明细",
+                "退货分组.csv",
+                ["统计期间", *headers],
+                [(report["window_label"], *row) for row in rows],
+            )
     with st.expander("查看质检与评价证据"):
         headers = ["记录编号", "原因标签", "评价摘要", "质检记录", "排查方向"]
         details = [
@@ -217,6 +227,7 @@ def _return_report(report: dict[str, Any], counts: list[tuple[str, int]]) -> Non
         st.caption("未提供的退款、回补或缺陷指标显示 N/A。")
 
 
+@st.fragment
 def _rate_check(offline: bool) -> None:
     with panel("rate_check", "按同一期间核对退货率", "随输入重新计算"):
         st.caption("每组只填一行。履约量未知可留空，退货件数请按同一统计期间填写。")
@@ -235,8 +246,8 @@ def _rate_check(offline: bool) -> None:
         rows = st.data_editor(
             defaults, num_rows="dynamic", hide_index=True, key="service_rates", width="stretch"
         )
-        immature = st.checkbox("观察期尚未结束")
-        threshold = st.number_input("最低履约样本量", min_value=1, value=30)
+        immature = st.checkbox("观察期尚未结束", key="rate_immature")
+        threshold = st.number_input("最低履约样本量", 1, value=30, key="rate_threshold")
         output = []
         seen: set[str] = set()
         for i, row in enumerate(rows, 1):
@@ -273,34 +284,6 @@ def _rate_check(offline: bool) -> None:
             st.caption(
                 "退货率只反映数量比例。停售、退款或追责前，请核查评论与质检记录并提交人工确认。"
             )
-
-
-_STAGES = dict(zip(("申请", "授权", "收货", "检验", "处置"), RMAStage, strict=True))
-
-
-def _rma_row(row: dict[str, Any], currency: str) -> RMARecord:
-    execution = row["已退款"]
-    closed = row["工单关闭"]
-    if type(execution) is not bool or type(closed) is not bool:
-        raise ValueError
-    cents = row.get("退款金额（分）")
-    amount = None if cents in (None, "") else Money(int(str(cents)), currency)
-    if amount is not None and amount.cents < 0:
-        raise ValueError
-    return RMARecord(
-        rma_id=row["申请编号"],
-        order_no=row["订单号"],
-        return_no=row["退货单号"],
-        sku=row["SKU"],
-        stage=_STAGES[row["阶段"]],
-        requested_qty=int(str(row["申请件数"])),
-        received_qty=int(str(row["实收件数"])),
-        restock_qty=int(str(row["回补件数"])),
-        refund_executed=execution,
-        refund_amount=amount,
-        ticket_closed=closed,
-        inspection_record=str(row.get("检验记录") or ""),
-    )
 
 
 def _reset_sizing() -> None:
@@ -377,161 +360,13 @@ def _returns(client: WorkbenchApiClient) -> None:
             if set(body["fulfilled_by_slice"]) - groups:
                 st.warning("履约量表含有当前维度以外的分组。请按所选维度调整名称，未知数量可留空。")
                 return
-            result = client.service_returns_root_cause(**body)
+            with st.spinner("正在分析退货根因…"):
+                result = client.service_returns_root_cause(**body)
             st.session_state["return_report"] = (result, _reason_counts(records))
             remember("已分析退货原因")
     if current := st.session_state.get("return_report"):
         st.caption("最近一次成功分析的结果。修改数据后，请重新点击「退货归因」。")
         _return_report(*current)
-
-
-def _precheck(client: WorkbenchApiClient) -> None:
-    with panel("precheck", "销售前材料核对", "需人工确认"):
-        st.caption("按地区、类目和产品特征核对适用规则。没有材料时可直接预审，结果不构成认证结论。")
-        defaults = None
-        if client.offline:
-            example = load_service_p1_cases().acc_039_compliance_precheck_case
-            defaults = example.model_dump(
-                mode="json", include={"product_name", "region", "category", "product_features"}
-            )
-            st.caption("离线示例为欧盟 3C 充电器。可先留空材料查看缺项，再填入证据编号重新核对。")
-        body = request_form("合规预审", s.CompliancePrecheckRequest, defaults)
-        if body:
-            st.session_state.pop("service_precheck", None)
-            report = client.service_compliance_precheck(**body)
-            st.session_state["service_precheck"] = report
-            remember("已完成合规预审", attention=True)
-    if current := st.session_state.get("service_precheck"):
-        with panel("precheck_result", "最近一次预审", current["as_of"]):
-            st.html(
-                facts(
-                    [
-                        ("商品", current["product_name"]),
-                        ("地区", current["region"]),
-                        ("类目", current["category"]),
-                    ]
-                )
-            )
-            st.text(current["summary"])
-            if not current["items"]:
-                st.warning(
-                    "当前没有可供预审的适用条款。请核对地区、类目、日期与规则访问权限，交合规负责人确认。"
-                )
-            else:
-                status = {
-                    "present": "已提供",
-                    "missing": "缺失",
-                    "expired": "已过期",
-                    "conflicting": "冲突",
-                }
-                st.html(
-                    grid(
-                        ["所需材料", "状态", "证据来源", "责任人", "补齐期限", "核对说明"],
-                        [
-                            (
-                                item["requirement_name"],
-                                status.get(item["status"], "待确认"),
-                                item["evidence_source"] or "待补充",
-                                item["owner"],
-                                item["remediation_deadline"],
-                                item["detail"],
-                            )
-                            for item in current["items"]
-                        ],
-                    )
-                )
-            for note in current["applicability_notes"]:
-                st.text(note)
-            st.caption("材料不足时请补证。补齐后仍需人工确认适用性。")
-
-
-def _history(client: WorkbenchApiClient) -> None:
-    examples = load_service_p2_cases() if client.offline else None
-    with panel("service_history_check", "历史规则复核"):
-        st.caption("按原记录日期与新任务日期分别核对规则。原结论保留，仅提供复核建议。")
-        defaults = (
-            examples.acc_046_knowledge_version_history.model_dump(
-                mode="json", include={"historical_record", "raw_query", "new_task_date"}
-            )
-            if examples
-            else None
-        )
-        body = request_form("历史版本审计", s.HistoryAuditRequest, defaults)
-        if body:
-            st.session_state.pop("service_history", None)
-            report = client.service_history_audit(**body)
-            st.session_state["service_history"] = report
-            remember("已核对历史规则版本", attention=bool(report["re_review_recommended"]))
-        if current := st.session_state.get("service_history"):
-            old = current["historical_record"]
-            rows = [
-                (
-                    "历史结论",
-                    old["recorded_at"],
-                    old["rule_version"],
-                    old["rule_source"] + " / " + old["rule_section"],
-                    old["conclusion_text"],
-                )
-            ]
-            for rule in current["active_rules_for_new_task"]:
-                rows.append(
-                    (
-                        "新任务",
-                        current["new_task_date"],
-                        rule["version"],
-                        rule["source"] + " / " + rule["section"],
-                        rule["text"],
-                    )
-                )
-            st.html(grid(["适用任务", "核对日期", "版本", "来源与条款", "内容"], rows))
-            st.text(current["audit_note"])
-            if current["re_review_recommended"]:
-                st.warning("请人工复核新旧规则对本次答复的影响。")
-
-
-def _metrics(client: WorkbenchApiClient) -> None:
-    examples = load_service_p2_cases() if client.offline else None
-    with panel("service_metrics", "服务质量与风险指标"):
-        body = request_form(
-            "效能审计",
-            s.ServiceMetricsRequest,
-            examples.effectiveness_metrics_case.model_dump(mode="json", include={"records"})
-            if examples
-            else None,
-        )
-        if body:
-            result: dict[str, Any] = client.service_metrics(**body)
-
-            def percentage(field: str) -> str:
-                value = result[field]
-                return "暂无样本" if value is None else f"{Decimal(str(value)):.2%}"
-
-            st.html(
-                numbers(
-                    [
-                        ("会话总数", result["total_interactions"]),
-                        ("事实准确率", percentage("fact_accuracy_rate")),
-                        ("引用支持率", percentage("citation_support_rate")),
-                        ("安全升级准确率", percentage("safety_escalation_accuracy")),
-                    ]
-                )
-            )
-            st.html(
-                facts(
-                    [
-                        ("平均处理时长（秒）", result["avg_handling_seconds"]),
-                        ("人工修改率", percentage("human_edit_rate")),
-                        ("越权承诺数", result["unauthorized_commitment_count"]),
-                        ("敏感信息泄露数", result["sensitive_data_leak_count"]),
-                    ]
-                )
-            )
-            risks = bool(
-                result["unauthorized_commitment_count"] or result["sensitive_data_leak_count"]
-            )
-            if risks:
-                st.warning("存在越权承诺或敏感信息泄露记录，请逐条复核。")
-            remember("已核对客服效能", attention=risks)
 
 
 def _answer(event: Event, *, latest: bool) -> None:
@@ -576,10 +411,8 @@ def _answer(event: Event, *, latest: bool) -> None:
             st.text(draft.draft_text)
         elif not answer.translation and answer.context.language != SupportedLanguage.ZH:
             st.warning("当前条款缺少已核验的译文，请人工复核原文。")
-        elif latest:
-            st.code(answer.translation or draft.draft_text, language=None, wrap_lines=True)
         else:
-            st.text(answer.translation or draft.draft_text)
+            st.code(answer.translation or draft.draft_text, language=None, wrap_lines=True)
         if answer.next_steps and not answer.safety:
             st.text("下一步　" + answer.next_steps)
         if latest and not answer.safety:
@@ -756,7 +589,8 @@ def _chat(client: WorkbenchApiClient) -> None:
             )
             st.html('<div class="jc-sc-note">草稿仅供人工复核，不会自动发信或执行退款。</div>')
             if prompt and prompt.strip():
-                with st.spinner("正在核对订单和适用规则…"):
+                with st.status("正在核验消息与生成回复...", expanded=False) as status:
+                    st.markdown("1. 隐私与安全分流\n2. 订单与规则核验\n3. 草稿引用与承诺检查")
                     command = ChatTurn(
                         message=prompt,
                         case_id=selected or None,
@@ -765,15 +599,17 @@ def _chat(client: WorkbenchApiClient) -> None:
                         context=Context.model_validate(fields),
                     )
                     result = client.service_turn(command)
+                    status.update(label="核验结束，请人工复核", state="complete")
                 saved(result.summary, name, "已保存客服对话")
 
 
-def _record_analysis(client: WorkbenchApiClient) -> None:
+def _record_analysis(client: WorkbenchApiClient) -> bool:
+    """Return whether the record view handles sizing, including stale-report guards."""
     rows = [i for i in client.service_cases() if i.rma and i.rma.received_qty and i.received_at]
     if not rows:
         st.info("尚无实收退货。退货单登记收货后可按实际收货件数分析，或选择手工录入明细。")
         st.button("查看退货处理记录", on_click=go, args=(SERVICE, "退货处理"))
-        return
+        return False
     with panel("sc_sample", "实收退货样本", "按登记收货日期统计，每张退货单仅计一次"):
         dates = [i.received_at.astimezone().date() for i in rows if i.received_at]
         with st.container(horizontal=True):
@@ -792,7 +628,7 @@ def _record_analysis(client: WorkbenchApiClient) -> None:
             )
         if not start or not end or end < start:
             st.warning("请核对统计日期范围。")
-            return
+            return False
         window = f"{start} 至 {end}"
         records: list[dict[str, Any]] = [
             {
@@ -815,7 +651,7 @@ def _record_analysis(client: WorkbenchApiClient) -> None:
         ]
         if not records:
             st.info("此范围没有实收退货记录。")
-            return
+            return False
         groups = sorted({r[dim] for r in records})
         st.caption("请按相同日期、商品和分组补充履约量。缺少分母时退货率显示未知。")
         inputs = st.data_editor(
@@ -839,21 +675,22 @@ def _record_analysis(client: WorkbenchApiClient) -> None:
             }
         except ValueError:
             st.warning("履约件数请输入非负整数，缺失时留空。")
-            return
+            return False
         if any(q is not None and q < 0 for q in denominators.values()):
             st.warning("履约件数不能为负数。")
-            return
+            return False
         immature = st.checkbox("观察期尚未结束")
         threshold = st.number_input("最低履约样本量", min_value=1, value=30)
         if st.button("分析退货根因", type="primary"):
-            report: dict[str, Any] = client.service_returns_root_cause(
-                records,
-                dim,
-                dict(denominators),
-                window,
-                min_fulfilled_sample=threshold,
-                observation_mature=not immature,
-            )
+            with st.spinner("正在分析退货根因…"):
+                report: dict[str, Any] = client.service_returns_root_cause(
+                    records,
+                    dim,
+                    dict(denominators),
+                    window,
+                    min_fulfilled_sample=threshold,
+                    observation_mature=not immature,
+                )
             st.session_state["sc_report"] = (
                 records,
                 dim,
@@ -865,10 +702,20 @@ def _record_analysis(client: WorkbenchApiClient) -> None:
             )
             remember("已分析实收退货根因")
     previous = st.session_state.get("sc_report")
-    if previous and previous[:-1] == (records, dim, denominators, window, threshold, immature):
-        _return_report(previous[-1], _reason_counts(records))
+    if previous and previous[:4] == (records, dim, denominators, window):
+        stale = previous[4:6] != (threshold, immature)
+        if stale:
+            maturity = "未结束" if previous[5] else "已结束"
+            st.warning(
+                f"参数已变更。下方为上次报告（最低样本量 {previous[4]}，观察期{maturity}）。"
+                "请重新分析后再导出或进行尺码诊断。"
+            )
+        _return_report(previous[-1], _reason_counts(records), stale=stale)
+        if stale:
+            st.button("尺码诊断", disabled=True)
+            return True
     if any(r["size"] != "未知" for r in records):
-        with st.expander("按同款同尺码取证"):
+        with st.expander("尺码诊断 · 按同款同尺码取证"):
             options = sorted(
                 {(r["sku"], r["style"], r["size"]) for r in records if r["size"] != "未知"}
             )
@@ -892,14 +739,20 @@ def _record_analysis(client: WorkbenchApiClient) -> None:
                     "min_fulfilled_sample": threshold,
                 },
             )
+        return True
+    return False
+
+
+def _switch_source() -> None:
+    _reset_sizing()
+    st.session_state.pop("sc_sizing_seed", None)
 
 
 def service(client: WorkbenchApiClient, grants: set[str]) -> None:
     section = active_section()
     if section not in sections(SERVICE, grants):
         return
-    if message := st.session_state.pop("sc_message", None):
-        st.toast(message)
+    show_confirmation()
     try:
         if section == "智能客服":
             _chat(client)
@@ -908,17 +761,22 @@ def service(client: WorkbenchApiClient, grants: set[str]) -> None:
         elif section == "退货处理":
             queue(client, "return")
         elif section == "退货根因分析":
-            source = st.radio("分析数据", ["退货处理记录", "手工录入明细"], horizontal=True)
-            if source == "退货处理记录":
-                _record_analysis(client)
-            else:
+            source = st.segmented_control(
+                "分析数据",
+                ["退货处理记录", "手工录入明细"],
+                default="退货处理记录",
+                on_change=_switch_source,
+            )
+            if source == "手工录入明细":
                 _returns(client)
-                with st.expander("补充尺码取证"):
+                show_manual_sizing = True
+            else:
+                show_manual_sizing = not _record_analysis(client)
+            if show_manual_sizing:
+                with st.expander("尺码诊断 · 手工取证"):
                     _sizing(client)
-                with st.expander("核对退货率和样本量"):
-                    _rate_check(client.offline)
-        elif section == "合规预审":
-            _precheck(client)
+            with st.expander("核对退货率和样本量"):
+                _rate_check(client.offline)
     except ValidationError:
         st.warning("请核对必填内容、订单号和退货单号，避免在编号中使用个人信息。")
     except httpx.HTTPStatusError as exc:

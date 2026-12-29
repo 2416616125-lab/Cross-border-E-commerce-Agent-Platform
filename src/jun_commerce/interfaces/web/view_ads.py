@@ -12,6 +12,7 @@ from .presentation import (
     ADS,
     PROFIT,
     active_section,
+    copy_field,
     download,
     grid,
     numbers,
@@ -183,7 +184,8 @@ def _start(client: WorkbenchApiClient, row: Row, query: Row, owners: list[str], 
                     "优化跟进",
                     {"store_id": query["store_id"], "task": result["key"]},
                 )
-                st.rerun()
+                st.session_state["opt_notice"] = "已创建广告优化任务。"
+                st.rerun(scope="app")
 
 
 def _diagnostic(
@@ -370,13 +372,18 @@ def analysis(client: WorkbenchApiClient, data: Row) -> None:
             for v, r in zip(values, rows, strict=True):
                 v.extend([amount(r["net"]), amount(r["profit"])])
         st.html(grid(headers, values))
-        left, right = st.columns([3, 1], vertical_alignment="bottom")
+        left, identity, right = st.columns([3, 2, 1], vertical_alignment="bottom")
         index = left.selectbox(
             "查看诊断",
             range(len(rows)),
             key="ad_focus_" + token(query),
             format_func=lambda n: rows[n]["sku"] + " · " + (rows[n]["campaign"] or rows[n]["name"]),
         )
+        with identity:
+            if campaign := rows[index]["campaign"]:
+                copy_field("广告活动编号", campaign)
+            else:
+                copy_field("商品 SKU", rows[index]["sku"])
         with right:
             download("导出投放", "投放明细.csv", headers, values)
     _diagnostic(client, query, rows[index], data, report["owners"])

@@ -8,7 +8,7 @@ import streamlit as st
 from .api_client import WorkbenchApiClient
 from .charts import build_profit_change
 from .labels import option
-from .presentation import ADS, PROFIT, grid, numbers, panel
+from .presentation import ADS, PROFIT, copy_field, grid, numbers, panel
 from .view_followup import STATUS as TASKS
 from .view_followup import VERDICTS
 from .view_operations import (
@@ -467,7 +467,8 @@ def _follow(report: Row, shop: Row, advertising: bool) -> None:
             )
         )
         by_key = {t["key"]: t for t in tasks}
-        focus = st.selectbox(
+        selector, task_id, campaign_id = st.columns([3, 2, 2], vertical_alignment="bottom")
+        focus = selector.selectbox(
             "查看处理记录",
             list(by_key),
             format_func=lambda k: " · ".join(
@@ -476,6 +477,10 @@ def _follow(report: Row, shop: Row, advertising: bool) -> None:
             key="mg_task_" + token(shop["store_id"]),
         )
         row = by_key[focus]
+        with task_id:
+            copy_field("任务编号", focus)
+        with campaign_id:
+            copy_field("广告活动编号", row["campaign"])
         st.text(
             f"基准期 {row['start']} 至 {row['end']}　·　"
             f"{row['window']} 天归因　·　{row['currency']}"

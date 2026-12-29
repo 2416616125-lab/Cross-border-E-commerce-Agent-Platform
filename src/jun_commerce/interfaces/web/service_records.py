@@ -30,10 +30,13 @@ from jun_commerce.domain.shared.money import Money
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.presentation import (
     SERVICE,
+    download,
     facts,
     go,
     grid,
+    notify,
     numbers,
+    paginate,
     panel,
     remember,
     steps,
@@ -49,7 +52,7 @@ def stamp(value: datetime) -> str:
 
 
 def reset_search(kind: RecordKind) -> None:
-    st.session_state["sc_page_" + kind] = 1
+    _first_page(kind)
     st.session_state["sc_find_" + kind] = ""
     if kind != "chat":
         st.session_state["sc_status_" + kind] = ""
@@ -81,17 +84,22 @@ def links(item: CaseSummary, rows: list[CaseLink]) -> None:
                 args=(other.kind, other.case_id),
             )
             if clicked and item.kind != "chat":
-                st.rerun()
+                st.rerun(scope="app")
         if item.kind == "chat":
             st.button("转为客诉", on_click=focus, args=("complaint", "", item.case_id))
         if item.kind != "return":
             clicked = st.button("登记退货", on_click=focus, args=("return", "", item.case_id))
             if clicked and item.kind == "complaint":
-                st.rerun()
+                st.rerun(scope="app")
 
 
 def request_id(name: str) -> str:
     return str(st.session_state.setdefault("sc_id_" + name, uuid4().hex))
+
+
+def show_confirmation() -> None:
+    if message := st.session_state.pop("sc_message", None):
+        notify(message)
 
 
 def saved(item: CaseSummary, name: str, label: str) -> None:
@@ -101,7 +109,7 @@ def saved(item: CaseSummary, name: str, label: str) -> None:
         st.session_state["sc_reset_" + item.kind] = True
     st.session_state["sc_open_" + item.kind] = (item.case_id, "")
     remember(label, attention=item.safety or item.status == "需人工处理")
-    st.rerun()
+    st.rerun(scope="app")
 
 
 def _record(client: WorkbenchApiClient, command: CaseAction, name: str, label: str) -> None:
@@ -111,7 +119,7 @@ def _record(client: WorkbenchApiClient, command: CaseAction, name: str, label: s
 def _submit(label: str) -> bool:
     with st.container(horizontal=True, horizontal_alignment="right"):
         if st.form_submit_button("取消"):
-            st.rerun()
+            st.rerun(scope="app")
         return st.form_submit_button(label, type="primary")
 
 
@@ -401,7 +409,8 @@ def _summary(totals: CaseTotals, kind: RecordKind) -> None:
 
 
 def _first_page(kind: RecordKind) -> None:
-    st.session_state["sc_page_" + kind] = 1
+    key = "sc_page_chat" if kind == "chat" else f"sc_{kind}_page"
+    st.session_state[key] = 1
 
 
 def search_box(kind: RecordKind) -> str:
@@ -418,9 +427,13 @@ def search_box(kind: RecordKind) -> str:
 
 
 def page_controls(kind: RecordKind, page: CasePage) -> None:
-    key = "sc_page_" + kind
+    if kind != "chat":
+        # The API already sliced the records. Only page the logical indices locally.
+        paginate(range(page.total), key="sc_" + kind, sizes=(5, 10, 20, 50))
+        return
+    key = "sc_page_chat"
     st.session_state[key] = page.page
-    if kind == "chat" and page.pages <= 1:
+    if page.pages <= 1:
         return
     with st.container(
         horizontal=True,
@@ -428,19 +441,6 @@ def page_controls(kind: RecordKind, page: CasePage) -> None:
         horizontal_alignment="right",
         key="sc_pages_" + kind,
     ):
-        if kind != "chat":
-            st.caption(f"共 {page.total} 条")
-            st.selectbox(
-                "每页条数",
-                [5, 10, 20, 50],
-                index=1,
-                format_func=lambda n: f"每页 {n} 条",
-                key="sc_size_" + kind,
-                width=118,
-                label_visibility="collapsed",
-                on_change=_first_page,
-                args=(kind,),
-            )
         for delta, label in ((-1, "上一页"), (1, "下一页")):
             dest = page.page + delta
             st.button(
@@ -516,7 +516,7 @@ def _dialog(client: WorkbenchApiClient, kind: RecordKind, selected: str, source:
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if code in (401, 403):
-                st.rerun()
+                st.rerun(scope="app")
             elif code == 409:
                 st.warning(
                     "记录已有更新，请关闭窗口后重新查看。"
@@ -565,8 +565,8 @@ def queue(client: WorkbenchApiClient, kind: RecordKind) -> None:
         page = client.service_page(
             CaseQuery(
                 kind=kind,
-                page=st.session_state.get("sc_page_" + kind, 1),
-                page_size=st.session_state.get("sc_size_" + kind, 10),
+                page=st.session_state.get(f"sc_{kind}_page", 1),
+                page_size=st.session_state.get(f"sc_{kind}_size", 10),
                 keyword=keyword,
                 status=status,
             )
@@ -598,5 +598,22 @@ def queue(client: WorkbenchApiClient, kind: RecordKind) -> None:
                 )
                 st.html(f'<div class="jc-case-empty">{text}</div>')
         page_controls(kind, page)
+        if page.items:
+            download(
+                "导出当前页",
+                _SECTIONS[kind] + ".csv",
+                ["记录编号", "订单号", "退货单号", "SKU", "状态", "更新时间"],
+                [
+                    (
+                        row.case_id,
+                        row.order_no,
+                        row.return_no,
+                        row.sku,
+                        _RETURN_STATES.get(row.status, row.status),
+                        stamp(row.updated),
+                    )
+                    for row in page.items
+                ],
+            )
     if target := st.session_state.pop("sc_open_" + kind, None):
         _dialog(client, kind, *target)
