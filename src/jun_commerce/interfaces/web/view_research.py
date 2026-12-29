@@ -50,11 +50,13 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
+    CustomTargetError,
     Record,
     RecordPage,
     ResearchHistory,
+    SessionOnlyError,
     Snapshot,
-    project_safe_record,
+    is_safe_asin,
 )
 
 
@@ -542,6 +544,7 @@ class _Task:
     finished: float | None = None
     record_id: str = field(default_factory=lambda: uuid4().hex)
     storage_error: bool = False
+    session_note: str = ""
     estimate: dict[str, object] | None = None
 
     @property
@@ -553,21 +556,19 @@ class _Task:
         return "选品问答" if self.chat and self.chat.intent == "qna" else "单项查询"
 
     def snapshot(self) -> Snapshot:
-        return project_safe_record(
-            Snapshot(
-                record_id=self.record_id,
-                created=self.created,
-                query=self.query if self.stream else "",
-                stream=self.stream,
-                market=self.market,
-                timeframe=self.timeframe,
-                inputs=self.inputs,
-                elapsed=(self.finished or monotonic()) - self.started,
-                chat=self.chat,
-                estimate=self.estimate,
-                events=self.events,
-                error=self.error,
-            )
+        return Snapshot(
+            record_id=self.record_id,
+            created=self.created,
+            query=self.query if self.stream else "",
+            stream=self.stream,
+            market=self.market,
+            timeframe=self.timeframe,
+            inputs=self.inputs,
+            elapsed=(self.finished or monotonic()) - self.started,
+            chat=self.chat,
+            estimate=self.estimate,
+            events=self.events,
+            error=self.error,
         )
 
     @classmethod
@@ -727,8 +728,19 @@ class _Task:
         try:
             # Never save rejected inputs or raw exceptions.
             if history and not _is_question(self) and (self.chat or self.events or self.estimate):
+                if (
+                    self.chat
+                    and self.query.strip().casefold() != self.chat.keyword.strip().casefold()
+                ):
+                    raise SessionOnlyError("返回的调研对象与提交内容不一致。")
                 history.save(self.snapshot(), self.kind, self._final_status())
-        except (sqlite3.Error, OSError, ValueError, TypeError):
+        except CustomTargetError:
+            self.session_note = "自定义关键词结果仅在本次会话展示，不会写入本机历史库" + (
+                "；如需留存请点击「导出报告」。" if self.report else "。"
+            )
+        except SessionOnlyError:
+            self.session_note = "本次结果仅在当前会话展示，不会写入本机历史库。"
+        except (sqlite3.Error, OSError):
             self.storage_error = True
         finally:
             self.done.set()
@@ -1353,7 +1365,9 @@ _OUTCOMES = {
 
 
 def _usage(task: _Task) -> None:
-    if task.storage_error:
+    if task.session_note:
+        st.caption(task.session_note)
+    elif task.storage_error:
         st.warning("这条记录未能写入本机历史，仅在当前会话可见。请及时导出。")
     result = task.chat.model_dump() if task.chat else task.complete
     if result.get("research_data_mode") == "golden":
@@ -1587,7 +1601,9 @@ def _estimate(
     label = f"售价 {params['selling_price']} · 采购成本 {params['cost_price']}"
     item = _Task(label, False, market=market, inputs=params.copy(), estimate=row)
     item.finish(session.archive)
-    if item.storage_error or not session.archive:
+    if item.session_note:
+        st.caption(item.session_note)
+    elif item.storage_error or not session.archive:
         st.warning("本次测算未能写入本机历史，仅在当前会话可见。")
     else:
         st.caption("已保存至「调研记录与报告」。")
@@ -1897,6 +1913,17 @@ def _record_detail(task: _Task, *, from_question: bool = False) -> None:
         st.error(task.error + " 未自动重试。")
 
 
+def _research_inputs_allowed(keyword: str, params: dict[str, str], offline: bool) -> bool:
+    def allowed(value: str, identifier: bool) -> bool:
+        return analyze_privacy(value).original_export_allowed or (
+            offline and identifier and is_safe_asin(value)
+        )
+
+    return allowed(keyword, True) and all(
+        allowed(value, key == "asins") for key, value in params.items()
+    )
+
+
 def _full_research(
     client: WorkbenchApiClient, session: _ResearchSession, busy: bool, defaults: _ResearchDefaults
 ) -> None:
@@ -1911,9 +1938,7 @@ def _full_research(
         return
     if not _valid_costs(params):
         return
-    if not all(
-        analyze_privacy(text).original_export_allowed for text in (keyword, *params.values())
-    ):
+    if not _research_inputs_allowed(keyword, params, client.offline):
         st.warning("请移除个人信息后再调研。")
         return
     task = session.start(
@@ -2110,7 +2135,7 @@ def _single_research(
         if not keyword:
             st.warning("请先填写商品关键词或 ASIN。")
             return
-        if not all(analyze_privacy(v).original_export_allowed for v in [keyword, *params.values()]):
+        if not _research_inputs_allowed(keyword, params, client.offline):
             st.warning("请移除个人信息后再调研。")
             return
         try:

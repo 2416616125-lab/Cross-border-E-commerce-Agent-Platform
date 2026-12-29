@@ -1,5 +1,6 @@
 """Replay is read-only and belongs to the same authenticated deployment and account."""
 
+import json
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -39,7 +40,7 @@ def _open_rows(page):
 def _snapshot(index, market="US"):
     return Snapshot(
         record_id=f"record-{index:03d}",
-        query=f"Desk lamp {index}",
+        query="smart desk lamp",
         created=datetime(2026, 1, 15, 12, 30),
         stream=True,
         market=market,
@@ -62,7 +63,7 @@ def test_page_orders_ties_filters_and_merges_unsaved_records_before_slicing(tmp_
     current = [
         Record(
             record_id=f"record-{i:03d}",
-            query=f"Desk lamp {i}",
+            query=_snapshot(i).query,
             created=_snapshot(i).created,
             market="US",
             kind="完整调研",
@@ -128,10 +129,10 @@ def test_history_keeps_more_than_eight_and_never_writes_credentials(monkeypatch)
     with WorkbenchApiClient() as client:
         client.login("ops_demo", "ops_demo-demo")
         token = client.bearer_token
-        for index in range(10):
+        for _ in range(10):
             task = session.start(
                 client,
-                f"ergonomic wireless mouse {index}",
+                "ergonomic wireless mouse",
                 False,
                 "US",
                 "",
@@ -140,7 +141,7 @@ def test_history_keeps_more_than_eight_and_never_writes_credentials(monkeypatch)
             assert task.done.wait(3) and not task.storage_error
     assert len(session.history) == 8
     rows = archive.records("mouse", "单项查询")
-    assert len(rows) == 10 and rows[-1].query.endswith("mouse 0")
+    assert len(rows) == 10 and rows[-1].query == "ergonomic wireless mouse"
     first = archive.read(rows[-1].record_id)
     assert first and first.chat and first.chat.intent == "market_overview"
     for peer in (
@@ -494,8 +495,6 @@ def test_archive_checks_catalog_before_preserving_identifiers(tmp_path, source, 
 
 
 def test_fallback_json_export_uses_projected_stages(tmp_path):
-    import json
-
     archive = ResearchHistory(tmp_path, "owner")
     events = (
         {
@@ -529,3 +528,159 @@ def test_fallback_json_export_uses_projected_stages(tmp_path):
     assert report["keyword"] == task.query and report["early_stop"] == {"reason_code": "trend_down"}
     assert report["stage_results"]["trend"]["data"] == {"direction": "down"}
     assert "raw-marker" not in task.report
+
+
+_MOUSE = "ergonomic wireless mouse"
+_CUSTOM = _MOUSE + " 我的密码是合成测试标记"
+
+
+@pytest.mark.parametrize(
+    ("keyword", "outcome"),
+    [
+        (_CUSTOM, "markdown"),
+        (_CUSTOM, "fallback"),
+        (_CUSTOM, "interrupted"),
+        (_MOUSE, "interrupted"),
+        ("ordinary custom product", "markdown"),
+    ],
+)
+def test_stream_session_only_before_insert(tmp_path, keyword, outcome):
+    archive = ResearchHistory(tmp_path, "owner")
+    stage = {"stage": "market_overview", "status": "completed", "data": {"keyword": keyword}}
+    report = (
+        json.dumps(
+            {"keyword": keyword, "stage_results": {"market_overview": stage}}, ensure_ascii=False
+        )
+        if outcome == "fallback"
+        else f"# {keyword}"
+    )
+
+    def stream(query, *args, on_event, **kwargs):
+        assert query == keyword
+        on_event({"event": "stage", "data": stage})
+        if outcome != "interrupted":
+            on_event(
+                {
+                    "event": "complete",
+                    "data": {
+                        "report_markdown": report,
+                        "report_fallback_used": outcome == "fallback",
+                    },
+                }
+            )
+
+    task = view_research._Task(keyword, True)
+    with (
+        patch.object(WorkbenchApiClient, "research_pipeline_stream", side_effect=stream) as run,
+        WorkbenchApiClient() as client,
+    ):
+        task.run(client, archive, 0, False)
+    run.assert_called_once()
+    assert task.done.is_set() and not task.storage_error and task.session_note
+    assert task.stages == [stage]
+    if outcome == "interrupted":
+        assert task.status == "未完成" and not task.has_report
+    else:
+        assert task.has_report and task.report == report and "导出报告" in task.session_note
+    with pytest.raises(ValueError):
+        archive.save(task.snapshot(), "完整调研", "调研完成")
+    assert not (tmp_path / "history.sqlite3").exists()
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("status", ["未完成", "失败", "进行中", "部分数据缺失", "已测算"])
+def test_storage_requires_matching_terminal_status(tmp_path, status):
+    archive = ResearchHistory(tmp_path, "owner")
+    with pytest.raises(ValueError):
+        archive.save(_snapshot(1), "完整调研", status)
+    assert not (tmp_path / "history.sqlite3").exists()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"events": ({"event": "stage", "data": {"stage": "trend"}},)},
+        {"events": ({"event": "complete", "data": {"error": "interrupted"}},)},
+        {"error": "interrupted"},
+        {"inputs": {"category": _CUSTOM}},
+        {"inputs": {"fee_schedule_version": _CUSTOM}},
+        {"timeframe": _CUSTOM},
+        {"query": "B000000001X"},
+        {"query": "B00000000"},
+        {"query": "B00000000ß"},
+    ],
+)
+def test_completed_label_cannot_override_invalid_snapshot(tmp_path, changes):
+    archive = ResearchHistory(tmp_path, "owner")
+    with pytest.raises(ValueError):
+        archive.save(_snapshot(1).model_copy(update=changes), "完整调研", "调研完成")
+    assert not (tmp_path / "history.sqlite3").exists()
+
+
+@pytest.mark.parametrize(
+    "canonical",
+    [
+        _MOUSE,
+        "fidget spinner",
+        "silicone phone case",
+        "smart desk lamp",
+        "B000000001",
+        "Home & Kitchen",
+    ],
+)
+def test_canonical_target_reopens_with_report(tmp_path, canonical):
+    archive = ResearchHistory(tmp_path, "owner")
+    task = view_research._Task("  " + canonical.swapcase() + "  ", True, events=_snapshot(1).events)
+    task.finish(archive)
+    assert not task.storage_error and not task.session_note
+    page = archive.search(canonical, "完整调研", "US", page_size=1)
+    assert page.total == 1 and page.rows[0].query == canonical
+    restored = view_research._Task.restore(archive.read(task.record_id))
+    assert restored.query == canonical and restored.has_report and restored.report == task.report
+
+
+@pytest.mark.parametrize("keyword", [_MOUSE, _CUSTOM])
+def test_single_tool_retention(tmp_path, keyword):
+    archive = ResearchHistory(tmp_path, "owner")
+    task = view_research._Task(keyword, False, inputs={"tool": "market_overview"})
+    with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
+        task.run(client, archive, 0, False)
+    assert task.chat and not task.error and not task.storage_error
+    if keyword == _CUSTOM:
+        assert task.session_note and not archive.records("", "")
+    else:
+        assert len(archive.records(keyword, "单项查询")) == 1
+        assert archive.read(task.record_id).chat.keyword == keyword
+
+
+def test_asin_is_local_and_never_exempts_phone_or_other_fields():
+    allowed = view_research._research_inputs_allowed
+    assert allowed("B000000001", {"asins": "B000000001"}, True)
+    assert not allowed("B000000001", {}, False)
+    assert not allowed("4155550123", {}, True)
+    assert not allowed(_MOUSE, {"category": "B000000001"}, True)
+
+
+def test_custom_report_caption_and_browser_export(monkeypatch):
+    page = _page(monkeypatch)
+    page.sidebar.radio[1].set_value("完整调研").run()
+    page.text_input(key="rs_keyword").input(_CUSTOM)
+
+    def stream(query, *args, on_event, **kwargs):
+        on_event({"event": "complete", "data": {"report_markdown": "# " + query}})
+
+    with patch.object(WorkbenchApiClient, "research_pipeline_stream", side_effect=stream) as run:
+        page.form_submit_button[0].click().run()
+        session = page.session_state["research_session"]
+        task = session.task
+        assert task.done.wait(5) and task.has_report and not task.storage_error
+        with patch.object(view_research.st, "download_button") as download:
+            page.run()
+            assert any(c.args[:2] == ("导出报告", "# " + _CUSTOM) for c in download.call_args_list)
+        assert any("自定义关键词结果仅在本次会话展示" in c.value for c in page.caption)
+        assert not any("未能写入" in w.value for w in page.warning)
+        assert not page.exception and not session.archive.records("", "")
+        run.assert_called_once()
+    app.st.cache_resource.clear()

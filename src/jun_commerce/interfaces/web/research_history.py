@@ -8,19 +8,23 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel
 
+from jun_commerce.domain.product_research.intent import normalize_timeframe
 from jun_commerce.domain.product_research.models import (
     RESEARCH_PARAM_KEYS,
     SCORE_DIMENSIONS,
     Marketplace,
     PipelineStage,
+    SizeTier,
 )
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
+from jun_commerce.domain.shared.numeric_spans import isolated_identifier
 from jun_commerce.interfaces.api.schemas import ProductResearchChatResponse
 
 
@@ -251,19 +255,107 @@ def _safe_text(value: str) -> bool:
     return not _CREDENTIAL.search(value) and analyze_privacy(value).original_export_allowed
 
 
+class SessionOnlyError(ValueError):
+    """The result is available for viewing but cannot be archived."""
+
+
+class CustomTargetError(SessionOnlyError):
+    """The submitted target is outside the trusted catalog."""
+
+
+def _category_names(nodes: list[dict[str, Any]]) -> Iterator[str]:
+    for node in nodes:
+        yield node["name"]
+        yield from _category_names(node.get("children", []))
+
+
+@cache
+def _catalog() -> dict[str, str]:
+    def load(name: str) -> Any:
+        return json.loads((_CATEGORY_TREE.parent / name).read_text(encoding="utf-8"))
+
+    names = list(_category_names(load("categories.json")))
+    for row in [*load("scenarios.json")["scenarios"], *load("p1_scenarios.json")]:
+        names.append(row["keyword"])
+        names.extend(entry["text"] for entry in row.get("suggestions", []))
+    # Suffix templates cannot authorize arbitrary seeds or stand alone as keywords.
+    for fallback in load("keyword_fallbacks.json").values():
+        if "keyword" in fallback:
+            names.append(fallback["keyword"])
+    return {name.casefold(): name for name in names}
+
+
+def is_safe_asin(value: str) -> bool:
+    if not value.isascii() or not re.fullmatch(r"[A-Z0-9]{10}", value.upper()):
+        return False
+    if _CREDENTIAL.search(value):
+        return False
+    privacy = analyze_privacy(value)
+    if privacy.original_export_allowed:
+        return True
+    # A mixed ASIN can contain an ambiguous digit run. Never exempt a phone
+    # match, a standalone number, or digits that fit a regional numbering plan.
+    digits = "".join(c for c in value if c.isdigit())
+    return (
+        privacy.detected_types == ("private_number",)
+        and len(digits) < len(value)
+        and isolated_identifier(digits, 0, len(digits), other_matches=False)
+    )
+
+
 def _target(value: str) -> str:
     value = value.strip()
-    if (
-        not any(c.isalnum() for c in value)
-        or not re.fullmatch(r"[\w .,+()/，、-]+", value)
-        or not _safe_text(value)
-    ):
-        raise ValueError("没有可安全保存的调研对象。")
-    return value
+    canonical = _catalog().get(value.casefold())
+    if canonical and _safe_text(value) and _safe_text(canonical):
+        return canonical
+    if is_safe_asin(value):
+        return value.upper()
+    raise CustomTargetError("自定义关键词仅在当前会话展示。")
+
+
+@cache
+def _fee_options() -> dict[str, set[str]]:
+    rows = json.loads((_CATEGORY_TREE.parent / "fee_schedule.json").read_text(encoding="utf-8"))
+    return {
+        "category": {key for row in rows for key in row["category_referral_rates"]},
+        "fee_schedule_version": {row["version"] for row in rows},
+    }
+
+
+def _parameter(key: str, value: str) -> str:
+    if key == "asins":
+        codes = value.split(",")
+        if len(codes) <= 20 and all(is_safe_asin(code) for code in codes):
+            return value.upper()
+        raise SessionOnlyError("无效的商品编号。")
+    if not _safe_text(value):
+        raise SessionOnlyError("参数无法安全归档。")
+    if key == "category_name":
+        return _target(value)
+    if key == "timeframe":
+        if period := normalize_timeframe(value):
+            return period
+    elif key == "size_tier":
+        return SizeTier(value).value
+    elif key in {"category", "fee_schedule_version"}:
+        if value in _fee_options()[key]:
+            return value
+    elif key == "tool":
+        if value in _STAGES:
+            return value
+    elif key == "currency":
+        if value in {"USD", "CNY"}:
+            return value
+    elif key == "platforms":
+        if value in {"1688", "Alibaba", "1688,Alibaba"}:
+            return value
+    elif re.fullmatch(r"[0-9]+(?:[.][0-9]+)?|[.][0-9]+", value):
+        return value
+    raise SessionOnlyError("参数不属于可归档的结构化输入。")
 
 
 def _parameters(values: dict[str, str]) -> dict[str, str]:
-    return {k: _target(v) for k, v in values.items() if k in _PARAMS and v}
+    return {k: _parameter(k, v) for k, v in values.items() if k in _PARAMS and v}
 
 
 def _project(
@@ -436,13 +528,24 @@ def _completion(
     return result
 
 
+def _completed_result(row: dict[str, object]) -> bool:
+    data = row.get("data")
+    return (
+        isinstance(data, dict)
+        and bool(data)
+        and not data.get("failed")
+        and not row.get("error")
+        and row.get("status", "completed") == "completed"
+    )
+
+
 def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatResponse:
     if chat.intent not in _STAGES or chat.mode != "single_tool" or not chat.tool_result:
         raise ValueError("单项调研缺少可保存的结果。")
-    tool = _project(chat.tool_result, _RESULT, stage=chat.intent)
-    if not isinstance(tool, dict) or (not tool.get("data") and not tool.get("error")):
-        raise ValueError("单项调研缺少可保存的结果。")
     title = _target(chat.keyword)
+    tool = _project(chat.tool_result, _RESULT, stage=chat.intent)
+    if not isinstance(tool, dict) or not _completed_result(tool):
+        raise ValueError("单项调研缺少可保存的结果。")
     metadata = chat.model_dump(include=set(_USAGE))
     metadata["report_markdown"] = ""
     usage = _completion(metadata, title, chat.marketplace.value if chat.marketplace else "", ())
@@ -462,6 +565,8 @@ def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatRespon
 
 def project_safe_record(item: Snapshot) -> Snapshot:
     """Build a fresh record. Only the full research form supplies a keyword as its query."""
+    if item.error:
+        raise SessionOnlyError("调研未完成。")
     inputs = _parameters(item.inputs)
     chat = None
     estimate = None
@@ -483,23 +588,28 @@ def project_safe_record(item: Snapshot) -> Snapshot:
             raise ValueError("测算缺少有效的售价或采购成本。")
         title = f"售价 {price} · 采购成本 {cost}"
         estimate = _project(item.estimate, _RESULT)
-        if not estimate or not (estimate.get("data") or estimate.get("error")):
+        if item.stream or not estimate or not _completed_result(estimate):
             raise ValueError("缺少测算结果。")
     elif item.stream:
+        if not item.events or item.events[-1].get("event") != "complete":
+            raise SessionOnlyError("调研未完成。")
+        terminal = item.events[-1].get("data")
+        if not isinstance(terminal, dict) or terminal.get("error"):
+            raise SessionOnlyError("调研未完成。")
         title = _target(item.query)
         stages = []
-        for event in item.events:
+        for event in item.events[:-1]:
             name, data = event.get("event"), event.get("data")
-            if name in ("stage", "complete") and isinstance(data, dict):
-                if name == "stage":
-                    row = _stage(data)
-                    stages.append(row)
-                else:
-                    row = _completion(data, title, item.market, stages)
-                if row:
-                    events.append({"event": name, "data": row})
-        if not events:
-            raise ValueError("缺少可保存的调研结果。")
+            if name in ("complete", "error"):
+                raise SessionOnlyError("调研事件状态不一致。")
+            if name == "stage" and isinstance(data, dict):
+                row = _stage(data)
+                stages.append(row)
+                events.append({"event": name, "data": row})
+        completion = _completion(terminal, title, item.market, stages)
+        if not completion.get("report_markdown", "").strip():
+            raise SessionOnlyError("缺少可保存的调研结果。")
+        events.append({"event": "complete", "data": completion})
     else:
         raise ValueError("缺少结构化调研结果。")
     if not re.fullmatch(r"[0-9a-f]{32}", item.record_id) and (
@@ -512,13 +622,12 @@ def project_safe_record(item: Snapshot) -> Snapshot:
         query=title,
         stream=item.stream,
         market=Marketplace(item.market).value,
-        timeframe=_target(item.timeframe) if item.timeframe else "",
+        timeframe=_parameter("timeframe", item.timeframe) if item.timeframe else "",
         inputs=inputs,
         elapsed=item.elapsed,
         chat=chat,
         estimate=estimate,
         events=tuple(events),
-        error="调研未完成。" if item.error else "",
     )
 
 
@@ -566,20 +675,20 @@ class ResearchHistory:
             yield db
 
     def save(self, item: Snapshot, kind: str, status: str) -> None:
-        expected = (
-            "单项查询" if item.chat else "单品利润测算" if item.estimate is not None else "完整调研"
-        )
-        if kind != expected or status not in {
-            "未完成",
-            "需补充信息",
-            "已测算",
-            "提前停止",
-            "部分数据缺失",
-            "查询已完成",
-            "调研完成",
-        }:
-            raise ValueError("无效的记录类型或状态。")
-        item = project_safe_record(item)
+        if item.chat is not None:
+            completed = kind == "单项查询" and status == "查询已完成"
+        elif item.estimate is not None:
+            completed = kind == "单品利润测算" and status in {"已测算", "单品测算完成"}
+        else:
+            completed = kind == "完整调研" and status in {"调研完成", "提前停止"}
+        try:
+            item = project_safe_record(item)
+            if not completed:
+                raise SessionOnlyError("仅归档已完成的调研。")
+        except SessionOnlyError:
+            raise
+        except (ValueError, TypeError) as exc:
+            raise SessionOnlyError("结果无法安全归档。") from exc
         with self._connect() as db:
             db.execute(
                 "INSERT INTO research_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
