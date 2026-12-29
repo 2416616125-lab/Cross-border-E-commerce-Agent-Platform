@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
+from copy import copy
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from jun_commerce.application.purchase_plans import (
     CreatePlan,
@@ -19,9 +21,13 @@ from jun_commerce.application.purchase_plans import (
     PlanNotFoundError,
     PurchasePlans,
     Quote,
+    RetryLine,
     ScreenedCatalog,
+    SupplierChange,
+    SupplierRecord,
     Version,
     Withdrawal,
+    stock_key,
 )
 from jun_commerce.application.supply_chain_service import SupplyChainService
 from jun_commerce.config import AccountSettings
@@ -35,6 +41,10 @@ from jun_commerce.domain.supply_chain.supplier_scoring import SupplierExclusion
 from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
 from jun_commerce.infrastructure.erp.procurement_snapshot import Snapshot
 from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
+from jun_commerce.infrastructure.repositories.procurement_v2_snapshot import (
+    ERPExchangeRates,
+    SnapshotProcurementV2DataPort,
+)
 from jun_commerce.infrastructure.repositories.purchase_plans import (
     PostgresPlanStore,
     SQLitePlanStore,
@@ -49,17 +59,38 @@ from jun_commerce.infrastructure.repositories.supply_chain_memory import (
     InMemorySalesRepository,
 )
 
-from .deps import AppContainer, SupplyScenario
+from .deps import (
+    AppContainer,
+    SupplyScenario,
+    build_procurement_v2_service_from_golden,
+    refreshed_purchase_erp,
+)
 
 
 def _attach_stock(
     container: AppContainer, erp: ERPStubAdapter | JunCommerceERPAdapter, snapshot: Snapshot
-) -> None:
+) -> set[tuple[str, str]]:
+    unpriced: set[tuple[str, str]] = set()
     # Use separate inventory repositories but the same PO store, checkpoint lock and approval plane.
     if isinstance(erp, JunCommerceERPAdapter) and snapshot.source == "模拟 ERP":
         container.supply_cases = {}
-        return
-    products = snapshot.products
+        return unpriced
+    if snapshot.source != "模拟 ERP":
+        container.supply_cases = {}
+    stores = {p.store_name for p in snapshot.products}
+    for name in sorted(stores):
+        _attach_store(container, snapshot, name, len(stores) > 1, unpriced)
+    return unpriced
+
+
+def _attach_store(
+    container: AppContainer,
+    snapshot: Snapshot,
+    store_name: str,
+    multiple: bool,
+    unpriced: set[tuple[str, str]],
+) -> None:
+    products = [p for p in snapshot.products if p.store_name == store_name]
     sales = {}
     inventory = {}
     rules = {}
@@ -72,14 +103,15 @@ def _attach_stock(
         units, days = row.daily_sales.as_integer_ratio()
         sales[key] = (SalesWindow(days, units),)
         inventory[key] = InventorySnapshot(row.local_available, row.fba_available)
-        rules[row.sku] = ReplenishmentRule(
-            row.lead_days,
-            row.safety_days,
-            row.moq,
-            row.carton,
-            Money(row.cost_cents, "CNY"),
-            Money(row.budget_cents, "CNY"),
-        )
+        if row.cost_currency == row.budget_currency:
+            rules[row.sku] = ReplenishmentRule(
+                row.lead_days,
+                row.safety_days,
+                row.moq,
+                row.carton,
+                Money(row.cost_cents, row.cost_currency),
+                Money(row.budget_cents, row.budget_currency),
+            )
         exclusions = list(row.excluded_suppliers)
         candidates = []
         for q in row.offers:
@@ -89,10 +121,16 @@ def _attach_stock(
                 )
             else:
                 candidates.append(q.candidate())
+        mixed = len({q.unit_price.currency for q in candidates}) > 1
+        if mixed and container.procurement_v2_service.resolve_fx(today) is None:
+            # Only the staged copy feeds budget previews. Keep raw quotes
+            # intact for a later refresh, and retain the stock identity.
+            unpriced.add((store_name, row.sku))
+            row.offers = []
+            candidates.clear()
+            rules.pop(row.sku, None)
         suppliers[row.sku] = tuple(candidates)
         excluded[row.sku] = tuple(exclusions)
-    if isinstance(erp, ERPStubAdapter):
-        erp.include_suppliers(q.supplier_id for options in suppliers.values() for q in options)
     service = replace(
         container.supply_chain_service,
         sales_repo=InMemorySalesRepository(sales),
@@ -101,17 +139,16 @@ def _attach_stock(
         in_transit_repo=InMemoryInTransitRepository({}),
         supplier_catalog=InMemorySupplierCatalogRepository(suppliers),
     )
-    if snapshot.source != "模拟 ERP":
-        # Do not mix the demo inventory with an operator's imported export.
-        container.supply_cases = {}
+    if snapshot.source != "模拟 ERP" and not multiple:
         container.supply_chain_service = service
     for row in products:
-        case_id = "erp:" + row.sku
+        case_id = "erp:" + (stock_key(store_name, row.sku) if multiple else row.sku)
         container.supply_cases[case_id] = SupplyScenario(
             service,
             row.sku,
             row.as_of,
             f"{case_id}:{row.as_of}",
+            store_name=store_name,
             product_name=row.name,
             stock_source=snapshot.source,
             unverified_inbound=row.inbound,
@@ -120,28 +157,43 @@ def _attach_stock(
 
 
 def _catalog(container: AppContainer, snapshot: Snapshot | None = None) -> ScreenedCatalog:
-    offers = (
-        {(p.sku, q.supplier_code): q for p in snapshot.products for q in p.offers}
-        if snapshot
-        else {}
-    )
+    products = {(p.store_name, p.sku): p for p in snapshot.products} if snapshot else {}
+    multiple = len({store for store, _ in products}) > 1
     quotes = {}
     reviews = {}
     seen = set()
     for case in container.supply_cases.values():
         sku = case.sku
-        if sku in seen:
+        key = stock_key(case.store_name, sku) if multiple else sku
+        if key in seen:
             continue
-        seen.add(sku)
+        seen.add(key)
+        product = products.get((case.store_name, sku))
         rule = case.service.rule_repo.get_rule(sku)
         catalog = case.service.supplier_catalog
-        if not rule or rule.carton <= 0 or not catalog:
+        if product:
+            moq, carton, budget = (
+                product.moq,
+                product.carton,
+                Money(product.budget_cents, product.budget_currency),
+            )
+        elif rule:
+            moq, carton, budget = rule.moq, rule.carton, rule.budget
+        else:
             continue
-        suppliers = case.screen_suppliers()
-        reviews[sku] = suppliers
+        if carton <= 0 or not catalog:
+            continue
+        suppliers = case.screen_suppliers(container.procurement_v2_service.resolve_fx)
+        reviews[key] = suppliers
         for rank, supplier in enumerate(suppliers.rankings):
-            offer = offers.get((sku, supplier.supplier_id))
-            quotes[sku, supplier.supplier_id] = Quote(
+            offer = (
+                next((q for q in product.offers if q.supplier_code == supplier.supplier_id), None)
+                if product
+                else None
+            )
+            quotes[key, supplier.supplier_id] = Quote(
+                store_name=case.store_name,
+                budget_currency=product.budget_currency if product else "CNY",
                 sku_key=sku,
                 product_name=case.product_name,
                 stock_source=case.stock_source,
@@ -151,16 +203,16 @@ def _catalog(container: AppContainer, snapshot: Snapshot | None = None) -> Scree
                 name=supplier.name,
                 unit_price=supplier.unit_price,
                 lead_time_days=supplier.lead_time_days,
-                minimum_qty=rule.moq,
+                minimum_qty=moq,
                 moq=supplier.moq,
-                carton=rule.carton,
+                carton=carton,
                 score=f"{supplier.total_score:.2f}",
                 quality_note=supplier.quality_note,
                 recommendation=suppliers.rationale if not rank else "",
                 recommended=not rank,
-                budget=rule.budget,
+                budget=budget,
             )
-    if isinstance(container.supply_chain_service.erp_port, JunCommerceERPAdapter):
+    if multiple or isinstance(container.supply_chain_service.erp_port, JunCommerceERPAdapter):
         return ScreenedCatalog(quotes=list(quotes.values()), reviews=reviews)
     for scenario in load_procurement_v2_cases().values():
         for item in scenario.port.facts:
@@ -195,6 +247,208 @@ def _catalog(container: AppContainer, snapshot: Snapshot | None = None) -> Scree
     return ScreenedCatalog(quotes=list(quotes.values()), reviews=reviews)
 
 
+def _effective_stock(stock: Snapshot, overrides: dict[str, SupplierRecord]) -> Snapshot:
+    candidate = stock.model_copy(deep=True)
+    for product in candidate.products:
+        for offer in product.offers + product.raw_offers:
+            if record := overrides.get(offer.supplier_code):
+                offer.compliance = record.effective_status
+                offer.quality_note = record.quality_note
+                if record.valid_from:
+                    offer.valid_from = max(record.valid_from, offer.valid_from or date.min)
+                if record.valid_to:
+                    offer.valid_to = min(record.valid_to, offer.valid_to or date.max)
+    return Snapshot(source=candidate.source, products=candidate.products)
+
+
+class _CatalogValidationError(ValueError):
+    """A candidate inventory could not be priced safely."""
+
+
+def _bind_inventory(
+    plans: PurchasePlans,
+    container: AppContainer,
+    store: SQLitePlanStore | PostgresPlanStore,
+    initial: Snapshot,
+    adapter: ERPStubAdapter | JunCommerceERPAdapter,
+) -> None:
+    baseline = copy(container)
+    original_factory = container.procurement_v2_service.imported_port_factory
+    baseline.supply_cases = dict(container.supply_cases)
+    stock = initial
+    erp = adapter
+    applied: dict[str, SupplierRecord] = {}
+    day: date | None = None
+    version = 1
+    reloaded_at = datetime.now(UTC)
+
+    def directory() -> dict[str, SupplierRecord]:
+        records: dict[str, SupplierRecord] = {}
+        for product in stock.products:
+            for offer in product.offers + product.raw_offers:
+                records[offer.supplier_code] = SupplierRecord(
+                    supplier_id=offer.supplier_code,
+                    supplier_name=offer.supplier_name,
+                    compliance_status=offer.compliance or "unknown",
+                    quality_note=offer.quality_note,
+                )
+        if stock.source == "模拟 ERP" and isinstance(erp, ERPStubAdapter):
+            for case in baseline.supply_cases.values():
+                if catalog := case.service.supplier_catalog:
+                    for q in catalog.list_candidates(case.sku):
+                        records.setdefault(
+                            q.supplier_id,
+                            SupplierRecord(
+                                supplier_id=q.supplier_id,
+                                supplier_name=q.name,
+                                compliance_status=q.compliance,
+                                quality_note=q.quality_note,
+                            ),
+                        )
+            for scenario in load_procurement_v2_cases().values():
+                for fact in scenario.port.facts:
+                    if fact.supplier_id and fact.supplier_compliant:
+                        records.setdefault(
+                            fact.supplier_id,
+                            SupplierRecord(
+                                supplier_id=fact.supplier_id,
+                                supplier_name=fact.supplier_id,
+                                compliance_status="ok",
+                            ),
+                        )
+        for key, record in store.supplier_overrides().items():
+            if key in records:
+                records[key] = record
+        return records
+
+    def publish(
+        raw: Snapshot,
+        client: ERPStubAdapter | JunCommerceERPAdapter,
+        changes: dict[str, SupplierRecord],
+        *,
+        strict: bool = False,
+    ) -> None:
+        nonlocal stock, erp, applied, day
+        effective = _effective_stock(raw, changes)
+        staged = copy(baseline)
+        staged.supply_cases = dict(baseline.supply_cases)
+        blocked = frozenset(key for key, r in changes.items() if r.effective_status != "ok")
+        planner = copy(baseline.procurement_v2_service)
+        if blocked:
+            planner = build_procurement_v2_service_from_golden(container.llm, blocked=blocked)
+            planner.fx_port = baseline.procurement_v2_service.fx_port
+        if client is not baseline.supply_chain_service.erp_port:
+            staged.supply_chain_service = replace(baseline.supply_chain_service, erp_port=client)
+        if changes and raw.source == "模拟 ERP" and isinstance(client, ERPStubAdapter):
+            for key, case in baseline.supply_cases.items():
+                catalog = case.service.supplier_catalog
+                if not catalog:
+                    continue
+                candidates = [
+                    replace(q, compliance=r.effective_status, quality_note=r.quality_note)
+                    if (r := changes.get(q.supplier_id))
+                    else q
+                    for q in catalog.list_candidates(case.sku)
+                ]
+                service = replace(
+                    case.service,
+                    supplier_catalog=InMemorySupplierCatalogRepository({case.sku: candidates}),
+                )
+                staged.supply_cases[key] = replace(case, service=service)
+                if case.service is baseline.supply_chain_service:
+                    staged.supply_chain_service = service
+        if isinstance(client, JunCommerceERPAdapter) and (
+            planner.fx_port is None or isinstance(planner.fx_port, ERPExchangeRates)
+        ):
+            planner.fx_port = ERPExchangeRates(client)
+        staged.procurement_v2_service = planner
+        try:
+            unpriced = _attach_stock(staged, client, effective)
+        except ValueError:
+            raise _CatalogValidationError from None
+        if strict and unpriced:
+            raise _CatalogValidationError
+        stores = frozenset[str]()
+        if effective.source != "模拟 ERP":
+            stores = frozenset(p.store_name for p in effective.products)
+
+        sources: dict[str, tuple[SupplyChainService, date]] = {}
+        for case in staged.supply_cases.values():
+            sources.setdefault(stock_key(case.store_name, case.sku), (case.service, case.as_of))
+
+        def catalog_view() -> ScreenedCatalog:
+            result = _catalog(staged, effective)
+            result.quotes = [
+                q
+                for q in result.quotes
+                if q.supplier_id not in changes or changes[q.supplier_id].effective_status == "ok"
+            ]
+            return result
+
+        try:
+            catalog_view()
+        except ValueError:
+            raise _CatalogValidationError from None
+
+        if isinstance(client, ERPStubAdapter):
+            client.include_suppliers(
+                q.supplier_id
+                for case in staged.supply_cases.values()
+                if case.service.supplier_catalog
+                for q in case.service.supplier_catalog.list_candidates(case.sku)
+                if q.compliance == "ok"
+            )
+        if not blocked:
+            # Keep references held by callers valid after successful validation.
+            baseline.procurement_v2_service.fx_port = planner.fx_port
+            planner = baseline.procurement_v2_service
+            staged.procurement_v2_service = planner
+        if stores:
+            planner.imported_port_factory = lambda name: SnapshotProcurementV2DataPort(
+                effective, name
+            )
+        else:
+            planner.imported_port_factory = original_factory
+        container.supply_cases = staged.supply_cases
+        container.supply_chain_service = staged.supply_chain_service
+        container.procurement_v2_service = planner
+        if isinstance(client, JunCommerceERPAdapter):
+            container.erp_client = client
+            baseline.erp_client = client
+            baseline.supply_chain_service.erp_port = client
+            for case in baseline.supply_cases.values():
+                case.service.erp_port = client
+        plans.unpriced = unpriced
+        plans.publish_inventory(
+            staged.supply_chain_service, sources, stores, catalog_view, client.restore_confirmation
+        )
+        stock, erp, applied, day = raw, client, changes, date.today()
+
+    def refresh() -> None:
+        changes = store.supplier_overrides()
+        if applied != changes or day != date.today():
+            publish(stock, erp, changes)
+
+    def reload_stock(rotate: bool) -> dict[str, object]:
+        nonlocal version, reloaded_at
+        candidate = store.stock(require_existing=True)
+        client = refreshed_purchase_erp(container) if rotate else erp
+        publish(candidate, client, store.supplier_overrides(), strict=True)
+        version += 1
+        reloaded_at = datetime.now(UTC)
+        return {
+            "snapshot_version": version,
+            "reloaded_at": reloaded_at,
+            "source": stock.source,
+            "erp_config_refreshed": rotate,
+        }
+
+    plans.refresh_suppliers = refresh
+    plans.supplier_directory = directory
+    plans.reload_stock = reload_stock
+    publish(initial, adapter, store.supplier_overrides())
+
+
 def plan_service(
     container: AppContainer, *, workbench: bool = False, use_environment: bool = True
 ) -> PurchasePlans:
@@ -211,25 +465,24 @@ def plan_service(
         else SQLitePlanStore(path or ":memory:")
     )
     try:
-        snapshot = None
-        restore_receipt = None
+        plans = PurchasePlans(
+            store,
+            container.supply_chain_service,
+            lambda: _catalog(container),
+            None,
+            {
+                stock_key(c.store_name, c.sku): (c.service, c.as_of)
+                for c in container.supply_cases.values()
+            },
+            lambda day: container.procurement_v2_service.resolve_fx(day),
+        )
         if (
             isinstance(erp, (ERPStubAdapter, JunCommerceERPAdapter))
             and not container.settings.service_api_key
         ):
-            restore_receipt = erp.restore_confirmation
-            snapshot = store.stock()
-            _attach_stock(container, erp, snapshot)
-        sources: dict[str, tuple[SupplyChainService, date]] = {}
-        for case in container.supply_cases.values():
-            sources.setdefault(case.sku, (case.service, case.as_of))
-        return PurchasePlans(
-            store,
-            container.supply_chain_service,
-            lambda: _catalog(container, snapshot),
-            restore_receipt,
-            sources,
-        )
+            _bind_inventory(plans, container, store, store.stock(), erp)
+        plans.sync()
+        return plans
     except BaseException:
         store.close()
         raise
@@ -238,12 +491,23 @@ def plan_service(
 BASE = "/api/v1/procurement"
 PLANS = BASE + "/plans"
 ITEM = PLANS + "/{plan_id}"
+
+
+class ReloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    refresh_erp_config: StrictBool = False
+
+
 POLICIES = {
+    ("POST", BASE + "/erp/reload"): "erp_reload",
+    ("GET", BASE + "/suppliers"): "supplier_read",
+    ("PATCH", BASE + "/suppliers/{supplier_id}/compliance"): "supplier_write",
     ("GET", BASE + "/catalog"): "plan_read",
     ("GET", PLANS): "plan_read",
     ("POST", PLANS): "plan_write",
     ("POST", ITEM + "/edit"): "plan_write",
     ("POST", ITEM + "/submit"): "plan_write",
+    ("POST", ITEM + "/lines/{line_no}/retry"): "plan_write",
     ("POST", ITEM + "/execute"): "plan_write",
     ("POST", ITEM + "/withdraw"): "plan_write",
 }
@@ -252,6 +516,8 @@ POLICIES = {
 def bind_purchase_plans(api: FastAPI, current: Callable[[], PurchasePlans]) -> None:
     @api.exception_handler(PlanConflictError)
     async def conflict(request: Request, exc: PlanConflictError) -> JSONResponse:
+        if str(exc) == "idempotency_conflict":
+            return JSONResponse({"detail": "idempotency_conflict"}, 409)
         if isinstance(exc, OpenPurchaseConflictError):
             return JSONResponse({"detail": "Open purchase conflict"}, 409)
         return JSONResponse({"detail": "Purchase plan conflict"}, 409)
@@ -259,6 +525,28 @@ def bind_purchase_plans(api: FastAPI, current: Callable[[], PurchasePlans]) -> N
     @api.exception_handler(PlanNotFoundError)
     async def missing(request: Request, exc: PlanNotFoundError) -> JSONResponse:
         return JSONResponse({"detail": "Unknown purchase plan or preview"}, 404)
+
+    @api.post(BASE + "/erp/reload")
+    def reload_erp(body: ReloadRequest | None = None) -> dict[str, object]:
+        try:
+            return current().reload(bool(body and body.refresh_erp_config))
+        except _CatalogValidationError:
+            raise HTTPException(
+                503, "ERP catalog validation failed. Check prices and exchange rates."
+            ) from None
+        except Exception:
+            raise HTTPException(503, "ERP reload failed") from None
+
+    @api.get(BASE + "/suppliers")
+    def suppliers() -> list[dict[str, object]]:
+        return [
+            dict(r.model_dump(), effective_status=r.effective_status) for r in current().suppliers()
+        ]
+
+    @api.patch(BASE + "/suppliers/{supplier_id}/compliance")
+    def maintain(request: Request, supplier_id: str, body: SupplierChange) -> dict[str, object]:
+        record = current().maintain_supplier(request.state.account, supplier_id, body)
+        return dict(record.model_dump(), effective_status=record.effective_status)
 
     @api.get(BASE + "/catalog")
     def supplier_catalog(include_screening: bool = False) -> list[Quote] | ScreenedCatalog:
@@ -284,6 +572,10 @@ def bind_purchase_plans(api: FastAPI, current: Callable[[], PurchasePlans]) -> N
     @api.post(ITEM + "/withdraw")
     def withdraw_plan(request: Request, plan_id: str, body: Withdrawal) -> Plan:
         return current().withdraw(request.state.account, plan_id, body)
+
+    @api.post(ITEM + "/lines/{line_no}/retry")
+    def retry_line(request: Request, plan_id: str, line_no: int, body: RetryLine) -> Plan:
+        return current().retry_line(request.state.account, plan_id, line_no, body)
 
     @api.post(ITEM + "/execute")
     def execute_plan(request: Request, plan_id: str, body: Version) -> Plan:

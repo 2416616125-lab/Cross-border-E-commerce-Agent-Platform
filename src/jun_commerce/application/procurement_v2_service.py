@@ -1,9 +1,9 @@
 """Read-only procurement planning across SKU snapshots."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from jun_commerce.domain.procurement_v2.models import (
     ProcurementGoal,
@@ -16,11 +16,16 @@ from jun_commerce.domain.procurement_v2.planner import (
     parse_procurement_goal,
     plan_procurement_v2,
 )
-from jun_commerce.domain.procurement_v2.ports import ProcurementV2DataPort
+from jun_commerce.domain.procurement_v2.ports import ExchangeRatePort, ProcurementV2DataPort
 from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.ports import LLMMessage, LLMPort
 from jun_commerce.domain.shared.text import unwrap_json_fence
 from jun_commerce.domain.supply_chain.models import OpenPurchase
+
+
+@runtime_checkable
+class _PricedPort(Protocol):
+    def with_fx(self, fx: ExchangeRate) -> ProcurementV2DataPort: ...
 
 
 class ProcurementV2GoldenCase(Protocol):
@@ -44,18 +49,27 @@ class ProcurementV2Service:
         golden_cases: Mapping[str, ProcurementV2GoldenCase] | None = None,
         *,
         default_as_of: date | None = None,
+        fx_port: ExchangeRatePort | None = None,
+        imported_port_factory: Callable[[str | None], ProcurementV2DataPort | None] | None = None,
     ) -> None:
+        self.fx_port = fx_port
+        self.imported_port_factory = imported_port_factory
         self._port = data_port
         self._llm = llm
         self._fx = default_fx
         self._cases = dict(golden_cases or {})
         self._default_as_of = default_as_of
 
+    def resolve_fx(self, as_of: date | None = None) -> ExchangeRate | None:
+        return (self.fx_port.get_rate("USD", "CNY", as_of) if self.fx_port else None) or self._fx
+
     def plan(
         self,
         query: str,
         *,
         scenario_id: str | None = None,
+        store_name: str | None = None,
+        fx_override: ExchangeRate | None = None,
         as_of: date | None = None,
         sku_keys: Sequence[str] | None = None,
         budget_currency: str | None = None,
@@ -69,6 +83,10 @@ class ProcurementV2Service:
             if case is None:
                 raise UnknownProcurementScenarioError(scenario_id)
             port, snapshot = case.port, case.as_of
+        elif self.imported_port_factory:
+            imported = self.imported_port_factory(store_name)
+            if imported is not None:
+                port, snapshot = imported, None
         if budget_currency is not None and budget_currency.upper() not in ("CNY", "USD"):
             raise ValueError("Unsupported budget currency")
         metric = ProfitMetric(profit_metric) if profit_metric is not None else None
@@ -81,6 +99,9 @@ class ProcurementV2Service:
         if goal.clarification_needed:
             return plan_procurement_v2(goal, ())
 
+        fx = fx_override or self.resolve_fx(as_of)
+        if fx and isinstance(port, _PricedPort):
+            port = port.with_fx(fx)
         facts = port.list_sku_facts(as_of or snapshot or date.today(), sku_keys=sku_keys)
         # The planner investigates complete spikes once, after its snapshot checks.
         return plan_procurement_v2(
@@ -88,7 +109,7 @@ class ProcurementV2Service:
             facts,
             data_port=port,
             requested_sku_keys=sku_keys,
-            fx=self._fx,
+            fx=fx,
             open_purchases=open_purchases,
             proposed_allocations=self._proposal(goal, facts),
         )

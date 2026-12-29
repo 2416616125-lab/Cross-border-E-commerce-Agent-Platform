@@ -204,6 +204,34 @@ class SupplyChainService:
     # Hold the policy steady across a whole plan, in addition to per-PO ledger locks.
     purchase_policy_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
+    # Inventory replacements share the checkpoint repositories and their local scopes.
+    _standalone_stores: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+
+    def standalone_store(self, key: str) -> str | None:
+        # Ignore bindings whose corresponding write was rolled back.
+        if key not in self._standalone_stores:
+            return None
+        assert self.checkpoint_repo is not None
+        if (
+            self.checkpoint_repo.get_by_idempotency_key(key)
+            or self.draft_repo.get_by_idempotency_key(key)
+            or _pending_drafts.get(self.draft_repo, self.control_plane, key)
+            or _pending_orders.get(self.po_repo, self.control_plane, key)
+        ):
+            return self._standalone_stores[key]
+        return None
+
+    @contextmanager
+    def standalone_request(self, key: str | None, store_name: str) -> Iterator[None]:
+        """Retain scope for local-only checkpoints and interrupted draft writes."""
+        try:
+            yield
+        finally:
+            if key:
+                self._standalone_stores[key] = store_name
+                if self.standalone_store(key) is None:
+                    self._standalone_stores.pop(key, None)
+
     def __post_init__(self) -> None:
         if self.checkpoint_repo is None:
             self.checkpoint_repo = InMemoryCheckpointStore()

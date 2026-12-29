@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StrictInt, StringConstraints, model_validator
 
+from jun_commerce.domain.procurement_v2.planner import _scaled_cost
+from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.supply_chain import SupplierCandidate
-from jun_commerce.domain.supply_chain.supplier_scoring import SupplierExclusion, compliance_issue
+from jun_commerce.domain.supply_chain.supplier_scoring import (
+    SupplierExclusion,
+    SupplierSelectionResult,
+    compliance_issue,
+    select_supplier,
+)
 
 from .jun_commerce_erp import ERPAdapterError, JunCommerceERPAdapter, parse_money
 
@@ -24,7 +32,33 @@ Row = dict[str, Any]
 Source = Literal["模拟 ERP", "ERP 接口", "ERP 导出"]
 
 
+Currency = Literal["CNY", "USD"]
+
+
+def screen_prices(
+    candidates: Sequence[SupplierCandidate],
+    *,
+    exclusions: Sequence[SupplierExclusion] = (),
+    fx: ExchangeRate | None = None,
+) -> SupplierSelectionResult:
+    """Score in common sub-cent units, but retain native prices for any order."""
+    currencies = {c.unit_price.currency for c in candidates}
+    if len(currencies) <= 1:
+        return select_supplier(candidates, exclusions=exclusions)
+    if fx is None:
+        raise ValueError("Mixed supplier currencies require FX")
+    original = {c.supplier_id: c.unit_price for c in candidates}
+    normalized = [
+        replace(c, unit_price=Money(_scaled_cost(c.unit_price, "CNY", fx), "CNY"))
+        for c in candidates
+    ]
+    scored = select_supplier(normalized, exclusions=exclusions)
+    rankings = tuple(replace(row, unit_price=original[row.supplier_id]) for row in scored.rankings)
+    return replace(scored, rankings=rankings, selected=rankings[0] if rankings else None)
+
+
 class Offer(BaseModel):
+    currency: Currency = "CNY"
     supplier_code: Text
     supplier_name: Text
     price_cents: Positive
@@ -40,7 +74,7 @@ class Offer(BaseModel):
         return SupplierCandidate(
             self.supplier_code,
             self.supplier_name,
-            Money(self.price_cents, "CNY"),
+            Money(self.price_cents, self.currency),
             self.lead_days,
             self.minimum_quantity,
             self.compliance or "",
@@ -49,6 +83,11 @@ class Offer(BaseModel):
 
 
 class Product(BaseModel):
+    store_name: Text = "default"
+    cost_currency: Currency = "CNY"
+    budget_currency: Currency = "CNY"
+    unit_profit_cents: StrictInt | None = None
+    gross_margin_rate: Decimal | None = Field(default=None, ge=0, le=1)
     sku: Text
     name: Text
     as_of: date
@@ -62,15 +101,15 @@ class Product(BaseModel):
     carton: Positive
     budget_cents: Positive
     offers: list[Offer]
+    raw_offers: list[Offer] = Field(default_factory=list)
     excluded_suppliers: list[SupplierExclusion] = Field(default_factory=list)
     # This ERP field has no per-shipment ETA or confirmation. Display, never deduct it.
     inbound: Quantity | None = None
 
     @model_validator(mode="after")
     def consistent(self) -> Product:
-        if self.as_of.year > 9988 or len({q.supplier_code for q in self.offers}) != len(
-            self.offers
-        ):
+        all_quotes = self.offers + self.raw_offers
+        if self.as_of.year > 9988 or len({q.supplier_code for q in all_quotes}) != len(all_quotes):
             raise ValueError("Invalid snapshot date or ambiguous supplier price")
         return self
 
@@ -81,12 +120,19 @@ class Snapshot(BaseModel):
 
     @model_validator(mode="after")
     def unique(self) -> Snapshot:
-        if len({p.sku for p in self.products}) != len(self.products):
+        if len({(p.store_name, p.sku) for p in self.products}) != len(self.products):
             raise ValueError("Duplicate SKU")
         for product in self.products:
             approved = []
-            for offer in product.offers:
+            offers = product.offers + product.raw_offers
+            codes = {q.supplier_code for q in offers}
+            product.excluded_suppliers = [
+                e for e in product.excluded_suppliers if e.supplier_id not in codes
+            ]
+            product.raw_offers = []
+            for offer in offers:
                 if issue := compliance_issue(offer.compliance):
+                    product.raw_offers.append(offer)
                     product.excluded_suppliers.append(
                         SupplierExclusion(offer.supplier_code, offer.supplier_name, issue)
                     )
@@ -171,35 +217,39 @@ def _prices(
         ):
             issue = "供应商未启用或合作状态未知"
         else:
-            issue = compliance_issue(supplier.get("compliance"))
+            issue = None
         if issue:
             excluded[sku][code] = SupplierExclusion(code, name, issue)
             continue
+        currency = q.get("currency")
         if (
             q.get("status") != "effective"
             or q.get("enabled") is not True
-            or q.get("currency") != "CNY"
+            or currency not in ("CNY", "USD")
         ):
-            excluded[sku][code] = SupplierExclusion(code, name, "无有效的人民币报价")
+            excluded[sku][code] = SupplierExclusion(code, name, "无有效报价")
             continue
         try:
             start, end = date.fromisoformat(q["valid_from"]), date.fromisoformat(q["valid_to"])
             if not start <= as_of <= end:
                 excluded[sku][code] = SupplierExclusion(code, name, "报价不在有效期内")
                 continue
-            price = parse_money(q["unit_price"], "CNY").cents
-            minimum = parse_money(q.get("minimum_amount", "0"), "CNY").cents
+            price = parse_money(q["unit_price"], currency).cents
+            minimum = parse_money(q.get("minimum_amount", "0"), currency).cents
             if price <= 0 or minimum < 0 or type(q["minimum_quantity"]) is not int:
                 raise ValueError("Invalid quotation")
             offer = Offer(
                 supplier_code=code,
                 supplier_name=supplier["name"],
                 price_cents=price,
+                currency=currency,
                 minimum_quantity=max(q["minimum_quantity"], -(-minimum // price)),
                 lead_days=q["lead_days"],
                 valid_from=start,
                 valid_to=end,
-                compliance=supplier["compliance"],
+                compliance=supplier.get("compliance")
+                if isinstance(supplier.get("compliance"), str | type(None))
+                else "unknown",
                 quality_note=supplier.get("quality_note") or "",
             )
             prices[sku].append(offer)
@@ -232,8 +282,8 @@ def normalize(
     """Join the latest recommendation to its product without summing overlapping stores."""
     master = _index(data["products"], "sku")
     prices, excluded = _prices(data, as_of)
-    latest: dict[str, tuple[datetime, Row]] = {}
-    ambiguous: set[str] = set()
+    latest: dict[tuple[str, str], tuple[datetime, Row]] = {}
+    ambiguous: set[tuple[str, str]] = set()
     for row in data["replenishment"]:
         sku = row.get("sku")
         if not isinstance(sku, str) or sku.strip() not in master:
@@ -245,22 +295,33 @@ def normalize(
             continue
         if stamp.date() > as_of:
             continue
-        previous = latest.get(sku)
-        if previous and previous[1].get("store_name") != row.get("store_name"):
-            ambiguous.add(sku)
+        store = row.get("store_name", "default")
+        if not isinstance(store, str) or not store.strip():
+            continue
+        key = store.strip(), sku
+        previous = latest.get(key)
         if not previous or stamp > previous[0]:
-            latest[sku] = stamp, row
+            latest[key] = stamp, row
+            ambiguous.discard(key)
         elif previous[0] == stamp and previous[1] != row:
-            ambiguous.add(sku)
+            ambiguous.add(key)
     products: list[Product] = []
-    for sku, (stamp, r) in latest.items():
-        if sku in ambiguous:
+    for (store, sku), (stamp, r) in latest.items():
+        if (store, sku) in ambiguous:
             continue
         p = master[sku]
         if p.get("status") in {"停用", "禁用", "disabled", "inactive", "删除"}:
             continue
         try:
+            currency = p.get("cost_currency", "CNY")
+            if currency not in ("CNY", "USD") or budget.currency not in ("CNY", "USD"):
+                continue
             item = Product(
+                store_name=store,
+                cost_currency=currency,
+                budget_currency="USD" if budget.currency == "USD" else "CNY",
+                unit_profit_cents=r.get("unit_profit_cents", p.get("unit_profit_cents")),
+                gross_margin_rate=r.get("gross_margin_rate", p.get("gross_margin_rate")),
                 sku=sku,
                 name=p["name"],
                 as_of=stamp.date(),
@@ -268,7 +329,7 @@ def normalize(
                 local_available=r["local_available"],
                 fba_available=r["fba_available"],
                 inbound=r.get("inbound"),
-                cost_cents=parse_money(p["cost"], "CNY").cents,
+                cost_cents=parse_money(p["cost"], currency).cents,
                 lead_days=p["procurement_lead_days"],
                 moq=p["moq"],
                 safety_days=r["safety_days"] if r.get("safety_days") is not None else safety_days,

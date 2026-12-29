@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -15,9 +16,11 @@ from pydantic import TypeAdapter
 
 from jun_commerce.application.purchase_plans import (
     Execution,
+    PlanConflictError,
     PlanLine,
     PlanNotFoundError,
     SavedPlan,
+    SupplierRecord,
 )
 from jun_commerce.domain.procurement_v2.models import ProcurementV2Result
 from jun_commerce.infrastructure.erp.procurement_snapshot import Product, Snapshot
@@ -25,9 +28,18 @@ from jun_commerce.infrastructure.erp.procurement_snapshot import Product, Snapsh
 from .postgres_store import Row, open_postgres_connection
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
     import psycopg
 
 _PREVIEW: TypeAdapter[ProcurementV2Result] = TypeAdapter(ProcurementV2Result)
+
+
+def _stock_key(item: Product, multiple: bool) -> str:
+    # A single-store export retains the legacy SQL key. Payloads always carry both fields.
+    if not multiple:
+        return item.sku
+    return "@" + json.dumps([item.store_name, item.sku], ensure_ascii=False)
 
 
 def _sample_stock() -> Snapshot:
@@ -36,12 +48,18 @@ def _sample_stock() -> Snapshot:
 
 
 def _snapshot(rows: list[tuple[str, str]]) -> Snapshot:
+    if len({source for source, _ in rows}) != 1:
+        raise ValueError("Mixed stock sources")
     products = [Product.model_validate_json(payload) for _, payload in rows]
     # Only restore omitted evidence on exact matches to the bundled demo.
     # An operator's data and explicit non-approval must survive a reload.
     if all(source == "模拟 ERP" for source, _ in rows):
         legacy = [
-            (p.sku, q) for p in products for q in p.offers if "compliance" not in q.model_fields_set
+            (p.sku, q)
+            for p in products
+            if p.store_name == "default"
+            for q in p.offers
+            if "compliance" not in q.model_fields_set
         ]
         if legacy:
             reference = {
@@ -58,7 +76,54 @@ def _snapshot(rows: list[tuple[str, str]]) -> Snapshot:
             raise ValueError("Invalid stock source")
 
 
-class SQLitePlanStore:
+_SUPPLIER_TABLE = """
+CREATE TABLE IF NOT EXISTS supplier_compliance_overrides (
+ supplier_id TEXT PRIMARY KEY, version BIGINT NOT NULL, payload TEXT NOT NULL
+)
+"""
+
+
+class _SupplierStore:
+    """The outer BEGIN IMMEDIATE or PostgreSQL advisory lock serializes compare and write."""
+
+    if TYPE_CHECKING:
+
+        @property
+        def _db(self) -> sqlite3.Connection | psycopg.Connection[Row]: ...
+
+        def transaction(self) -> AbstractContextManager[None]: ...
+
+    def supplier_overrides(self) -> dict[str, SupplierRecord]:
+        with self.transaction():
+            rows = self._db.execute(
+                "SELECT supplier_id,payload FROM supplier_compliance_overrides"
+            ).fetchall()
+            return {key: SupplierRecord.model_validate_json(payload) for key, payload in rows}
+
+    def update_supplier(self, record: SupplierRecord, expected_version: int) -> None:
+        with self.transaction():
+            current = self.supplier_overrides().get(record.supplier_id)
+            version = current.version if current else 0
+            if version != expected_version or record.version != version + 1:
+                raise PlanConflictError
+            values = (record.supplier_id, record.version, record.model_dump_json())
+            if isinstance(self, SQLitePlanStore):
+                self._db.execute(
+                    """INSERT INTO supplier_compliance_overrides VALUES (?,?,?)
+                    ON CONFLICT(supplier_id) DO UPDATE SET
+                    version=excluded.version,payload=excluded.payload""",
+                    values,
+                )
+            else:
+                self._db.execute(
+                    """INSERT INTO supplier_compliance_overrides VALUES (%s,%s,%s)
+                    ON CONFLICT(supplier_id) DO UPDATE SET
+                    version=excluded.version,payload=excluded.payload""",
+                    values,
+                )
+
+
+class SQLitePlanStore(_SupplierStore):
     def __init__(self, path: str) -> None:
         if path != ":memory:":
             target = Path(path)
@@ -66,14 +131,19 @@ class SQLitePlanStore:
             fd = os.open(target, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
         self._lock = RLock()
-        self._db = sqlite3.connect(path, check_same_thread=False, timeout=10)
+        self._connection = sqlite3.connect(path, check_same_thread=False, timeout=10)
         try:
             self._initialize()
         except BaseException:
             self._db.close()
             raise
 
+    @property
+    def _db(self) -> sqlite3.Connection:
+        return self._connection
+
     def _initialize(self) -> None:
+        self._db.execute(_SUPPLIER_TABLE)
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS procurement_stock (
               sku TEXT PRIMARY KEY,
@@ -126,17 +196,23 @@ class SQLitePlanStore:
             self._write_stock(snapshot)
 
     def _write_stock(self, snapshot: Snapshot) -> None:
+        multiple = len({p.store_name for p in snapshot.products}) > 1
         self._db.executemany(
             "INSERT INTO procurement_stock (sku,source,payload) VALUES (?,?,?)",
-            ((item.sku, snapshot.source, item.model_dump_json()) for item in snapshot.products),
+            (
+                (_stock_key(item, multiple), snapshot.source, item.model_dump_json())
+                for item in snapshot.products
+            ),
         )
 
-    def stock(self) -> Snapshot:
+    def stock(self, *, require_existing: bool = False) -> Snapshot:
         with self.transaction():
             rows = self._db.execute(
                 "SELECT source,payload FROM procurement_stock ORDER BY rowid"
             ).fetchall()
             if not rows:
+                if require_existing:
+                    raise ValueError("Empty inventory")
                 sample = _sample_stock()
                 self._write_stock(sample)
                 return sample
@@ -225,6 +301,7 @@ class SQLitePlanStore:
             " FROM (SELECT approval_id FROM purchase_runs UNION ALL"
             " SELECT approval_id FROM standalone_purchase_executions) AS tickets"
         ).fetchone()
+        assert row is not None
         return int(row[0] or 0)
 
     def read(self, plan_id: str) -> SavedPlan:
@@ -293,12 +370,15 @@ class SQLitePlanStore:
             return _PREVIEW.validate_json(row[0]) if row else None
 
 
-class PostgresPlanStore:
+class PostgresPlanStore(_SupplierStore):
     def __init__(self, database_url: str) -> None:
         self._url = database_url
         self._active: ContextVar[psycopg.Connection[Row] | None] = ContextVar(
             "plan_connection", default=None
         )
+
+        with self.transaction():
+            self._db.execute(_SUPPLIER_TABLE)
 
     @property
     def _db(self) -> psycopg.Connection[Row]:
@@ -334,20 +414,23 @@ class PostgresPlanStore:
             self._write_stock(snapshot)
 
     def _write_stock(self, snapshot: Snapshot) -> None:
+        multiple = len({p.store_name for p in snapshot.products}) > 1
         for index, item in enumerate(snapshot.products):
             self._db.execute(
                 """INSERT INTO procurement_stock(sku,source,payload,sort_order)
                 VALUES (%s,%s,%s::jsonb,%s)""",
-                (item.sku, snapshot.source, item.model_dump_json(), index),
+                (_stock_key(item, multiple), snapshot.source, item.model_dump_json(), index),
             )
 
-    def stock(self) -> Snapshot:
+    def stock(self, *, require_existing: bool = False) -> Snapshot:
         with self.transaction():
             rows = self._db.execute(
                 "SELECT source,payload::text FROM procurement_stock ORDER BY sort_order,sku"
             ).fetchall()
             if rows:
                 return _snapshot([(source, payload) for source, payload in rows])
+            if require_existing:
+                raise ValueError("Empty inventory")
             sample = _sample_stock()
             self._write_stock(sample)
             return sample

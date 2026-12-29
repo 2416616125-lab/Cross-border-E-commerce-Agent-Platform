@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from math import ceil, isfinite
 from threading import BoundedSemaphore
+from typing import cast
 
 from jun_commerce.application.account_service import AccountService
 from jun_commerce.application.ads_operations_service import AdsOperationsService
@@ -25,13 +26,13 @@ from jun_commerce.domain.product_research.models import (
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
 from jun_commerce.domain.shared.accounts import AccountStorageError, AccountType
 from jun_commerce.domain.shared.control_plane import ControlPlane, Role
+from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
 from jun_commerce.domain.supply_chain.models import ReplenishmentDraft
 from jun_commerce.domain.supply_chain.supplier_scoring import (
     SupplierExclusion,
     SupplierSelectionResult,
-    select_supplier,
 )
 from jun_commerce.infrastructure.erp import (
     ERPStubAdapter,
@@ -39,6 +40,7 @@ from jun_commerce.infrastructure.erp import (
     build_erp_adapter,
     validate_erp_base_url,
 )
+from jun_commerce.infrastructure.erp.procurement_snapshot import screen_prices
 from jun_commerce.infrastructure.erp.refund_evidence import ERPRefundEvidenceAdapter
 from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
@@ -135,13 +137,16 @@ class SupplyScenario:
     stock_source: str = "演示案例"
     unverified_inbound: int | None = None
     excluded_suppliers: tuple[SupplierExclusion, ...] = ()
+    store_name: str = "default"
 
-    def screen_suppliers(self) -> SupplierSelectionResult:
+    def screen_suppliers(
+        self, resolve_fx: Callable[[date | None], ExchangeRate | None] | None = None
+    ) -> SupplierSelectionResult:
         catalog = self.service.supplier_catalog
-        return select_supplier(
-            catalog.list_candidates(self.sku) if catalog else (),
-            exclusions=self.excluded_suppliers,
-        )
+        candidates = catalog.list_candidates(self.sku) if catalog else ()
+        mixed = len({q.unit_price.currency for q in candidates}) > 1
+        fx = resolve_fx(date.today()) if mixed and resolve_fx else None
+        return screen_prices(candidates, fx=fx, exclusions=self.excluded_suppliers)
 
 
 @dataclass(frozen=True)
@@ -208,8 +213,19 @@ def runtime_accounts(audience: str, *, disallow_demo_identities: bool = False) -
 DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
 
 
-def build_procurement_v2_service_from_golden(llm: LLMPort | None = None) -> ProcurementV2Service:
+def build_procurement_v2_service_from_golden(
+    llm: LLMPort | None = None, *, blocked: frozenset[str] = frozenset()
+) -> ProcurementV2Service:
     cases = load_procurement_v2_cases()
+    if blocked:
+        for key, scenario in cases.items():
+            facts = tuple(
+                replace(fact, supplier_compliant=False, supplier_id=None, unit_cost=None)
+                if fact.supplier_id in blocked
+                else fact
+                for fact in scenario.port.facts
+            )
+            cases[key] = replace(scenario, port=replace(scenario.port, facts=facts))
     default = cases["budget_insufficient"]
     cases.update(
         constraint_conflict_replan=cases["constraint_conflict"],
@@ -492,3 +508,21 @@ def build_workbench_container(
             _research_settings(runtime.settings), llm
         )
     return runtime
+
+
+def refreshed_purchase_erp(container: AppContainer) -> JunCommerceERPAdapter:
+    """Rotate only a live HTTP workbench. Never promote a demo or read dotenv."""
+    previous = container.erp_client
+    if not previous or previous is not container.supply_chain_service.erp_port:
+        raise ValueError("HTTP ERP unavailable")
+    configured = cast(Callable[..., Settings], Settings)(_env_file=None)
+    validate_workbench_erp_settings(configured)
+    replacement = build_erp_adapter(
+        configured,
+        control_plane=container.control_plane,
+        po_repositories=(container.supply_chain_service.po_repo,),
+    )
+    if not isinstance(replacement, JunCommerceERPAdapter):
+        raise ValueError("ERP mode change requires restart")
+    replacement.restore_state(previous.snapshot_state())
+    return replacement
