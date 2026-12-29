@@ -1,3 +1,5 @@
+from dataclasses import replace
+from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
 import pytest
@@ -197,7 +199,30 @@ def test_runtime_demo_policy_after_startup(account_database, monkeypatch):
             "/api/v1/supply-chain/overview", headers={"Authorization": "Bearer " + bearer}
         )
         assert response.status_code == 401
+
+        def admin_status(bearer):
+            return client.get(
+                "/api/v1/admin/accounts", headers={"Authorization": "Bearer " + bearer}
+            ).status_code
+
+        stub_token, _ = external.login("admin", "admin-changed")
+        assert admin_status(stub_token) == 401
+        assert admin_status(token) == 200
+        with pytest.raises(AuthenticationError):
+            external.authenticate_token(token)
+
+        # Simulate an external credential update which does not revoke any sessions.
+        with external._work.transaction() as tx:
+            changed = replace(admin, password_hash=external._hasher.hash("admin-demo"))
+            external._save(tx, admin, changed, "change_password")
+        assert external.authenticate_token(stub_token).account_id == admin.account_id
+        with pytest.raises(AuthenticationError, match="Default demo password"):
+            accounts.authenticate_token(token)
+        assert admin_status(token) == 401
+        external.change_password(changed, "admin-demo", "admin-changed")
         external.change_password(admin, "admin-changed", "admin-demo")
+        demo_token, _ = external.login("admin", "admin-demo")
+        assert admin_status(demo_token) == 401
         with pytest.raises(AuthenticationError):
             accounts.login("admin", "admin-demo")
         remote.assert_not_called()
@@ -234,8 +259,11 @@ def test_cli_and_default_research_have_no_erp_fallback():
         remote.assert_not_called()
 
 
-@pytest.mark.parametrize("removed", [False, True])
-def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, removed):
+@pytest.mark.parametrize(
+    "scenario",
+    ["simulation", "removed", "sufficient", "budget", "stopped", "expired", "future", "price"],
+)
+def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, scenario):
     monkeypatch.delenv("JUN_COMMERCE_PROCUREMENT_DB", raising=False)
     monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
     monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-changed")
@@ -271,13 +299,31 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
             )
             assert decision.json()["state"] == "approved"
         assert line["po_id"] and not line["erp_po_no"]
-    if removed:
+    today = date.today()
+    if scenario != "simulation":
         plans = plan_service(build_default_container())
         try:
             sample = plans.store.stock()
             item = sample.products[0]
-            remaining = [q for q in item.offers if q.supplier_code != line["selected_supplier_id"]]
+            selected = next(
+                q for q in item.offers if q.supplier_code == line["selected_supplier_id"]
+            )
+            remaining = [q for q in item.offers if q != selected]
             assert len(remaining) == 1
+            if scenario == "sufficient":
+                item.local_available = 10**8
+            elif scenario == "budget":
+                item.budget_cents = 1
+            elif scenario == "stopped":
+                item.cost_cents = item.budget_cents
+            elif scenario == "expired":
+                selected.valid_to = today
+            elif scenario == "future":
+                selected.valid_from = today
+            elif scenario == "price":
+                selected.price_cents += 1
+            if scenario != "removed":
+                remaining.append(selected)
             plans.store.import_stock(
                 sample.model_copy(
                     update={
@@ -296,7 +342,11 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
         token = client.post("/api/v1/auth/login", json=credentials).json()["access_token"]
         client.headers.update({"Authorization": "Bearer " + token})
         catalog = client.get("/api/v1/procurement/catalog").json()
-        assert len(catalog) == int(removed)
+        assert len(catalog) == {"simulation": 0, "removed": 1}.get(scenario, 2)
+        if scenario in ("expired", "future"):
+            clock = Mock()
+            clock.today.return_value = today + timedelta(days=1 if scenario == "expired" else -1)
+            monkeypatch.setattr("jun_commerce.application.purchase_plans.date", clock)
         erp = client.app.state.container.erp_client
         for _ in range(2):
             assert client.post(path, json={}).status_code == 409

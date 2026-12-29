@@ -1,4 +1,5 @@
 import json
+from datetime import date, timedelta
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -158,7 +159,13 @@ def test_workbench_restart_and_read_only_erp(account_database, monkeypatch):
         try:
             hub = sample.products[2]
             assert hub.sku == "HUB-7C"
-            hub = hub.model_copy(update={"offers": hub.offers[:1]})
+            offer = hub.offers[0].model_copy(
+                update={
+                    "valid_from": date.today() - timedelta(days=1),
+                    "valid_to": date.today() + timedelta(days=1),
+                }
+            )
+            hub = hub.model_copy(update={"offers": [offer]})
             plans.store.import_stock(
                 sample.model_copy(update={"source": "ERP 接口", "products": [hub]})
             )
@@ -192,5 +199,8 @@ def test_workbench_restart_and_read_only_erp(account_database, monkeypatch):
             login(client)
             catalog = client.get("/api/v1/procurement/catalog").json()
             assert {row["sku_key"] for row in catalog} == {"MSE-WL-BK"}
+            erp = client.app.state.container.erp_client
+            before = erp.snapshot_state()
             assert client.post(standalone, json={}).json()["erp_po_no"] == receipt
+            assert erp.snapshot_state() == before
             assert calls == READS * 3

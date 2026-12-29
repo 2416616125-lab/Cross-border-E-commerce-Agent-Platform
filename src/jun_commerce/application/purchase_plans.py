@@ -1008,11 +1008,35 @@ class PurchasePlans:
             self.store.save(record)
             return plan
 
-    def _require_supplier(self, sku_key: str, supplier_id: str) -> None:
-        if not any(
-            q.sku_key == sku_key and q.supplier_id == supplier_id for q in self.catalog().quotes
+    def _require_supplier(self, sku_key: str, supplier_id: str) -> Quote:
+        for quote in self.catalog().quotes:
+            if quote.sku_key == sku_key and quote.supplier_id == supplier_id:
+                return quote
+        raise PlanConflictError("Supplier no longer eligible")
+
+    def _validate_standalone_order(self, po: PurchaseOrder) -> None:
+        quote = self._require_supplier(po.sku_key, po.supplier_id)
+        today = date.today()
+        if (
+            (quote.valid_from and quote.valid_from > today)
+            or (quote.valid_to and quote.valid_to < today)
+            or quote.unit_price.currency != po.unit_price.currency
+            or quote.unit_price != po.unit_price
+            or (quote.budget is not None and po.total.cents > quote.budget.cents)
         ):
-            raise PlanConflictError("Supplier no longer eligible")
+            raise PlanConflictError("Purchase terms no longer valid")
+        if source := self._stock_sources.get(po.sku_key):
+            service, _ = source
+            rule = service.rule_repo.get_rule(po.sku_key)
+            # Preview without counting this pending order as incoming stock.
+            quantity = self._additional_limit(po.sku_key, ())
+            if (
+                rule is None
+                or po.total.cents > rule.budget.cents
+                or quantity is None
+                or quantity <= 0
+            ):
+                raise PlanConflictError("Replenishment no longer eligible")
 
     @contextmanager
     def tracking(
@@ -1069,7 +1093,7 @@ class PurchasePlans:
                 if po is None:
                     raise PlanConflictError("Missing purchase order")
                 if po.status is not PurchaseOrderStatus.CONFIRMED:
-                    self._require_supplier(po.sku_key, po.supplier_id)
+                    self._validate_standalone_order(po)
             if (
                 run
                 and not run.po_id

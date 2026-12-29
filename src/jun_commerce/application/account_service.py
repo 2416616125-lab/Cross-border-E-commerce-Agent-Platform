@@ -60,6 +60,16 @@ class AccountService:
     def _default_password(self, account: Account, password: str) -> bool:
         return account.username in self._demo_all and password == f"{account.username}-demo"
 
+    def _assert_identity_eligible(self, account: Account) -> None:
+        if account.username in self._demo_business:
+            raise AuthenticationError("Demo accounts are disabled while HTTP ERP is active")
+        if account.username in self._demo_all and self._hasher.verify(
+            f"{account.username}-demo", account.password_hash
+        ):
+            raise AuthenticationError(
+                "Default demo password is not allowed while HTTP ERP is active"
+            )
+
     def _check_password(
         self, tx: AccountWork, username: str, account: Account | None, password: str
     ) -> AuthenticationError | None:
@@ -69,20 +79,20 @@ class AccountService:
         if seconds := state.retry_after(now):
             return LoginThrottledError(seconds)
         valid = self._hasher.verify(password, account.password_hash if account else self._dummy)
-        if (
-            valid
-            and account
-            and account.is_active
-            and account.username not in self._demo_business
-            and not self._default_password(account, password)
-        ):
-            tx.attempts.clear(key)
-            return None
+        error: AuthenticationError = InvalidCredentialsError()
+        if valid and account and account.is_active:
+            try:
+                self._assert_identity_eligible(account)
+            except AuthenticationError as exc:
+                error = exc
+            else:
+                tx.attempts.clear(key)
+                return None
         failed = state.failed(now)
         tx.attempts.record(key, failed)
         if seconds := failed.retry_after(now):
             return LoginThrottledError(seconds)
-        return InvalidCredentialsError()
+        return error
 
     def login(self, username: str, password: str) -> tuple[str, Account]:
         username = username.strip()
@@ -116,8 +126,9 @@ class AccountService:
         with self._work.transaction(write=False) as tx:
             session = self._session(tx, token)
             account = tx.accounts.get(session.account_id)
-            if not account.is_active or account.username in self._demo_business:
+            if not account.is_active:
                 raise AccountDisabledError
+            self._assert_identity_eligible(account)
             return account
 
     def _current(self, tx: AccountWork, actor: Account, token: str | None) -> Account:

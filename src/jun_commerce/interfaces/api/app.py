@@ -630,7 +630,7 @@ def create_app(
                 configured = get_settings()
                 validate_workbench_erp_settings(configured)
                 accounts = runtime_accounts(
-                    "workbench", disallow_demo_identities=configured.erp_mode == "http"
+                    "workbench-erp" if configured.erp_mode == "http" else "workbench"
                 )
                 if configured.erp_mode == "http":
                     assert_no_active_demo_accounts(configured.required_database())

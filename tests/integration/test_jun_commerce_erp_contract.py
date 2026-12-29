@@ -256,10 +256,12 @@ def test_exact_values() -> None:
         parse_exchange_rate({**payload, "base_currency": "CNY", "quote_currency": "USD"})
 
 
-def pending_order(service: SupplyChainService, key: str = "key") -> PurchaseOrder:
+def pending_order(
+    service: SupplyChainService, key: str = "key", supplier: str = "supplier"
+) -> PurchaseOrder:
     result = service.create_purchase_order(
         sku_key="sku",
-        supplier_id="supplier",
+        supplier_id=supplier,
         qty=1,
         unit_price=Money(100, "CNY"),
         idempotency_key=key,
@@ -336,6 +338,45 @@ def test_local_receipt() -> None:
     assert offline.calls[-1][1].partition("?")[0] == BASE + "/api/v1/suppliers"
     with pytest.raises(PermissionDenied):
         adapter.create_purchase_order(replace(attempted, qty=2, total=Money(200, "CNY")))
+
+
+@pytest.mark.parametrize(
+    ("item", "accepted"),
+    [
+        ({"id": 123, "supplier_code": "OTHER"}, False),
+        ({"id": "123", "code": "OTHER", "supplier_id": " "}, False),
+        ({"id": 123, "supplier_id": 0}, False),
+        ({"id": 999, "supplier_code": "123"}, True),
+        ({"id": 999, "supplier_code": "OTHER", "code": 123}, True),
+        ({"id": "123"}, True),
+        ({"id": 123, "code": None, "supplier_id": "  "}, True),
+    ],
+)
+def test_supplier_identity_namespace(item: dict[str, object], accepted: bool) -> None:
+    service = build_default_container().supply_chain_service
+    po = pending_order(service, supplier="123")
+    service.approve_purchase_order(po.po_id, Role.APPROVER_MANAGER)
+    offline = Offline(response={"items": [item]})
+    adapter = JunCommerceERPAdapter(
+        BASE,
+        "sample",
+        SECRET,
+        transport=offline,
+        control_plane=service.control_plane,
+        po_repositories=(service.po_repo,),
+    )
+    service.erp_port = adapter
+    receipt = service.execute_purchase_order(po.po_id, Role.PLANNER).erp_receipt
+    assert [call[0] for call in offline.calls] == ["POST", "GET"]
+    assert receipt is not None
+    if accepted:
+        assert receipt.status is ERPReceiptStatus.CONFIRMED
+        assert receipt.po_number == "LOCAL-PO-000001"
+    else:
+        assert receipt.status is ERPReceiptStatus.REJECTED
+        assert receipt.message == "Unknown supplier"
+        assert receipt.po_number is None
+        assert adapter.snapshot_state() == (0, {})
 
 
 @pytest.mark.parametrize("items", [[], [{"supplier_id": "other"}]])

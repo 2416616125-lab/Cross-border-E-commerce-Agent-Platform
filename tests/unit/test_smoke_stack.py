@@ -240,6 +240,7 @@ REQUIRED_POSTGRES_FILES = (
     "migrations/001_init_schema.sql",
     "migrations/002_accounts_persistence.sql",
     "migrations/003_unified_persistence.sql",
+    "migrations/004_account_session_audiences.sql",
     "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
 )
 

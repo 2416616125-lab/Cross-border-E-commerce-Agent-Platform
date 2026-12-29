@@ -362,8 +362,13 @@ class JunCommerceERPAdapter:
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                for field in ("supplier_id", "id", "code", "supplier_code"):
-                    value = item.get(field)
+                codes = [
+                    value
+                    for field in ("supplier_code", "supplier_id", "code")
+                    if (value := item.get(field)) is not None
+                    and (not isinstance(value, str) or value.strip())
+                ]
+                for value in codes or [item.get("id")]:
                     if value == supplier_id or (type(value) is int and str(value) == supplier_id):
                         return True
             offset += len(items)

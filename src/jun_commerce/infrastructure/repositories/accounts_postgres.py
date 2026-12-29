@@ -275,6 +275,7 @@ def initialize_accounts(settings: AccountSettings, *, seed: bool = True) -> Secr
                 "001_init_schema.sql",
                 "002_accounts_persistence.sql",
                 "003_unified_persistence.sql",
+                "004_account_session_audiences.sql",
             ):
                 if db.execute(
                     "SELECT 1 FROM schema_migrations WHERE filename=%s", (name,)

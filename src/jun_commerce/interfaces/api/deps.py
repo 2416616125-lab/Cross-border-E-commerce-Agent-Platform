@@ -189,6 +189,10 @@ def runtime_accounts(audience: str, *, disallow_demo_identities: bool = False) -
     except ValueError:
         raise AccountStorageError("Invalid account settings") from None
     url = initialize_accounts(settings, seed=audience != "service")
+    if audience == "workbench" and disallow_demo_identities:
+        audience = "workbench-erp"
+    if audience == "workbench-erp":
+        disallow_demo_identities = True
     demo = golden_accounts() if disallow_demo_identities else ()
     return AccountService(
         PostgresAccountWork(url, audience),
