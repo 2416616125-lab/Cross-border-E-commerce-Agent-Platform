@@ -260,9 +260,9 @@ def test_cli_and_default_research_have_no_erp_fallback():
 
 
 @pytest.mark.parametrize(
-    ("stage", "scenario"),
+    ("stage", "scenario", "budget_cents"),
     [
-        (stage, scenario)
+        (stage, scenario, None)
         for stage in ("draft", "order")
         for scenario in (
             "removed",
@@ -275,9 +275,24 @@ def test_cli_and_default_research_have_no_erp_fallback():
             "price",
         )
     ]
-    + [("order", scenario) for scenario in ("simulation", "other_order", "stopped")],
+    + [("order", scenario, None) for scenario in ("simulation", "other_order", "stopped")]
+    + [
+        (stage, scenario, budget)
+        for stage in ("draft", "order")
+        for scenario, budget in (
+            ("over_budget", 638399),
+            ("over_budget", 638400),
+            ("over_budget", 650000),
+            ("over_budget", 657439),
+            ("within_budget", 657440),
+            ("within_budget", 1000000),
+            ("cargo_over_budget", 660000),
+        )
+    ],
 )
-def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, stage, scenario):
+def test_standalone_resume_rechecks_http_catalog(
+    account_database, monkeypatch, stage, scenario, budget_cents
+):
     monkeypatch.delenv("JUN_COMMERCE_PROCUREMENT_DB", raising=False)
     monkeypatch.setenv("SEED_DEMO_ACCOUNTS", "false")
     monkeypatch.setenv("ADMIN_INITIAL_PASSWORD", "admin-changed")
@@ -333,7 +348,15 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
             )
             remaining = [q for q in item.offers if q != selected]
             assert len(remaining) == 1
-            if scenario == "sufficient":
+            if budget_cents is not None:
+                assert item.sku == "MSE-WL-BK" and selected.supplier_code == "ERP-01B"
+                assert item.cost_cents * line["suggested_qty"] == 638400
+                assert selected.price_cents * line["suggested_qty"] == 657440
+                item.budget_cents = budget_cents
+                if scenario == "cargo_over_budget":
+                    # Only the refreshed cargo value exceeds the budget (672000 cents).
+                    item.cost_cents = 2400
+            elif scenario == "sufficient":
                 item.local_available = 10**8
             elif scenario == "reduced":
                 item.local_available += 200
@@ -392,11 +415,54 @@ def test_standalone_resume_rechecks_http_catalog(account_database, monkeypatch, 
         erp = client.app.state.container.erp_client
         service = client.app.state.container.supply_chain_service
         ledger = service.control_plane.ledger
+        if scenario == "within_budget":
+            if stage == "draft":
+                response = client.post(path, json={})
+                assert response.status_code == 200
+                line = response.json()
+                assert line["po_id"] and not line["erp_po_no"]
+                decision = client.post(
+                    f"/api/v1/approvals/{line['approval_id']}/decide", json={"decision": "approve"}
+                )
+                assert decision.json()["state"] == "approved"
+            remote.assert_not_called()
+            remote.side_effect = [
+                (200, '{"data":{"access_token":"test-token","expires_in":3600}}'),
+                (200, '{"items":[{"supplier_id":"ERP-01B"}]}'),
+            ]
+            for _ in range(2):
+                response = client.post(path, json={})
+                assert response.status_code == 200
+                assert response.json()["po_id"] == line["po_id"]
+                assert response.json()["erp_po_no"] == "LOCAL-PO-000001"
+                sequence, orders = erp.snapshot_state()
+                assert sequence == len(orders) == 1
+                assert remote.call_count == 2
+            return
+        if budget_cents is not None:
+            plans = plan_service(build_default_container())
+            try:
+                before = plans.store.standalone_executions()
+                (saved,) = before
+                assert saved.approval.state == "approved"
+                assert saved.run.po_id == line["po_id"]
+                reservations = plans.open_purchases()
+            finally:
+                plans.store.close()
+            ledger_before = list(ledger.query())
         approvals = [row.approval_id for row in ledger.query() if row.approval_id]
         for _ in range(2):
             assert client.post(path, json={}).status_code == 409
             assert erp.snapshot_state() == (0, {})
             remote.assert_not_called()
+            if budget_cents is not None:
+                assert list(ledger.query()) == ledger_before
+                plans = plan_service(build_default_container())
+                try:
+                    assert plans.store.standalone_executions() == before
+                    assert plans.open_purchases() == reservations
+                finally:
+                    plans.store.close()
             if stage == "draft":
                 assert [row.approval_id for row in ledger.query() if row.approval_id] == approvals
                 checkpoint = service.get_checkpoint(line["run_id"])

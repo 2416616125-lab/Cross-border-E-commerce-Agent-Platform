@@ -1021,7 +1021,8 @@ class PurchasePlans:
         supplier_id: str | None,
         qty: int,
         unit_price: Money | None,
-        total: Money | None,
+        draft_total: Money | None = None,
+        po_total: Money | None = None,
         exclude_po_id: str | None,
         exact_qty: bool,
     ) -> None:
@@ -1041,20 +1042,25 @@ class PurchasePlans:
             )
         ):
             raise PlanConflictError("Purchase terms no longer valid")
-        effective_total = (
-            total
-            if total is not None
-            else Money(quote.unit_price.cents * qty, quote.unit_price.currency)
-        )
-        if quote.budget is not None and effective_total.cents > quote.budget.cents:
-            raise PlanConflictError("Purchase terms no longer valid")
         source = self._stock_sources.get(sku_key)
         if not source:
             raise PlanConflictError("Missing replenishment source")
         service, _ = source
         rule = service.rule_repo.get_rule(sku_key)
-        if rule is None or effective_total.cents > rule.budget.cents:
+        if rule is None:
             raise PlanConflictError("Replenishment no longer eligible")
+        quoted_total = Money(quote.unit_price.cents * qty, quote.unit_price.currency)
+        cargo_total = Money(rule.unit_cost.cents * qty, rule.unit_cost.currency)
+        for amount in (quoted_total, cargo_total, draft_total, po_total):
+            if amount is None:
+                continue
+            for budget in (rule.budget, quote.budget):
+                if budget is not None and (
+                    amount.currency != budget.currency or amount.cents > budget.cents
+                ):
+                    raise PlanConflictError("Replenishment budget exceeded")
+        if po_total is not None and po_total != quoted_total:
+            raise PlanConflictError("Purchase terms no longer valid")
         others = self._open_purchases().get(sku_key, ())
         if exclude_po_id is not None:
             others = [order for order in others if order.po_id != exclude_po_id]
@@ -1127,7 +1133,7 @@ class PurchasePlans:
                         supplier_id=po.supplier_id,
                         qty=po.qty,
                         unit_price=po.unit_price,
-                        total=po.total,
+                        po_total=po.total,
                         exclude_po_id=po.po_id,
                         exact_qty=from_draft,
                     )
@@ -1152,7 +1158,7 @@ class PurchasePlans:
                         supplier_id=run.selected_supplier_id,
                         qty=run.suggested_qty,
                         unit_price=run.supplier_unit_price,
-                        total=run.draft_amount,
+                        draft_total=run.draft_amount,
                         exclude_po_id=None,
                         exact_qty=True,
                     )
