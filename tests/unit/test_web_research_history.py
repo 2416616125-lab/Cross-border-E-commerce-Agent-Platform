@@ -1206,19 +1206,32 @@ def test_archive_rejects_failure_despite_completed_status(tmp_path, path, failur
         ({"status": "running"}, "未完成"),
         ({"status": "failed"}, "部分数据缺失"),
         ({"error": "synthetic-error"}, "部分数据缺失"),
+        ({"data": None, "error": None, "partial_failure": False}, "未完成"),
+        ({"data": None}, "未完成"),
+        ({"data": {}}, "未完成"),
+        ({"error": None}, "未完成"),
+        ({"partial_failure": False}, "未完成"),
+        ({"data": {"unknown_key": "x"}}, "未完成"),
         ({"data": {"avg_rating": "4.5"}}, "调研完成"),
     ],
 )
-def test_fallback_only_stage_status(tmp_path, as_json, stage, expected):
+@pytest.mark.parametrize("path", ["task", "direct"])
+def test_fallback_only_stage_status(tmp_path, as_json, stage, expected, path):
     archive = ResearchHistory(tmp_path, "owner")
     item = _snapshot(1)
     report = {"stage_results": {"competitor": stage}}
     terminal = {"report_markdown": json.dumps(report)} if as_json else {"report": report}
     item.events = ({"event": "complete", "data": terminal},)
-    assert _replay(archive, item).status == expected
+    if path == "task":
+        assert _replay(archive, item).status == expected
+    elif expected == "调研完成":
+        archive.save(item, "完整调研", "调研完成")
+    else:
+        with pytest.raises(SessionOnlyError):
+            archive.save(item, "完整调研", "调研完成")
     with archive._connect() as db:
-        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (
-            int(expected == "调研完成"),
+        assert db.execute("SELECT status FROM research_v1").fetchall() == (
+            [("调研完成",)] if expected == "调研完成" else []
         )
 
 
@@ -1342,10 +1355,54 @@ def test_pipeline_without_completed_stage_or_stop_reason(tmp_path, state, fallba
         assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (0,)
 
 
+@pytest.mark.parametrize("path", ["finish", "direct"])
+@pytest.mark.parametrize("status", ["running", "skipped", None, "completed"])
+def test_estimate_explicit_status_controls_archive(tmp_path, path, status):
+    archive = ResearchHistory(tmp_path, "owner")
+    task = view_research._Task(
+        "售价 10 · 采购成本 5",
+        False,
+        inputs={"selling_price": "10", "cost_price": "5"},
+        estimate={"status": status, "data": {"profit_margin_pct": "20.50"}},
+    )
+    completed = status == "completed"
+    if path == "finish":
+        task.finish(archive)
+        assert not task.storage_error and not task.error
+        assert task.status == ("已测算" if completed else "未完成")
+    elif completed:
+        archive.save(task.snapshot(), task.kind, "已测算")
+    else:
+        with pytest.raises(SessionOnlyError):
+            archive.save(task.snapshot(), task.kind, "已测算")
+    with archive._connect() as db:
+        assert db.execute("SELECT status FROM research_v1").fetchall() == (
+            [("已测算",)] if completed else []
+        )
+
+
+def test_running_tool_takes_precedence_over_partial_failure():
+    chat = view_research.ProductResearchChatResponse(
+        intent="market_overview",
+        keyword=_MOUSE,
+        mode="single_tool",
+        answer="",
+        pipeline_stages=[],
+        report_markdown="",
+        early_stop_reason=None,
+        tool_result={"status": "running", "partial_failure": True},
+    )
+    assert research_history.evaluate_terminal_status("", None, chat, False, [], {}, None) == (
+        "未完成",
+        False,
+    )
+
+
 @pytest.mark.parametrize(
     ("estimate", "expected"),
     [
         ({"data": {}}, ("需补充信息", False)),
+        ({"status": "failed", "data": {"profit_margin_pct": "20.50"}}, ("需补充信息", False)),
         ({"data": {"failed": True}}, ("需补充信息", False)),
         ({"data": {"profit_margin": "0.3"}, "partial_failure": True}, ("需补充信息", False)),
         ({"data": {"profit_margin": "0.3"}}, ("已测算", True)),

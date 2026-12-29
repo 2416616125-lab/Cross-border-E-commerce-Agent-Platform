@@ -735,9 +735,15 @@ def resolve_pipeline_stages(
         existing = seen.get(name)
         if existing is None:
             row = {**detail, "stage": name}
-            # An empty placeholder supplies no evidence that the stage ran.
-            if detail:
-                row.setdefault("status", "failed" if row.get("error") else "completed")
+            if "status" not in row:
+                if stage_has_failure(row):
+                    row["status"] = "failed"
+                elif (
+                    name in _STAGES
+                    and isinstance(raw_data := row.get("data"), dict)
+                    and _metrics(raw_data, name, row.get("source"))
+                ):
+                    row["status"] = "completed"
             rows.append(row)
             continue
         if "status" in detail and detail["status"] != existing.get("status"):
@@ -816,12 +822,23 @@ def evaluate_terminal_status(
     if error or (pipeline and complete.get("error")):
         return "未完成", False
     if estimate is not None:
+        if "status" in estimate:
+            if estimate.get("status") == "failed":
+                return "需补充信息", False
+            if estimate.get("status") != "completed":
+                return "未完成", False
         data = estimate.get("data")
         if stage_has_failure(estimate) or not isinstance(data, Mapping) or not data:
             return "需补充信息", False
         return "已测算", True
     if not pipeline:
         if chat is None:
+            return "未完成", False
+        if (
+            chat.tool_result
+            and "status" in chat.tool_result
+            and not stage_is_terminal(chat.tool_result)
+        ):
             return "未完成", False
         if chat.intent == "qna":
             return "问答已完成", False
