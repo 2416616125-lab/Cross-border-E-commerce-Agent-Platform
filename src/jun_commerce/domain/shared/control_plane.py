@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
+from threading import Lock, local
 from typing import Protocol, TypeVar
+from uuid import uuid4
 
 from .fx import ExchangeRate, USDToCNYConverter
 from .money import CurrencyMismatchError, Money
@@ -66,14 +69,6 @@ T = TypeVar("T")
 class StateLock(Protocol):
     def __enter__(self) -> object: ...
     def __exit__(self, *args: object) -> None: ...
-
-
-class _NoOpLock:
-    def __enter__(self) -> None:
-        pass
-
-    def __exit__(self, *args: object) -> None:
-        pass
 
 
 class ExecutionOutcome(str, Enum):  # noqa: UP042
@@ -207,6 +202,7 @@ class ApprovalRequest:
     approval_id: str
     intent_id: str
     required_approvers: tuple[str, ...]
+    action_type: ActionType | None = field(default=None, kw_only=True)
     state: ApprovalState = field(default=ApprovalState.DRAFT, init=False)
     approved_by: tuple[str, ...] = field(default=(), init=False)
     rejected_by: str | None = field(default=None, init=False)
@@ -476,18 +472,27 @@ _APPROVERS = {
 }
 
 
-def approver_name(role: Role) -> str:
+def approver_name(role: Role, action_type: ActionType | None = None) -> str:
+    if role == Role.APPROVER_MANAGER and action_type == ActionType.AD_ADJUSTMENT:
+        return "运营经理"
     if role not in _APPROVERS:
         raise PermissionDenied("No assigned approver")
     return _APPROVERS[role]
 
 
-def _approval_chain(outcome: PolicyOutcome) -> tuple[str, ...]:
+def _chain_approver(role: Role, chain: tuple[str, ...]) -> str:
+    manager = approver_name(Role.APPROVER_MANAGER, ActionType.AD_ADJUSTMENT)
+    return approver_name(role, ActionType.AD_ADJUSTMENT if manager in chain else None)
+
+
+def _approval_chain(
+    outcome: PolicyOutcome, action_type: ActionType | None = None
+) -> tuple[str, ...]:
     chain: tuple[str, ...] = ()
     if outcome == PolicyOutcome.APPROVAL:
-        chain = ("采购经理",)
+        chain = (approver_name(Role.APPROVER_MANAGER, action_type),)
     elif outcome == PolicyOutcome.MULTI_APPROVAL:
-        chain = ("采购经理", "财务", "负责人")
+        chain = (approver_name(Role.APPROVER_MANAGER, action_type), "财务", "负责人")
     return chain
 
 
@@ -500,17 +505,19 @@ def _assess(
 ) -> PolicyReplayResult:
     RBACGuard.require(intent.actor_role, "read" if intent.action_type == ActionType.READ else "run")
     outcome = _decide(intent, risk, mode or policy.autonomy_level)
-    chain = _approval_chain(outcome)
+    chain = _approval_chain(outcome, intent.action_type)
     return PolicyReplayResult(policy.version, risk, outcome, chain)
 
 
 class ControlPlane:
     __slots__ = (
         "_approvals",
+        "_task_approvals",
         "_clock",
         "ledger",
         "_policies",
-        "_state_lock",
+        "_mutex",
+        "_local",
         "_active",
         "_autonomy_override",
     )
@@ -522,12 +529,14 @@ class ControlPlane:
         clock: Callable[[], datetime] | None = None,
         state_lock: StateLock | None = None,
     ) -> None:
-        self._state_lock: StateLock = state_lock if state_lock is not None else _NoOpLock()
+        self._mutex = state_lock if state_lock is not None else Lock()
+        self._local = local()
         self._active: dict[str, object] = {}
         self._policies = registry
         self._autonomy_override: AutonomyLevel | None = None
         self.ledger = ledger if ledger is not None else ActionLedger()
         self._approvals: dict[str, ApprovalRequest] = {}
+        self._task_approvals: set[str] = set()
         self._clock = clock if clock is not None else lambda: datetime.now(UTC)
 
     @property
@@ -547,7 +556,7 @@ class ControlPlane:
         RBACGuard.require(actor_role, "configure_policy")
         if not isinstance(level, AutonomyLevel):
             raise TypeError("expected AutonomyLevel")
-        with self._state_lock:
+        with self._state_lock():
             self._autonomy_override = level
         return level
 
@@ -555,7 +564,7 @@ class ControlPlane:
         self, policy: PolicyVersion, *, actor_role: Role, activate: bool = False
     ) -> PolicyVersion:
         RBACGuard.require(actor_role, "configure_policy")
-        with self._state_lock:
+        with self._state_lock():
             self._policies.register(policy)
             if activate:
                 self._policies.activate(policy.version)
@@ -563,7 +572,7 @@ class ControlPlane:
 
     def rollback_policy(self, version: str, *, actor_role: Role) -> PolicyVersion:
         RBACGuard.require(actor_role, "configure_policy")
-        with self._state_lock:
+        with self._state_lock():
             self._policies.rollback(version)
             return self._policies.active
 
@@ -580,7 +589,7 @@ class ControlPlane:
         )
 
     def get_approval(self, approval_id: str) -> ApprovalSnapshot:
-        with self._state_lock:
+        with self._state_lock():
             request = self._approvals[approval_id]
             return ApprovalSnapshot(
                 request.approval_id,
@@ -594,7 +603,7 @@ class ControlPlane:
             )
 
     def _purchase_rollback(self) -> Callable[[], None]:
-        with self._state_lock:
+        with self._state_lock():
             requests = deepcopy(
                 self._approvals,
                 {
@@ -607,7 +616,7 @@ class ControlPlane:
             sequence = self.ledger.next_sequence
 
         def rollback() -> None:
-            with self._state_lock:
+            with self._state_lock():
                 # Denied attempts are audit evidence even when the business action aborts.
                 retained = [
                     r
@@ -662,7 +671,7 @@ class ControlPlane:
             or restored.reason != approval.reason
         ):
             raise InvalidStateTransitionError("Incomplete purchase approval snapshot")
-        with self._state_lock:
+        with self._state_lock():
             previous = self._approvals.get(approval.approval_id)
             if previous is None:
                 self.ledger.append(record)
@@ -687,15 +696,168 @@ class ControlPlane:
                     return
             self._approvals[approval.approval_id] = restored
 
+    @contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        # An injected lock may be non-reentrant. Only its owning thread may nest.
+        if getattr(self._local, "locked", False):
+            yield
+            return
+        with self._mutex:
+            self._local.locked = True
+            try:
+                yield
+            finally:
+                self._local.locked = False
+
+    @contextmanager
+    def _ad_task_transition(self) -> Iterator[None]:
+        with self._state_lock():
+            # Keep unrelated requests by identity, including in-flight purchase executions.
+            approvals = {
+                key: deepcopy(request) if key in self._task_approvals else request
+                for key, request in self._approvals.items()
+            }
+            bound = self._task_approvals.copy()
+            records = self.ledger._records.copy()
+            sequence = self.ledger.next_sequence
+            try:
+                yield
+            except BaseException:
+                # A policy denial ends advance before append and remains audit evidence.
+                denied = [
+                    row
+                    for row in self.ledger._records[len(records) :]
+                    if row.outcome is PolicyOutcome.DENY
+                ]
+                self._approvals = approvals
+                self._task_approvals = bound
+                self.ledger._records = records
+                self.ledger.next_sequence = sequence
+                for row in denied:
+                    self.ledger.append(row)
+                raise
+
+    def _evaluate_ad_task(
+        self, intent: ActionIntent, fx: ExchangeRate | None
+    ) -> tuple[ControlPlaneDecision, datetime]:
+        if intent.action_type != ActionType.AD_ADJUSTMENT:
+            raise PermissionDenied("Not an ad approval")
+        # Bind before generic routes can observe the newly created approval.
+        with self._state_lock():
+            timestamp = _aware(self._clock())
+            decision = self.evaluate(intent, fx=fx, now=timestamp)
+            if decision.approval_id is not None:
+                self._task_approvals.add(decision.approval_id)
+            return decision, timestamp
+
+    def _require_unbound(self, approval_id: str) -> None:
+        if approval_id in self._task_approvals:
+            raise PermissionDenied("Use the authorized ad task workflow")
+
+    def _sync_ad_approval(
+        self,
+        snapshot: ApprovalSnapshot,
+        risk: RiskLevel,
+        *,
+        policy: str,
+        outcome: PolicyOutcome | None,
+        idempotency_key: str,
+        object_ref: str,
+        created_at: datetime | None,
+        legacy: bool,
+    ) -> None:
+        """Rebuild only from a persisted task, never from client-supplied approval fields."""
+        expected = (
+            PolicyOutcome.MULTI_APPROVAL if risk == RiskLevel.HIGH else PolicyOutcome.APPROVAL
+        )
+        chain = _approval_chain(expected, ActionType.AD_ADJUSTMENT)
+        key = snapshot.approval_id
+        if legacy and snapshot.required_approvers == _approval_chain(expected):
+            chain = snapshot.required_approvers
+        if (
+            not key
+            or not (key == snapshot.intent_id if legacy else key.startswith("ad-"))
+            or snapshot.required_approvers != chain
+            or (outcome is not None and outcome != expected)
+        ):
+            raise PermissionDenied("Invalid ad approval")
+        with self._state_lock():
+            request = self._approvals.get(key)
+            if request is None:
+                request = ApprovalRequest(
+                    key, snapshot.intent_id, chain, action_type=ActionType.AD_ADJUSTMENT
+                )
+                request.submit()
+                for name in snapshot.approved_by:
+                    request.approve(name)
+            if (
+                request.action_type != ActionType.AD_ADJUSTMENT
+                or request.intent_id != snapshot.intent_id
+                or request.state != snapshot.state
+                or request.approved_by != snapshot.approved_by
+                or request.required_approvers != chain
+            ):
+                raise PermissionDenied("Ad approval mismatch")
+            matches = [
+                row
+                for row in self.ledger.query(action_type=ActionType.AD_ADJUSTMENT)
+                if row.approval_id == key
+            ]
+            if not matches:
+                self.ledger.append(
+                    ActionLedgerRecord(
+                        f"record-{self.ledger.next_sequence}",
+                        ActionType.AD_ADJUSTMENT,
+                        object_ref,
+                        risk,
+                        expected,
+                        key,
+                        idempotency_key,
+                        policy,
+                        created_at,
+                    )
+                )
+            elif len(matches) != 1 or (
+                matches[0].object_ref != object_ref
+                or matches[0].risk_level != risk
+                or matches[0].outcome != expected
+                or matches[0].idempotency_key != idempotency_key
+                or matches[0].policy_version != policy
+            ):
+                raise PermissionDenied("Ad ledger mismatch")
+            self._approvals[key] = request
+            self._task_approvals.add(key)
+
+    def _record_ad_execution(self, approval_id: str) -> None:
+        with self._state_lock():
+            if (
+                self._approvals[approval_id].action_type != ActionType.AD_ADJUSTMENT
+                or self.autonomy_level == AutonomyLevel.ASSISTED
+            ):
+                raise PermissionDenied("Manual ad execution unavailable")
+            self._approvals[approval_id].mark_executed()
+
     def approve_request(self, approval_id: str, actor_role: Role) -> None:
-        with self._state_lock:
-            RBACGuard.require(actor_role, "approve")
-            self._approvals[approval_id].approve(_APPROVERS[actor_role])
+        with self._state_lock():
+            self._require_unbound(approval_id)
+            self.approve(approval_id, actor_role)
 
     def reject_request(self, approval_id: str, actor_role: Role, reason: str = "") -> None:
-        with self._state_lock:
+        with self._state_lock():
+            self._require_unbound(approval_id)
+            self.reject(approval_id, actor_role, reason)
+
+    def approve(self, approval_id: str, actor_role: Role) -> None:
+        with self._state_lock():
+            RBACGuard.require(actor_role, "approve")
+            request = self._approvals[approval_id]
+            request.approve(_chain_approver(actor_role, request.required_approvers))
+
+    def reject(self, approval_id: str, actor_role: Role, reason: str = "") -> None:
+        with self._state_lock():
             RBACGuard.require(actor_role, "reject")
-            self._approvals[approval_id].reject(_APPROVERS[actor_role], reason)
+            request = self._approvals[approval_id]
+            request.reject(_chain_approver(actor_role, request.required_approvers), reason)
 
     def _require_approved_execution(self, actor_role: Role) -> None:
         RBACGuard.require(actor_role, "resume")
@@ -703,7 +865,8 @@ class ControlPlane:
             raise PermissionDenied("Assisted mode blocks approved execution")
 
     def execute_approved(self, approval_id: str, actor_role: Role) -> None:
-        with self._state_lock:
+        with self._state_lock():
+            self._require_unbound(approval_id)
             self._require_approved_execution(actor_role)
             self._approvals[approval_id].mark_executed()
 
@@ -718,7 +881,8 @@ class ControlPlane:
         """An uncertain execution can only resume with its original non-null key."""
         # A live runner is exclusive even when a previous attempt left a retryable claim.
         token = object()
-        with self._state_lock:
+        with self._state_lock():
+            self._require_unbound(approval_id)
             self._require_approved_execution(actor_role)
             request = self._approvals[approval_id]
             if self._active.setdefault(approval_id, token) is not token:
@@ -730,7 +894,7 @@ class ControlPlane:
                 raise
         try:
             outcome, payload = runner()
-            with self._state_lock:
+            with self._state_lock():
                 if outcome is ExecutionOutcome.CONFIRMED:
                     request._finish_execution()
                 elif (
@@ -740,7 +904,7 @@ class ControlPlane:
                     request._release_execution_lock()
             return payload
         finally:
-            with self._state_lock:
+            with self._state_lock():
                 self._active.pop(approval_id)
 
     def replay(
@@ -762,6 +926,12 @@ class ControlPlane:
         *,
         fx: ExchangeRate | None = None,
         now: datetime | None = None,
+    ) -> ControlPlaneDecision:
+        with self._state_lock():
+            return self._evaluate_locked(intent, fx, now)
+
+    def _evaluate_locked(
+        self, intent: ActionIntent, fx: ExchangeRate | None, now: datetime | None
     ) -> ControlPlaneDecision:
         policy, mode = self.policy_snapshot()
         risk = policy.assess_risk(intent.amount, fx)
@@ -792,8 +962,14 @@ class ControlPlane:
         chain = result.required_approvers
         approval_id = None
         if chain:
-            approval_id = f"approval-{seq}"
-            request = ApprovalRequest(approval_id, intent.intent_id, chain)
+            approval_id = (
+                f"ad-{uuid4().hex}"
+                if intent.action_type == ActionType.AD_ADJUSTMENT
+                else f"approval-{seq}"
+            )
+            request = ApprovalRequest(
+                approval_id, intent.intent_id, chain, action_type=intent.action_type
+            )
             request.submit()
             self._approvals[approval_id] = request
         record(outcome, approval_id)

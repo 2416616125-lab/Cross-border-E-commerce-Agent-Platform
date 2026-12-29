@@ -1,7 +1,7 @@
 """Compare like-for-like advertising groups and prepare evidence for human decisions."""
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -26,7 +26,7 @@ from jun_commerce.domain.ads_operations import (
 )
 from jun_commerce.domain.shared import safe_ratio
 
-from .reporting import Period, Row, Shop, Traffic, calculate, difference, totals_by_sku
+from .reporting import Period, ProductPlan, Row, Shop, Traffic, calculate, difference, totals_by_sku
 
 _REVIEW = TypeAdapter(SearchTermReviewItem)
 
@@ -126,6 +126,18 @@ def _audit(
     )
 
 
+LiveInventory = Callable[[str], ProductPlan | None] | Mapping[str, ProductPlan] | None
+
+
+def inventory_horizon(plan: ProductPlan, as_of: date) -> tuple[Decimal | None, int | None, int]:
+    """Keep observed dates separate from the conservative risk scenario."""
+    cover = Decimal(plan.inventory) / plan.daily_units if plan.daily_units else None
+    eta = (plan.eta - as_of).days if plan.eta and plan.incoming else None
+    # Without confirmed replenishment, stress-test a delay beyond current cover.
+    risk_eta = eta if eta is not None and eta >= 0 else int(cover or 0) + 1
+    return cover, eta, risk_eta
+
+
 def _guardrails(
     shop: Shop,
     product: Row,
@@ -134,6 +146,7 @@ def _guardrails(
     metrics: FunnelMetrics,
     allocated: int,
     finance: bool,
+    live_inventory: LiveInventory = None,
 ) -> Row:
     matched = bool(product and product["ad"] == allocated)
     margin = None
@@ -155,30 +168,37 @@ def _guardrails(
             result.update(
                 margin=estimate.breakeven_acos_display, cap=estimate.estimated_budget_cap.cents
             )
-    plan = data.plans.get(sku)
+    live = (
+        live_inventory(sku)
+        if callable(live_inventory)
+        else (live_inventory.get(sku) if live_inventory is not None else None)
+    )
+    plan = live or data.plans.get(sku)
+    if not plan:
+        result["stock_note"] = "暂无采购计划与实时库存数据，仅支持止损/降预算安全降级建议。"
     if plan:
-        cover = Decimal(plan.inventory) / plan.daily_units if plan.daily_units else None
-        eta = (plan.eta - shop.as_of).days if plan.eta and plan.incoming else None
-        if cover is not None and eta is not None and eta >= 0:
+        cover, eta, risk_eta = inventory_horizon(plan, shop.as_of)
+        if live or (cover is not None and eta is not None and eta >= 0):
             card = build_inventory_ads_decision_card(
                 sku=sku,
                 store_id=shop.store_id,
                 available_inventory=plan.inventory,
-                cover_days=cover,
-                restock_eta_days=eta,
+                cover_days=cover or Decimal(0),
+                restock_eta_days=risk_eta,
                 metrics=metrics,
             )
             result["stock"] = dict(
-                cover=f"{cover:.1f}",
+                source="supply_chain_live" if live else "static_plan",
+                cover=f"{cover:.1f}" if cover is not None else None,
                 eta=eta,
                 risk=card.stockout_risk.value,
                 warning=card.risk_warning,
                 available=plan.inventory,
                 incoming=plan.incoming,
-                eta_date=str(plan.eta),
+                eta_date=str(plan.eta) if plan.eta else None,
                 options=[o.action_name for o in card.options],
             )
-        else:
+        if not result["stock"] or cover is None or eta is None or eta < 0:
             stock = f"可售 {plan.inventory} 件" if plan.inventory else "无可售库存"
             if cover is not None and plan.inventory:
                 stock += f"，可售约 {cover:.1f} 天"
@@ -249,7 +269,13 @@ def _details(
 
 
 def ad_report(
-    shop: Shop, scope: AdScope, *, finance: bool, group: str = "campaign", details: bool = True
+    shop: Shop,
+    scope: AdScope,
+    *,
+    finance: bool,
+    group: str = "campaign",
+    details: bool = True,
+    live_inventory: LiveInventory = None,
 ) -> Row:
     data = shop.ads
     if data is None:
@@ -315,7 +341,9 @@ def ad_report(
             campaigns=sorted({v.campaign_id for v in facts}),
         )
         row.update(
-            _guardrails(shop, products.get(sku, {}), sku, data, metrics, spend[sku], finance)
+            _guardrails(
+                shop, products.get(sku, {}), sku, data, metrics, spend[sku], finance, live_inventory
+            )
         )
         row["ready"] = bool(
             row["mature"] and not row["low"] and not alerts and not blocked and shop.covered(period)

@@ -1,3 +1,4 @@
+from .ad_traffic import ERPAdTrafficRepository
 from .jun_commerce_erp import (
     ERP_ENDPOINTS,
     ERPAdapterError,
@@ -11,6 +12,7 @@ from .stub import ERPStubAdapter
 
 __all__ = [
     "ERP_ENDPOINTS",
+    "ERPAdTrafficRepository",
     "ERPAdapterError",
     "ERPStubAdapter",
     "JunCommerceERPAdapter",

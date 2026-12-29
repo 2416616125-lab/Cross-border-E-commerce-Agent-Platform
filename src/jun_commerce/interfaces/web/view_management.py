@@ -40,6 +40,45 @@ def _compare(current: int | None, previous: int | None) -> str:
     return f"较上期 {change:+.2f}%"
 
 
+def _portfolio(summary: Row) -> None:
+    st.subheader("全业务域汇总")
+    st.caption("按授权店铺列示。销售和广告按所选期间统计，任务与供应链显示当前状态。")
+    for item in summary["stores"]:
+        with st.expander(item["name"] + " · " + item["currency"]):
+            if item["status"] == "outside_coverage":
+                st.caption("所选期间超出数据覆盖范围")
+            else:
+                st.text(
+                    f"净销售 {amount(item['net'])}　贡献利润 {amount(item['profit'])}　"
+                    f"未清差异 {item['unresolved_count']} 笔"
+                )
+                for group in item["ads"]:
+                    st.text(
+                        f"{group['currency']} · {group['window']} 天　"
+                        f"花费 {amount(group['spend'])}　"
+                        f"归因销售 {amount(group['sales'])}　ACOS {group['acos'] or '—'}　"
+                        f"ROAS {group['roas'] or '—'}"
+                    )
+                if item["blocked_ads"]:
+                    st.caption(
+                        f"有 {item['blocked_ads']} 条广告记录缺少有效币种或归因窗口，未纳入统计。"
+                    )
+            st.text(
+                f"广告待审批 {item['pending_approvals']} 项　待复盘 {item['pending_reviews']} 项"
+            )
+            stock = item["supply_chain"]
+            st.text(
+                f"活跃草稿 {stock['active_drafts']} 份　待审批采购单 {stock['pending_pos']} 份　"
+                f"高断货风险 SKU {stock['high_risk_skus']} 个"
+            )
+    for key, label in (("research", "选品调研"), ("service", "客服合规")):
+        data = summary[key]
+        if data.get("status") == "not_connected":
+            st.caption(label + " · 数据源未接入")
+        else:
+            st.write(label, data)
+
+
 def _indicators(report: Row, query: Row) -> None:
     current = report["total"]
     if not current:
@@ -301,7 +340,9 @@ def _product(report: Row, data: Row, query: Row, window: int) -> None:
             st.text(
                 f"非品牌词花费 {amount(nonbrand['spend'])}，广告费率 {nonbrand['acos'] or '—'}。"
             )
-        if row["stock"]:
+        if row.get("stock_note"):
+            st.text(row["stock_note"])
+        elif row["stock"]:
             stock = row["stock"]
             st.text(f"现货可售 {stock['cover']} 天，预计 {stock['eta']} 天后补货到达。")
         if row["ready"] and (row["over"] or 0) > 0:
@@ -559,6 +600,7 @@ def management(client: WorkbenchApiClient) -> None:
             key=lambda p: (p["delta"] is None, p["delta"] or 0, p["profit"] or 0)
         )
         _indicators(report, query)
+    _portfolio(report["business_summary"])
     _bridge(report, shop)
     _product(report, source, query, window)
     _cash(report["cash"], shop, source["finance"])
