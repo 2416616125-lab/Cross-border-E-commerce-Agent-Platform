@@ -111,7 +111,7 @@ from jun_commerce.domain.supply_chain import (
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
 from jun_commerce.infrastructure.llm import OpenAICompatibleLLMAdapter
-from jun_commerce.infrastructure.repositories.service_cases import ServiceJournal
+from jun_commerce.infrastructure.repositories.service_cases import service_journal
 from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
     load_service_p2_cases,
@@ -1601,28 +1601,28 @@ def create_app(
 
     @api.get("/api/v1/service/cases")
     def list_cases(request: Request) -> list[CaseSummary]:
-        return ServiceJournal.for_account(_actor(request).account_id).summaries()
+        return service_journal(_actor(request).account_id).summaries()
 
     # Keep search terms (including order references) out of URL and access logs.
     @api.post("/api/v1/service/cases/search")
     def search_cases(request: Request, body: CaseQuery) -> CasePage:
-        return ServiceJournal.for_account(_actor(request).account_id).search(body)
+        return service_journal(_actor(request).account_id).search(body)
 
     @api.get("/api/v1/service/cases/{case_id}/links")
     def case_links(request: Request, case_id: str) -> list[CaseLink]:
-        return ServiceJournal.for_account(_actor(request).account_id).links(case_id)
+        return service_journal(_actor(request).account_id).links(case_id)
 
     @api.get("/api/v1/service/cases/{case_id}")
     def read_case(request: Request, case_id: str) -> Case:
-        return ServiceJournal.for_account(_actor(request).account_id).read(case_id)
+        return service_journal(_actor(request).account_id).read(case_id)
 
     @api.post("/api/v1/service/cases")
     def record_case(request: Request, body: CaseAction) -> Case:
-        return ServiceJournal.for_account(_actor(request).account_id).record(body)
+        return service_journal(_actor(request).account_id).record(body)
 
     @api.post("/api/v1/service/conversations/turn")
     def reply_to_buyer(request: Request, body: ChatTurn, key: KeyHeader = None) -> Case:
-        journal = ServiceJournal.for_account(_actor(request).account_id)
+        journal = service_journal(_actor(request).account_id)
         with c.knowledge_limiter.acquire_slot():
             return journal.respond(
                 body,
