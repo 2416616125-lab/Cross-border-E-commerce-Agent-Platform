@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from unittest import TestCase
 
 from jun_commerce.domain.shared import (
@@ -32,6 +32,62 @@ class GuardTests(TestCase):
         return self.plane.evaluate(
             ActionIntent("i", action, "sku", Money(cents, "CNY"), True, "k", Role.ADMIN)
         )
+
+    def test_purchase_restore_monotonic_and_immutable(self):
+        ticket = self.plane.evaluate(
+            ActionIntent(
+                "po",
+                ActionType.PURCHASE_ORDER,
+                "po",
+                Money(60000000, "CNY"),
+                False,
+                "key",
+                Role.ADMIN,
+            )
+        ).approval_id
+        pending = self.plane.get_approval(ticket)
+        (record,) = self.plane.ledger.query()
+        roles = pending.required_approvers
+        self.assertGreater(len(roles), 1)
+        partial = replace(pending, approved_by=roles[:1])
+        approved = replace(pending, state=ApprovalState.APPROVED, approved_by=roles)
+        executed = replace(approved, state=ApprovalState.EXECUTED)
+        rejected = replace(
+            partial, state=ApprovalState.REJECTED, rejected_by=roles[1], reason="stop"
+        )
+        for final in (executed, rejected):
+            plane = ControlPlane(self.registry)
+            restore = plane.restore_purchase_approval
+            restore(pending, record)
+            restore(partial, record)
+            for invalid in (
+                pending,
+                replace(partial, approved_by=roles[1:2]),
+                replace(partial, approved_by=("unknown",)),
+                replace(partial, required_approvers=roles[::-1]),
+                replace(partial, state=ApprovalState.APPROVED),
+                replace(partial, execution_locked=True),
+            ):
+                with self.assertRaises(InvalidStateTransitionError):
+                    restore(invalid, record)
+            with self.assertRaises(InvalidStateTransitionError):
+                restore(replace(partial, intent_id="other"), replace(record, object_ref="other"))
+            self.assertEqual(plane.get_approval(ticket), partial)
+            if final == executed:
+                restore(approved, record)
+                with self.assertRaises(InvalidStateTransitionError):
+                    restore(partial, record)
+            restore(final, record)
+            restore(final, record)
+            for invalid in (
+                pending,
+                approved,
+                rejected if final == executed else replace(rejected, reason="changed"),
+            ):
+                with self.assertRaises(InvalidStateTransitionError):
+                    restore(invalid, record)
+            self.assertEqual(plane.get_approval(ticket), final)
+            self.assertEqual(len(plane.ledger), 1)
 
     def test_historical_policy_cannot_bypass_active_assisted_mode(self):
         self.registry.register(PolicyVersion("locked", autonomy_level=AutonomyLevel.ASSISTED))

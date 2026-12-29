@@ -20,6 +20,8 @@ from .test_purchase_plans import (
     PENDING,
     PLANS,
     QUERY,
+    RED,
+    RUNS,
     decide,
     execute_plan,
     login,
@@ -102,3 +104,42 @@ def test_restart_approval_execution_and_stock_replacement():
         again.headers.update(login(again))
         assert again.post(resume(line), json={}).json()["erp_po_no"] == receipt
         assert again.get(PLANS).json()[0]["lines"][0]["erp_po_no"] == receipt
+
+
+def test_standalone_reserves_across_live_workers():
+    with TestClient(create_app()) as left, TestClient(create_app()) as right:
+        for client in (left, right):
+            client.headers.update(login(client))
+        prior = submitted(right, "prior", RED)
+        request = {"sku": RED["sku_key"], "idempotency_key": "standalone"}
+        draft = left.post(RUNS, json=request).json()
+        assert left.post(decide(draft), json={"decision": "approve"}).is_success
+        line = left.post(resume(draft), json={}).json()
+        assert line["po_id"] and line["status"] == "pending_approval"
+        assert stock(right, RED["sku_key"])["suggested_qty"] == 0
+        assert right.post(PLANS, json={**DRAFT, "lines": [RED], "submit": True}).status_code == 409
+        assert execute_plan(right, prior).status_code == 409
+        assert right.post(RUNS, json=request).json() == line
+        assert right.post(decide(line), json={"decision": "approve"}).is_success
+        number = left.post(resume(line), json={}).json()["erp_po_no"]
+        assert number and right.post(resume(line), json={}).json()["erp_po_no"] == number
+        assert stock(right, RED["sku_key"])["open_purchase_qty"] == 72
+        assert execute_plan(right, prior).status_code == 409
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+def test_original_worker_reconciles_other_worker_decision(decision):
+    with TestClient(create_app()) as left, TestClient(create_app()) as right:
+        for client in (left, right):
+            client.headers.update(login(client))
+        line = execute_plan(left, submitted(left, "initial", MANUAL)).json()["lines"][0]
+        assert right.post(decide(line), json={"decision": decision}).is_success
+        result = left.post(resume(line), json={}).json()
+        if decision == "approve":
+            assert result["erp_po_no"]
+            assert right.post(resume(line), json={}).json()["erp_po_no"] == result["erp_po_no"]
+        else:
+            assert result["status"] == "rejected" and not result.get("erp_po_no")
+            assert left.post(decide(line), json={"decision": "approve"}).status_code == 409
+            assert right.get(PLANS).json()[0]["status"] == "rejected"
+            assert stock(left)["open_purchase_qty"] == 0

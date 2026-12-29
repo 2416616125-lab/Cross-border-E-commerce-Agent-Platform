@@ -598,23 +598,50 @@ class ControlPlane:
             or approval.execution_locked
         ):
             raise InvalidStateTransitionError("Invalid purchase approval snapshot")
-        restored = ApprovalRequest(
-            approval.approval_id, approval.intent_id, approval.required_approvers
-        )
-        restored.submit()
-        for actor in approval.approved_by:
-            restored.approve(actor)
-        if approval.state is ApprovalState.REJECTED:
-            restored.reject(approval.rejected_by or "", approval.reason or "")
-        elif approval.state is ApprovalState.EXECUTED:
-            restored.mark_executed()
-        if restored.state is not approval.state:
+        try:
+            restored = ApprovalRequest(
+                approval.approval_id, approval.intent_id, approval.required_approvers
+            )
+            restored.submit()
+            for actor in approval.approved_by:
+                restored.approve(actor)
+            if approval.state is ApprovalState.REJECTED:
+                restored.reject(approval.rejected_by or "", approval.reason or "")
+            elif approval.state is ApprovalState.EXECUTED:
+                restored.mark_executed()
+        except (ValueError, UnauthorizedApproverError) as exc:
+            raise InvalidStateTransitionError("Invalid purchase approver") from exc
+        if (
+            restored.state is not approval.state
+            or restored.required_approvers != approval.required_approvers
+            or restored.rejected_by != approval.rejected_by
+            or restored.reason != approval.reason
+        ):
             raise InvalidStateTransitionError("Incomplete purchase approval snapshot")
         with self._state_lock:
-            if approval.approval_id in self._approvals:
-                raise InvalidStateTransitionError("Duplicate approval")
+            previous = self._approvals.get(approval.approval_id)
+            if previous is None:
+                self.ledger.append(record)
+            else:
+                if (
+                    previous.intent_id != approval.intent_id
+                    or previous.required_approvers != approval.required_approvers
+                    or approval.approved_by[: len(previous.approved_by)] != previous.approved_by
+                    or previous.execution_locked
+                    or approval.approval_id in self._active
+                    or record not in self.ledger.query(object_ref=approval.intent_id)
+                ):
+                    raise InvalidStateTransitionError("Conflicting purchase approval")
+                if previous.state in (ApprovalState.EXECUTED, ApprovalState.REJECTED):
+                    if (
+                        previous.state is not approval.state
+                        or previous.approved_by != approval.approved_by
+                        or previous.rejected_by != approval.rejected_by
+                        or previous.reason != approval.reason
+                    ):
+                        raise InvalidStateTransitionError("Closed purchase approval")
+                    return
             self._approvals[approval.approval_id] = restored
-            self.ledger.append(record)
 
     def approve_request(self, approval_id: str, actor_role: Role) -> None:
         with self._state_lock:

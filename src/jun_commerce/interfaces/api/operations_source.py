@@ -410,7 +410,7 @@ def dataset_namespace(source_path: str | None) -> str:
     if source_path is None:
         return "example"
     ns = os.getenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", "").strip()
-    return "ns-" + identity(ns) if ns else "source-" + identity(Path(source_path).name)
+    return "ns-" + identity(ns) if ns else "source-" + identity(str(Path(source_path).resolve()))
 
 
 _cache: OrderedDict[tuple[Path, int, int, int, int, str], Export] = OrderedDict()

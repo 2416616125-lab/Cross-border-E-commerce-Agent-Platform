@@ -582,6 +582,7 @@ def test_unified_tables_are_probed(smoke):
         "procurement_stock",
         "purchase_plans",
         "purchase_runs",
+        "standalone_purchase_executions",
         "procurement_previews",
         "operations_events",
         "support_cases",

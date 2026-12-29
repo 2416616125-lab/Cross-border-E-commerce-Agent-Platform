@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import SecretStr
 
+from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.repositories import purchase_plans as stores
 from jun_commerce.interfaces.api import purchase_plans as api
 from jun_commerce.interfaces.api.deps import (
@@ -101,3 +102,37 @@ def test_no_database_offline(monkeypatch):
         plans = api.plan_service(build_default_container())
         assert isinstance(plans.store, stores.SQLitePlanStore)
         plans.store.close()
+
+
+def test_standalone_sqlite_shared_replay_and_release(tmp_path, monkeypatch):
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", str(tmp_path / "purchase.db"))
+    container = build_default_container()
+    left = api.plan_service(container)
+    right = api.plan_service(build_default_container())
+    case = next(iter(container.supply_cases.values()))
+    try:
+        with left.replenishing(case.sku, "single") as orders:
+            draft = case.service.run_end_to_end(
+                case.sku,
+                case.as_of,
+                actor_role=Role.PLANNER,
+                idempotency_key="single",
+                open_purchases=orders,
+            )
+        assert not right.open_purchases()
+        left.service.control_plane.approve_request(draft.approval_id, Role.APPROVER_MANAGER)
+        with left.tracking(None, run_id=draft.run_id, action="执行"):
+            po = left.service.resume_run(draft.run_id, actor_role=Role.PLANNER)
+        assert po.po_id and po.approval_id
+        assert right.store.last_approval_sequence() == int(po.approval_id.removeprefix("approval-"))
+        assert len(right.open_purchases()[case.sku]) == 1
+        with right.tracking(None, approval_id=po.approval_id, action="驳回"):
+            right.service.reject_purchase_order(po.po_id, Role.APPROVER_MANAGER, "复核")
+        assert not left.open_purchases()
+        left.sync()
+        left.sync()
+        assert len(left.store.standalone_executions()) == 1
+        assert len(left.service.control_plane.ledger.query(object_ref=po.po_id)) == 1
+    finally:
+        left.store.close()
+        right.store.close()

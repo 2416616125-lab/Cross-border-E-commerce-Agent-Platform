@@ -10,14 +10,17 @@
 
    ```sh
    export JUN_COMMERCE_OPERATIONS_FILE="$HOME/Jun-private/store-export.json"
-   export JUN_COMMERCE_OPERATIONS_DB="$HOME/Jun-private/work.sqlite3"
    uv run python -c 'from jun_commerce.interfaces.api.operations_source import read_stores; sample, stores = read_stores(); assert not sample; print(len(stores))'
    ```
 
-4. 按 [README](README.md) 启动或重启 API。离线嵌入模式需要在启动 Streamlit 的终端设置这两个变量。页面会标明「本地导入」和截止日。未设置数据文件时显示「演示数据」。配置文件不存在、格式错误或校验失败时会提示无法载入，不会替换成样例。
-5. 后续将新快照先写到临时文件，检查后原子替换同一路径的旧文件，再重新查询。保留店铺、订单行、批次、流水和活动标识。按需涵盖上期、观察期及待核账期。导入的是完整快照，先前已移除的订单不会自动拼回。数据源路径或店铺编号变化会切换工作记录范围。
+4. 按 [README](README.md) 启动或重启 API。离线嵌入模式需要在启动 Streamlit 的终端设置相同的数据文件路径和数据库连接。页面会标明「本地导入」和截止日。未设置数据文件时显示「演示数据」。配置文件不存在、格式错误或校验失败时会提示无法载入，不会替换成样例。
+5. 后续将新快照先写到临时文件，检查后原子替换同一路径的旧文件，再重新查询。保留店铺、订单行、批次、流水和活动标识。按需涵盖上期、观察期及待核账期。导入的是完整快照，先前已移除的订单不会自动拼回。默认按解析后的绝对路径和店铺编号隔离经营记录，不同目录的同名文件互不可见。内置演示使用独立范围。
 
-**限制访问。** 本地演示凭据公开，禁止用它们处理未脱敏的生产数据。请限制导出文件、SQLite 文件及备份的访问权限。不要将真实业务文件放入 `data/golden`，该目录会随 Docker 镜像分发。Compose 默认把经营记录保存在 `operations` 卷内，接入私有快照时需在 API 容器内只读挂载文件并设置容器内路径。
+**迁移目录。** 需要跨目录延续历史时，从首次写入起就在所有实例上设置相同的非空 `JUN_COMMERCE_OPERATIONS_NAMESPACE`，迁移后保持该值和店铺编号不变。不同授权范围的数据集不得复用该值。首次启用或更改命名空间会切换历史范围，旧版按文件名保存的记录也不会自动合并。切换前备份数据库并核对归属。
+
+**数据库升级。** 工作记录默认保存在 PostgreSQL。已登记旧版 003 的数据库不会自动重跑该文件。升级前暂停采购写入，备份并核对旧进程中未结的独立采购单，由数据库管理员执行 `migrations/003_unified_persistence.sql` 中的 `CREATE TABLE IF NOT EXISTS standalone_purchase_executions` 语句，再运行数据库自检。建表不会导入旧进程的内存记录。
+
+**限制访问。** 本地演示凭据公开，禁止用它们处理未脱敏的生产数据。请限制导出文件、数据库及备份的访问权限。不要将真实业务文件放入 `data/golden`，该目录会随 Docker 镜像分发。接入私有快照时需在 API 容器内只读挂载文件并设置容器内路径。
 
 ## 数据要求
 

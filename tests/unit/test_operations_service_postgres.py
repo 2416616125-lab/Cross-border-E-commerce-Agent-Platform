@@ -16,11 +16,16 @@ from jun_commerce.interfaces.api import operations_source as source
 
 def test_dataset_identity(monkeypatch):
     monkeypatch.delenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", raising=False)
+    assert source.dataset_namespace("/old/orders.json") != source.dataset_namespace(
+        "/new/orders.json"
+    )
+    assert source.dataset_namespace("/old/orders.json") == "source-" + identity(
+        str(Path("/old/orders.json").resolve())
+    )
+    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", "  group  ")
     assert source.dataset_namespace("/old/orders.json") == source.dataset_namespace(
         "/new/orders.json"
     )
-    assert source.dataset_namespace("/old/orders.json") == "source-" + identity("orders.json")
-    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", "  group  ")
     assert source.dataset_namespace("other.json") == "ns-" + identity("group")
     assert source.dataset_namespace(None) == "example"
 

@@ -16,6 +16,12 @@ CREATE TABLE IF NOT EXISTS purchase_runs (
     plan_id TEXT NOT NULL REFERENCES purchase_plans(id)
 );
 
+CREATE TABLE IF NOT EXISTS standalone_purchase_executions (
+    run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
+    po_id TEXT UNIQUE NOT NULL, payload JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS procurement_previews (
     preview_id TEXT PRIMARY KEY, owner TEXT NOT NULL, payload JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()

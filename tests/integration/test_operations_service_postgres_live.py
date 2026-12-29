@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from uuid import uuid4
@@ -28,7 +29,10 @@ from jun_commerce.infrastructure.repositories.service_cases import (
     ServiceJournal,
 )
 from jun_commerce.interfaces.api.app import create_app
-from jun_commerce.interfaces.api.operations_source import dataset_namespace
+from jun_commerce.interfaces.api.operations_source import SAMPLE, dataset_namespace
+from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
+
+from .test_operations_workbench import CAMPAIGN, STORE
 
 pytestmark = pytest.mark.usefixtures("account_database")
 
@@ -56,6 +60,16 @@ def race(write, conflict):
 
 def test_store_version_restart_and_move(database, monkeypatch):
     monkeypatch.delenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", raising=False)
+
+    original = PostgresOperationsJournal(database, dataset_namespace("/one/shop.json"))
+    other = PostgresOperationsJournal(database, dataset_namespace("/two/shop.json"))
+    original.append("US", "task", "item", 0, "account-a", {"n": 1})
+    assert other.history("US", "task") == {}
+    assert not other.stores_with_tasks()
+    other.append("US", "task", "item", 0, "account-b", {"n": 2})
+    assert original.history("US", "task") != other.history("US", "task")
+
+    monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", "shop-move")
 
     def append(index):
         db = PostgresOperationsJournal(database, dataset_namespace("/one/shop.json"))
@@ -156,3 +170,40 @@ def test_chat_turn_projection(database, monkeypatch):
             (body["request_id"],),
         ).fetchall()
         assert rows == [(1, event["note"], event["answer"]["draft"].get("handoff_reason"))]
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_same_name_task_access(database, tmp_path, monkeypatch, move):
+    monkeypatch.delenv("JUN_COMMERCE_OPERATIONS_DB")
+    monkeypatch.delenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", raising=False)
+    if move:
+        monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", "campaign-history")
+
+    def select(directory, user):
+        data = json.loads(SAMPLE.read_text())
+        for shop in data["stores"]:
+            shop["access"] = [user]
+        path = tmp_path / directory / "orders.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(data))
+        monkeypatch.setenv("JUN_COMMERCE_OPERATIONS_FILE", str(path))
+
+    select("first", "ads_demo")
+    with WorkbenchApiClient(None) as client:
+        client.login("ads_demo", "ads_demo-demo")
+        task = client.operations(
+            "create-task",
+            **CAMPAIGN,
+            owner="ads_demo",
+            due="2027-01-04",
+            goal="降低获客成本",
+            term="white t shirt",
+            request_id="same-creation",
+        )
+        assert client.operations("tasks", **STORE)["items"]
+    user = "ads_demo" if move else "ops_demo"
+    select("second", user)
+    with WorkbenchApiClient(None) as client:
+        client.login(user, user + "-demo")
+        items = client.operations("tasks", **STORE)["items"]
+        assert [row["key"] for row in items] == ([task["key"]] if move else [])

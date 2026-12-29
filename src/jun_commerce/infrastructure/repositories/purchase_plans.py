@@ -13,7 +13,12 @@ from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
-from jun_commerce.application.purchase_plans import PlanLine, PlanNotFoundError, SavedPlan
+from jun_commerce.application.purchase_plans import (
+    Execution,
+    PlanLine,
+    PlanNotFoundError,
+    SavedPlan,
+)
 from jun_commerce.domain.procurement_v2.models import ProcurementV2Result
 from jun_commerce.infrastructure.erp.procurement_snapshot import Product, Snapshot
 
@@ -87,6 +92,11 @@ class SQLitePlanStore:
               payload TEXT NOT NULL,
               UNIQUE(owner, request_key)
             );
+            CREATE TABLE IF NOT EXISTS standalone_purchase_executions (
+              run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
+              po_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL,
+              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE TABLE IF NOT EXISTS purchase_runs (
               run_id TEXT PRIMARY KEY,
               approval_id TEXT UNIQUE NOT NULL,
@@ -150,12 +160,37 @@ class SQLitePlanStore:
     def linked_runs(self) -> set[str]:
         return {row[0] for row in self._db.execute("SELECT run_id FROM purchase_runs")}
 
+    def save_standalone_execution(self, execution: Execution) -> None:
+        with self.transaction():
+            cursor = self._db.execute(
+                """INSERT INTO standalone_purchase_executions(run_id, approval_id, po_id, payload)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE standalone_purchase_executions.approval_id=excluded.approval_id
+                     AND standalone_purchase_executions.po_id=excluded.po_id""",
+                (
+                    execution.run.run_id,
+                    execution.approval.approval_id,
+                    execution.order.po_id,
+                    execution.model_dump_json(),
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Standalone purchase identity changed")
+
+    def standalone_executions(self) -> list[Execution]:
+        with self.transaction():
+            rows = self._db.execute("SELECT payload FROM standalone_purchase_executions")
+            return [Execution.model_validate_json(row[0]) for row in rows]
+
     def last_approval_sequence(self) -> int:
         # The local control plane issues approval-N and record-N together. Another
         # instance may have issued more approvals since the startup replay.
         row = self._db.execute(
             "SELECT MAX(CAST(substr(approval_id, length('approval-') + 1) AS INTEGER))"
-            " FROM purchase_runs"
+            " FROM (SELECT approval_id FROM purchase_runs UNION ALL"
+            " SELECT approval_id FROM standalone_purchase_executions) AS tickets"
         ).fetchone()
         return int(row[0] or 0)
 
@@ -331,13 +366,38 @@ class PostgresPlanStore:
         with self.transaction():
             return {row[0] for row in self._db.execute("SELECT run_id FROM purchase_runs")}
 
+    def save_standalone_execution(self, execution: Execution) -> None:
+        with self.transaction():
+            cursor = self._db.execute(
+                """INSERT INTO standalone_purchase_executions(run_id, approval_id, po_id, payload)
+                   VALUES (%s,%s,%s,%s::jsonb)
+                   ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE standalone_purchase_executions.approval_id=excluded.approval_id
+                     AND standalone_purchase_executions.po_id=excluded.po_id""",
+                (
+                    execution.run.run_id,
+                    execution.approval.approval_id,
+                    execution.order.po_id,
+                    execution.model_dump_json(),
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Standalone purchase identity changed")
+
+    def standalone_executions(self) -> list[Execution]:
+        with self.transaction():
+            rows = self._db.execute("SELECT payload::text FROM standalone_purchase_executions")
+            return [Execution.model_validate_json(row[0]) for row in rows]
+
     def last_approval_sequence(self) -> int:
         with self.transaction():
             # The local control plane issues approval-N and record-N together. Another
             # instance may have issued more approvals since the startup replay.
             row = self._db.execute(
                 "SELECT MAX(CAST(substr(approval_id, length('approval-') + 1) AS INTEGER))"
-                " FROM purchase_runs"
+                " FROM (SELECT approval_id FROM purchase_runs UNION ALL"
+                " SELECT approval_id FROM standalone_purchase_executions) AS tickets"
             ).fetchone()
             assert row is not None
             return int(row[0] or 0)

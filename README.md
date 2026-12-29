@@ -60,7 +60,7 @@ uv run jun-commerce init-db
 uv run python scripts/smoke_stack.py --check-database
 ```
 
-自检脚本从进程环境读取连接串。仅使用本地配置文件时可运行 `uv run --env-file .env python scripts/smoke_stack.py --check-database`。初始化按顺序执行 001、002 迁移，并补齐缺失的账号。重复执行会保留已有密码、权限和停用状态。服务启动时也会检查迁移。缺少连接串、连接失败或初始化失败时，服务拒绝启动。
+自检脚本从进程环境读取连接串。仅使用本地配置文件时可运行 `uv run --env-file .env python scripts/smoke_stack.py --check-database`。初始化按顺序执行 001、002、003 迁移，并补齐缺失的账号。重复执行会保留已有密码、权限和停用状态。服务启动时也会检查迁移。缺少连接串、连接失败或初始化失败时，服务拒绝启动。
 
 本地演示默认启用 `SEED_DEMO_ACCOUNTS=true`，包含下表中的管理员、维护员和业务账号。首次初始化可用 `ADMIN_INITIAL_PASSWORD` 和 `MAINTAINER_INITIAL_PASSWORD` 分别指定初始口令。正式环境应使用全新数据库、关闭演示账号初始化并设置这两个独立的强口令。关闭种子导入不会停用已存在的账号，更换环境变量也不会重置已有口令。配置客服入口 `uv run jun-commerce serve --service-from-env` 另需 `SERVICE_API_KEY`，该入口不导入演示账号，也不接受工作台会话。
 
@@ -164,7 +164,7 @@ PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" uv run --env-file config/web-of
 
 **从 ERP 导入本地采购库存**
 
-方式 2 启动的工作台使用独立的本地采购库。空库加载标明来源的演示数据（原有 2 款和 36 款模拟库存）。导入成功并重启 API 后，补货清单使用导入的商品。预算比较仍使用独立示例，审批和下单仅在本地演示。请只导入获准在本机工作台共享的数据。
+方式 2 启动的工作台使用由 DATABASE_URL 指定的 PostgreSQL 采购库。空库加载标明来源的演示数据（原有 2 款和 36 款模拟库存）。导入成功并重启 API 后，补货清单使用导入的商品。预算比较仍使用独立示例，审批和下单仅在本地演示。请只导入获准在本机工作台共享的数据。
 
 接口地址取自 [俊电商 OpenAPI](docs/俊电商.json) 的 `servers`。在本机 `.env` 中配置 `ERP_BASE_URL`、`ERP_APP_ID`、`ERP_APP_SECRET`。如已取得只读令牌，可在进程环境中设置 `ERP_ACCESS_TOKEN` 代替应用凭据。服务使用自签证书时，通过 `SSL_CERT_FILE` 指向经核实的 CA 证书。导入脚本按每页 100 条读取商品、补货建议、供应商和报价，除获取令牌外只发 GET 请求。
 
@@ -173,7 +173,7 @@ uv run python scripts/import_procurement.py --erp --dry-run
 uv run python scripts/import_procurement.py --erp
 ```
 
-也可使用 `uv run python scripts/import_procurement.py --file /path/to/export.json`。文件应包含 `products`、`replenishment`、`suppliers`、`supplier_quotes` 四个数组，分别为对应列表接口所有分页的 `items`。可先加 `--dry-run` 检查数量。两种方式均可用 `--database` 指定与 API 相同的本机数据库。
+也可使用 `uv run python scripts/import_procurement.py --file /path/to/export.json`。文件应包含 `products`、`replenishment`、`suppliers`、`supplier_quotes` 四个数组，分别为对应列表接口所有分页的 `items`。可先加 `--dry-run` 检查数量。默认使用与 API 相同的 `DATABASE_URL`。仅在显式使用 SQLite 时，通过 `--database` 指定与 API 相同的文件。
 
 导入按 SKU 匹配最近一条有效日期的库存建议，排除跨店冲突或缺少关键字段的记录，保留无有效报价的库存供查询。仅使用已启用的有效人民币报价，在途汇总未附逐批确认信息时不抵扣。单品预算由 `ERP_BUDGET_CNY` 提供，缺少安全天数时使用 `ERP_SAFETY_DAYS`。成功导入仅替换库存快照，不清空计划、审批或到货记录。
 
@@ -200,15 +200,15 @@ uv run python scripts/import_procurement.py --erp
 
 广告实验与争议预审也不向外部平台提交。
 
-**选品问答只显示当前一问一答。** 每次请求只发送本次问题，不附带上文。发送新问题会替换上一轮，点击「清空问答」或离开页面会清除已完成的问答。问答仅保留在当前会话中，不写入 `history.sqlite3`。如需留存完整报告，请在本轮点击「查看完整报告」，再点击「导出报告」下载 Markdown 文件。需要归档时，请通过下列结构化表单提交。已有历史记录不会被删除。
+**选品问答只显示当前一问一答。** 每次请求只发送本次问题，不附带上文。发送新问题会替换上一轮，点击「清空问答」或离开页面会清除已完成的问答。问答仅保留在当前会话中，不写入调研历史。如需留存完整报告，请在本轮点击「查看完整报告」，再点击「导出报告」下载 Markdown 文件。需要归档时，请通过下列结构化表单提交。已有历史记录不会被删除。
 
-「完整调研」「单项调研」仅归档已完成且精确匹配样本目录关键词、类目名或 10 位 ASIN 的结果。「单品利润测算」仅归档已完成的结构化测算。自定义关键词和未完成的调研仅在本次会话展示，已生成的报告可在浏览器中点击「导出报告」下载。归档记录保存在工作台主机的 `output/research/history.sqlite3`。可用工作台进程环境变量 `JUN_COMMERCE_HISTORY_DIR` 指定目录，Docker Compose 使用独立的 `research_history` 卷。按 API 地址、账号编号和用户名隔离，离线演示与在线工作台分别存储。在「调研记录与报告」按关键词、调研类型和站点查询，每页显示 10 条。点击「查看详情」打开结果，返回列表保留筛选条件和页码。调研数据缓存默认 6 小时，过期不删除已保存的报告。
+「完整调研」「单项调研」仅归档已完成且精确匹配样本目录关键词、类目名或 10 位 ASIN 的结果。「单品利润测算」仅归档已完成的结构化测算。自定义关键词和未完成的调研仅在本次会话展示，已生成的报告可在浏览器中点击「导出报告」下载。归档记录由 API 写入 PostgreSQL，按登录账号隔离。在「调研记录与报告」按关键词、调研类型和站点查询，每页显示 10 条。点击「查看详情」打开结果，返回列表保留筛选条件和页码。调研数据缓存默认 6 小时，过期不删除已保存的报告。
 
 历史库保存经核验的调研对象、ASIN、目录节点、结构化指标与测算条件，可能含商业成本和报价。归档报告由结构化结果重建，外部商品文案、评论原文、调研目标等自由文本仅在当前会话展示。请限制主机文件访问和备份权限。数据库不存储会话令牌或登录密码。保留记录需要复用同一存储目录和账号标识。CLI 和直接 API 请求不会写入网页调研记录。
 
-工作台 API 默认将采购计划和相关审批、到货进度保存到 `output/procurement/plans.sqlite3`，通过 `JUN_COMMERCE_PROCUREMENT_DB` 可指定独立文件。采购记录在同一工作台内按业务授权共享。离线内嵌服务未指定路径时仅在内存中保留采购计划。未采用的候选方案只保存在当前服务进程中，重启后需重新规划。
+工作台 API 和内嵌服务默认使用 PostgreSQL 共享库存、采购计划、审批和到货进度。单品补货生成采购单后与计划批次共同占用缺口，草稿阶段不占用。V2 预览按账号持久化，每个账号保留最近 128 份，支持跨进程和重启后选用。显式设置 `JUN_COMMERCE_PROCUREMENT_DB` 可切换到 SQLite 文件或测试用 `:memory:`，内存模式无法跨进程共享。
 
-客服对话、客诉与退货记录保存在 `output/service`，可用 `JUN_COMMERCE_SERVICE_DIR` 指定目录，按业务账号隔离。工作台 API 将对账处理、月末版本及广告任务保存在 `output/operations/work.sqlite3`，可设置 `JUN_COMMERCE_OPERATIONS_DB` 更换文件。离线内嵌服务未指定路径时只在内存中保留。Docker Compose 的 API 使用 `operations` 卷保存采购、客服和经营记录。请为不同环境使用独立的目录，限制文件访问并做好备份。快捷入口和工作台操作日志在退出或授权变更时清空。离线数据仅供演练。
+客服对话、客诉、退货、对账处理、月末版本和广告任务默认写入 PostgreSQL。请按环境隔离数据库并定期备份。经营记录默认按数据源解析后的绝对路径和店铺隔离。迁移目录前请参阅[经营数据与权限](OPERATIONS.md) 中的 `JUN_COMMERCE_OPERATIONS_NAMESPACE` 配置。快捷入口和工作台操作日志在退出或授权变更时清空。离线数据仅供演练。
 
 ### 4. CLI 命令行入口
 
