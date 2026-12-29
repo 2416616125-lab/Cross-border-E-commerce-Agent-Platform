@@ -54,6 +54,7 @@ from jun_commerce.interfaces.web.research_history import (
     RecordPage,
     ResearchHistory,
     Snapshot,
+    project_safe_record,
 )
 
 
@@ -553,19 +554,21 @@ class _Task:
         return "选品问答" if self.chat and self.chat.intent == "qna" else "单项查询"
 
     def snapshot(self) -> Snapshot:
-        return Snapshot(
-            record_id=self.record_id,
-            created=self.created,
-            query=self.query,
-            stream=self.stream,
-            market=self.market,
-            timeframe=self.timeframe,
-            inputs=self.inputs,
-            elapsed=(self.finished or monotonic()) - self.started,
-            chat=self.chat,
-            estimate=self.estimate,
-            events=self.events,
-            error=self.error,
+        return project_safe_record(
+            Snapshot(
+                record_id=self.record_id,
+                created=self.created,
+                query=self.query if self.stream else "",
+                stream=self.stream,
+                market=self.market,
+                timeframe=self.timeframe,
+                inputs=self.inputs,
+                elapsed=(self.finished or monotonic()) - self.started,
+                chat=self.chat,
+                estimate=self.estimate,
+                events=self.events,
+                error=self.error,
+            )
         )
 
     @classmethod
@@ -934,7 +937,7 @@ def _conditions(
             key="rs_goal",
             max_chars=500,
             height=68,
-            placeholder="记录关注的需求、价格带和风险。随调研记录保存，不参与采集。",
+            placeholder="记录关注的需求、价格带和风险。仅本次会话可见，不参与采集。",
         )
         params = _profit_fields(st)
         if goal.strip():
@@ -1082,25 +1085,31 @@ class _Node:
 
 def _pipeline_nodes(task: _Task, rows: dict[str, dict[str, Any]]) -> list[_Node]:
     order = [stage.value for stage in PIPELINE_STAGE_ORDER]
-    executed = [key for key in order if key in rows and rows[key].get("status") != "skipped"]
+    executed = [
+        key
+        for key in order
+        if key in rows and rows[key].get("status") not in ("skipped", "pending", "running")
+    ]
     stop = executed[-1] if task.stop and executed else None
-    live = not (task.done.is_set() or task.complete or task.error)
+    finished = bool(task.stop or task.complete or task.done.is_set())
+    live = not (finished or task.error)
     nodes = []
     for key in order:
-        if key in executed:
+        if live and (
+            (not rows and key == order[0]) or rows.get(key, {}).get("status") == "running"
+        ):
+            nodes.append(_Node(key, "running", "进行中"))
+        elif key in executed:
             row = rows[key]
             label = _stage_label(row) if row.get("status") else "完成"
             state = "stopped" if key == stop or row.get("status") == "failed" else "done"
             if key == stop:
                 label = "提前停止"
             nodes.append(_Node(key, state, label, _stage_metric(row)))
-        elif key in rows or stop:
-            nodes.append(_Node(key, "skipped", "跳过"))
-        elif live:
-            nodes.append(_Node(key, "running", "进行中"))
-            live = False
+        elif finished or rows.get(key, {}).get("status") == "skipped":
+            nodes.append(_Node(key, "skipped", "已跳过"))
         else:
-            nodes.append(_Node(key, "", "待开始" if not task.done.is_set() else "无明细"))
+            nodes.append(_Node(key, "pending", "等待中"))
     return nodes
 
 
@@ -1134,7 +1143,10 @@ def _flow(task: _Task, rows: dict[str, dict[str, Any]]) -> tuple[list[_Node], st
     st.html(_pipeline_html(nodes, selected))
     if task.done.is_set() and not task.error and rows:
         chart = build_research_stages_chart(
-            [{"stage": node.stage, "status": node.label} for node in nodes]
+            [
+                {"stage": node.stage, "status": "跳过" if node.state == "skipped" else node.label}
+                for node in nodes
+            ]
         )
         st.plotly_chart(chart.update_layout(height=260), theme=None)
     return nodes, selected
@@ -1142,7 +1154,11 @@ def _flow(task: _Task, rows: dict[str, dict[str, Any]]) -> tuple[list[_Node], st
 
 def _progress(task: _Task) -> None:
     by_stage = {row["stage"]: row for row in task.stages}
-    completed = [row for row in by_stage.values() if row.get("status") != "skipped"]
+    completed = [
+        row
+        for row in by_stage.values()
+        if row.get("status") not in ("skipped", "pending", "running")
+    ]
     n = len(completed)
     elapsed = int((task.finished or monotonic()) - task.started)
     with panel("stage_status"):
@@ -1926,6 +1942,7 @@ def _question_save(session: _ResearchSession, task: _Task) -> None:
     if not task.has_report and (
         task.chat.mode != "single_tool" or not tool or tool.get("error") or tool.get("data") is None
     ):
+        st.info("当前问答没有可归档的结构化调研结果，仍可在此查看。")
         return
     action = st.empty()
     if not task.saved_record_id and action.button(
@@ -1937,7 +1954,10 @@ def _question_save(session: _ResearchSession, task: _Task) -> None:
             if not task.saved_record_id:
                 try:
                     archive.save(task.snapshot(), task.kind, task.status)
-                except (sqlite3.Error, OSError, ValueError, TypeError):
+                except ValueError:
+                    st.info("当前结果缺少可安全归档的调研对象或数据，仍可在此查看。")
+                    return
+                except (sqlite3.Error, OSError, TypeError):
                     st.warning("保存失败，当前结果仍可查看。请检查本机存储后再试。")
                     return
                 task.saved_record_id = task.record_id

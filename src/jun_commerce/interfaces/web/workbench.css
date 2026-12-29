@@ -1339,7 +1339,7 @@
   [data-testid=stExpander] summary, .jc-bars i b, .jc-pipe-node {
     transition-duration: var(--jc-dur-fast);
     transition-timing-function: var(--jc-ease);
-    transition-property: transform, opacity, background-color, border-color, box-shadow, color;
+    transition-property: transform, opacity;
   }
   .stApp button:active:not(:disabled) { transform: scale(0.992); }
   @keyframes jc-panel-in {

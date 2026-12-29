@@ -4,11 +4,13 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.interfaces.web import app, view_research
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
-from jun_commerce.interfaces.web.research_history import Record, ResearchHistory, Snapshot
+from jun_commerce.interfaces.web.research_history import Record, ResearchHistory, Snapshot, _stage
 
 
 def _page(monkeypatch):
@@ -158,7 +160,25 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
     assert session.task.done.wait(5)
     assert not session.history and not session.archive.records("", "")
     # Simulate a record created by a release that still archived chat questions.
-    session.archive.save(session.task.snapshot(), session.task.kind, session.task.status)
+    task = session.task
+    legacy = _snapshot(77).model_copy(
+        update={"query": task.query, "stream": False, "events": (), "chat": task.chat}
+    )
+    with session.archive._connect() as db:
+        db.execute(
+            "INSERT INTO research_v1 VALUES (?,?,?,?,?,?,?,?)",
+            (
+                session.archive.owner,
+                legacy.record_id,
+                legacy.created.isoformat(),
+                legacy.query,
+                task.kind,
+                task.status,
+                legacy.market,
+                legacy.model_dump_json(),
+            ),
+        )
+
     page.sidebar.radio[1].set_value("单项调研").run()
     page.segmented_control[0].set_value("利润与寻源").run()
     assert page.segmented_control[1].value == "单品利润测算"
@@ -187,7 +207,7 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
         page.button(key="rs_step_market_overview").click().run()
         assert any("<h3>市场概览</h3>" in h.proto.body for h in page.get("html"))
         page.segmented_control[0].set_value("报告原文").run()
-        assert page.markdown[-1].value == task.report
+        assert page.markdown[-1].value == analyze_privacy(task.report).redacted_text
         _click(page, "返回列表")
         page.selectbox(key="rs_find_kind").select("单品利润测算")
         _click(page, "查询")
@@ -274,3 +294,236 @@ def test_single_question_storage_error_can_retry_without_collection(monkeypatch)
         _click(page, "保存到调研记录")
         assert session.archive.read(task.record_id).chat == task.chat
         chat.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["password", "token", "api_key"])
+def test_question_archives_only_structured_result(monkeypatch, field):
+    page = _page(monkeypatch)
+    query = f"完整调研 ergonomic wireless mouse {field}=synthetic-pw-marker"
+    page.chat_input[0].set_value(query).run()
+    session = page.session_state["research_session"]
+    task = session.task
+    assert task.done.wait(5) and task.has_report
+    assert task.query == query and task.chat.keyword == "ergonomic wireless mouse"
+    task.chat.answer = query
+    task.chat.additional_params["raw_query"] = query
+    stage = task.chat.pipeline_stage_results[0]
+    stage["evidence"] = "Bearer synthetic-evidence-marker"
+    stage["data"].update(question=query, note="synthetic-note-marker@example.test")
+    with (
+        patch.object(view_research, "_research_chat") as chat,
+        patch.object(WorkbenchApiClient, "research_pipeline_stream") as stream,
+        patch.object(WorkbenchApiClient, "research_profit") as profit,
+    ):
+        page.run()
+        _click(page, "保存到调研记录")
+        page.run()
+        assert task.saved_record_id == task.record_id
+        assert not any(b.label == "保存到调研记录" for b in page.button)
+        with session.archive._connect() as db:
+            [(title, body)] = db.execute("SELECT query,snapshot FROM research_v1").fetchall()
+        assert title == "ergonomic wireless mouse"
+        reopened = session.archive.read(task.record_id)
+        assert reopened.query == title and reopened.chat.answer == ""
+        assert "(165793011, BSR 9000, 规模 420000)" in reopened.chat.report_markdown
+        assert "[email]" in reopened.chat.report_markdown
+        assert "sales@nanwan.example" not in reopened.chat.report_markdown
+        assert "sales@dongling.example" not in reopened.chat.report_markdown
+        assert "[phone]" not in reopened.chat.report_markdown
+        with patch.object(view_research.st, "download_button") as download:
+            _click(page, "查看已保存报告")
+            exported = next(
+                call.args[1] for call in download.call_args_list if call.args[0] == "导出报告"
+            )
+        assert exported == reopened.chat.report_markdown
+        for text in (title, body, reopened.model_dump_json(), exported):
+            assert "synthetic-" not in text and query not in text
+        chat.assert_not_called()
+        stream.assert_not_called()
+        profit.assert_not_called()
+
+
+def test_unstructured_question_cannot_be_archived(monkeypatch):
+    page = _page(monkeypatch)
+    query = "帮我分析 ergonomic wireless mouse password=synthetic-pw-marker"
+    page.chat_input[0].set_value(query).run()
+    session = page.session_state["research_session"]
+    task = session.task
+    assert task.done.wait(5)
+    page.run()
+    assert task.chat.intent == "qna"
+    assert any("没有可归档" in note.value for note in page.info)
+    assert not any(b.label == "保存到调研记录" for b in page.button)
+    item = _snapshot(1).model_copy(
+        update={"stream": False, "query": query, "chat": task.chat, "events": ()}
+    )
+    with pytest.raises(ValueError):
+        session.archive.save(item, task.kind, task.status)
+    assert not session.archive.records("", "")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Bearer synthetic-marker",
+        "authorization:synthetic-marker",
+        "sk-synthetic-marker",
+    ],
+)
+def test_direct_save_rejects_unsafe_report_before_sqlite(tmp_path, text):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1).model_copy(
+        update={"events": ({"event": "complete", "data": {"report_markdown": f"Report {text}"}},)}
+    )
+    with pytest.raises(ValueError):
+        archive.save(item, "完整调研", "调研完成")
+    with pytest.raises(ValueError):
+        archive.save(_snapshot(2).model_copy(update={"query": "  "}), "完整调研", "调研完成")
+    assert not (tmp_path / "history.sqlite3").exists()
+
+
+def test_direct_save_filters_tool_and_estimate_fields(tmp_path):
+    archive = ResearchHistory(tmp_path, "owner")
+    marker = "passwd=synthetic-marker"
+    with WorkbenchApiClient() as client:
+        client.login("ops_demo", "ops_demo-demo")
+        chat = view_research._research_chat(
+            client, "ergonomic wireless mouse 市场概览", use_llm=False
+        )
+    chat.tool_result["data"]["query"] = marker
+    chat.tool_result["data"]["top_brands"] = [{"brand": "Clean", "prompt": marker}]
+    chat.tool_result["evidence"] = "secret=synthetic-marker"
+    item = _snapshot(1).model_copy(
+        update={"stream": False, "events": (), "query": marker, "chat": chat}
+    )
+    archive.save(item, "单项查询", "查询已完成")
+    saved = archive.read(item.record_id)
+    assert saved.query == chat.keyword and saved.chat.tool_result["data"]["top_brands"] == [
+        {"brand": "Clean"}
+    ]
+    estimate = {
+        "data": {
+            "profit_margin_pct": "20.50",
+            "net_profit": {"cents": 205, "currency": "USD", "question": marker},
+        }
+    }
+    inputs = {"selling_price": "10", "cost_price": "5", "prompt": marker}
+    calc = _snapshot(2).model_copy(
+        update={
+            "stream": False,
+            "events": (),
+            "query": marker,
+            "inputs": inputs,
+            "estimate": estimate,
+        }
+    )
+    archive.save(calc, "单品利润测算", "已测算")
+    restored = view_research._Task.restore(archive.read(calc.record_id))
+    assert restored.query == "售价 10 · 采购成本 5"
+    assert restored.estimate["data"]["net_profit"] == {"cents": 205, "currency": "USD"}
+    with archive._connect() as db:
+        rows = db.execute("SELECT query,snapshot FROM research_v1").fetchall()
+    assert len(rows) == 2 and "synthetic-marker" not in str(rows)
+
+
+def test_category_projection_preserves_only_structured_numbers():
+    node_id = "165793011"
+    nodes = [
+        {"node_id": node_id, "name": node_id},
+        {"node_id": "synthetic@example.test"},
+        {"node_id": "+1 (415) 555-0123"},
+    ]
+    stage = _stage({"stage": "category", "data": {"nodes": nodes}})
+    saved = stage["data"]["nodes"]
+    assert saved[0]["node_id"] == node_id
+    assert saved[0]["name"] == "[private_number]"
+    assert saved[1]["node_id"] == "[email]"
+    assert "415" not in saved[2]["node_id"]
+
+
+@pytest.mark.parametrize("value", ["token-165793011", "secret.165793011", "api_key:165793011"])
+def test_category_projection_rejects_credentials_in_structured_ids(value):
+    with pytest.raises(ValueError, match="无法安全归档"):
+        _stage({"stage": "category", "data": {"nodes": [{"node_id": value}]}})
+
+
+def test_report_and_stage_privacy_projection_preserves_business_metrics(tmp_path):
+    archive = ResearchHistory(tmp_path, "owner")
+    ratio = "0.3333333333333333333333333333"
+    contact = "synthetic-marker@example.test / +1 (415) 555-0123"
+    events = (
+        {
+            "event": "stage",
+            "data": {
+                "stage": "profit",
+                "status": "completed",
+                "data": {"profit_margin": ratio, "note": contact},
+            },
+        },
+        {
+            "event": "complete",
+            "data": {"report_markdown": f"Desk lamp\n{contact}", "question": contact},
+        },
+    )
+    item = _snapshot(1).model_copy(update={"events": events})
+    archive.save(item, "完整调研", "调研完成")
+    task = view_research._Task.restore(archive.read(item.record_id))
+    assert task.stages[0]["data"]["profit_margin"] == ratio
+    assert task.report.startswith("Desk lamp")
+    with archive._connect() as db:
+        [(query, body)] = db.execute("SELECT query,snapshot FROM research_v1").fetchall()
+    for text in (query, body, task.report):
+        assert "synthetic-marker" not in text and "415" not in text and "0123" not in text
+
+
+def test_question_with_unsafe_target_stays_visible(monkeypatch):
+    page = _page(monkeypatch)
+    page.chat_input[0].set_value("完整调研 ergonomic wireless mouse Bearer synthetic-marker").run()
+    session = page.session_state["research_session"]
+    task = session.task
+    assert task.done.wait(5) and task.has_report
+    with patch.object(view_research, "_research_chat") as chat:
+        page.run()
+        _click(page, "保存到调研记录")
+        assert any("安全归档" in note.value for note in page.info)
+        assert any(button.label == "查看完整报告" for button in page.button)
+        assert not session.archive.records("", "") and not task.saved_record_id
+        chat.assert_not_called()
+
+
+def test_fallback_json_export_uses_projected_stages(tmp_path):
+    import json
+
+    archive = ResearchHistory(tmp_path, "owner")
+    events = (
+        {
+            "event": "stage",
+            "data": {
+                "stage": "trend",
+                "status": "completed",
+                "data": {"direction": "down", "query": "raw-marker"},
+            },
+        },
+        {
+            "event": "complete",
+            "data": {
+                "report_fallback_used": True,
+                "early_stop_reason": "trend_down",
+                "report_markdown": json.dumps(
+                    {
+                        "question": "raw-marker",
+                        "early_stop": {"reason_code": "trend_down", "prompt": "raw-marker"},
+                        "stage_results": {
+                            "trend": {"data": {"direction": "down", "query": "raw-marker"}}
+                        },
+                    }
+                ),
+            },
+        },
+    )
+    archive.save(_snapshot(1).model_copy(update={"events": events}), "完整调研", "提前停止")
+    task = view_research._Task.restore(archive.read("record-001"))
+    report = json.loads(task.report)
+    assert report["keyword"] == task.query and report["early_stop"] == {"reason_code": "trend_down"}
+    assert report["stage_results"]["trend"]["data"] == {"direction": "down"}
+    assert "raw-marker" not in task.report
