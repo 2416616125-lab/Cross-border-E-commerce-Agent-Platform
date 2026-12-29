@@ -140,7 +140,8 @@ def test_request_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     def timeout(request: Request, seconds: float) -> bytes:
         raise TimeoutError(MARKER)
 
-    def fail(url: str) -> None:
+    def fail(url: str, *, connect_timeout: int) -> None:
+        assert 0 < connect_timeout <= 5
         raise RuntimeError(url)
 
     monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=fail))

@@ -900,6 +900,14 @@ def _valid_record_id(value: str) -> str:
 
 
 def _authorized_scalar(path: tuple[str, ...], text: str) -> bool:
+    if path == ("created",) and re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?", text
+    ):
+        try:
+            datetime.fromisoformat(text)
+            return True
+        except ValueError:
+            return False
     privacy = analyze_privacy(text)
     if privacy.original_export_allowed:
         return True

@@ -3,21 +3,25 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from threading import Lock
 from uuid import uuid4
 
 from jun_commerce.domain.shared.accounts import (
     Account,
     AccountAuditEntry,
     AccountDisabledError,
-    AccountRepositoryPort,
     AccountSession,
     AccountType,
+    AccountUnitOfWork,
+    AccountWork,
+    AuthenticationError,
     FeatureCode,
     InvalidCredentialsError,
+    LoginThrottledError,
     PasswordHasherPort,
-    SessionRepositoryPort,
+    has_feature,
     require_account_type,
+    require_feature,
+    validate_new_password,
 )
 from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 
@@ -33,67 +37,103 @@ def _token_hash(token: str) -> str:
 class AccountService:
     def __init__(
         self,
-        accounts: AccountRepositoryPort,
-        sessions: SessionRepositoryPort,
+        work: AccountUnitOfWork,
         hasher: PasswordHasherPort,
         *,
         session_ttl: timedelta = timedelta(hours=8),
         clock: Callable[[], datetime] = _now,
     ) -> None:
-        self._accounts = accounts
-        self._sessions = sessions
+        self._work = work
         self._hasher = hasher
         self._ttl = session_ttl
         self._clock = clock
-        # Serialize issuance with disable and read-modify-write operations.
-        self._lock = Lock()
+        self._dummy = hasher.hash(secrets.token_urlsafe(24))
+
+    def _check_password(
+        self, tx: AccountWork, username: str, account: Account | None, password: str
+    ) -> AuthenticationError | None:
+        key = _token_hash(username)
+        state = tx.attempts.load(key)
+        now = self._clock()
+        if seconds := state.retry_after(now):
+            return LoginThrottledError(seconds)
+        valid = self._hasher.verify(password, account.password_hash if account else self._dummy)
+        if valid and account and account.is_active:
+            tx.attempts.clear(key)
+            return None
+        failed = state.failed(now)
+        tx.attempts.record(key, failed)
+        if seconds := failed.retry_after(now):
+            return LoginThrottledError(seconds)
+        return InvalidCredentialsError()
 
     def login(self, username: str, password: str) -> tuple[str, Account]:
-        candidate = self._accounts.by_username(username.strip())
-        if not candidate or not self._hasher.verify(password, candidate.password_hash):
+        username = username.strip()
+        if not username or "\x00" in username or len(username) > 128:
             raise InvalidCredentialsError
-        with self._lock:
-            account = self._accounts.get(candidate.account_id)
-            if not account.is_active:
-                raise AccountDisabledError
-            token = secrets.token_urlsafe(32)
-            self._sessions.save(
-                AccountSession(_token_hash(token), account.account_id, self._clock() + self._ttl)
-            )
-            return token, account
+        with self._work.transaction() as tx:
+            account = tx.accounts.by_username(username)
+            error = self._check_password(tx, username, account, password)
+            if error is None and account is not None:
+                token = secrets.token_urlsafe(32)
+                tx.sessions.save(
+                    AccountSession(
+                        _token_hash(token), account.account_id, self._clock() + self._ttl
+                    )
+                )
+                return token, account
+        # Commit the failed attempt before reporting a rejected credential.
+        raise error or InvalidCredentialsError()
 
     def logout(self, token: str) -> None:
-        with self._lock:
-            self._sessions.revoke(_token_hash(token))
+        with self._work.transaction() as tx:
+            tx.sessions.revoke(_token_hash(token))
+
+    def _session(self, tx: AccountWork, token: str) -> AccountSession:
+        session = tx.sessions.get(_token_hash(token))
+        if not session or session.revoked or session.expires_at <= self._clock():
+            raise InvalidCredentialsError
+        return session
 
     def authenticate_token(self, token: str) -> Account:
-        with self._lock:
-            session = self._sessions.get(_token_hash(token))
-            if not session or session.revoked or session.expires_at <= self._clock():
-                raise InvalidCredentialsError
-            account = self._accounts.get(session.account_id)
+        with self._work.transaction(write=False) as tx:
+            session = self._session(tx, token)
+            account = tx.accounts.get(session.account_id)
             if not account.is_active:
                 raise AccountDisabledError
             return account
 
+    def _current(self, tx: AccountWork, actor: Account, token: str | None) -> Account:
+        current = tx.accounts.get(actor.account_id)
+        if (
+            not actor.is_active
+            or not current.is_active
+            or current.account_type != actor.account_type
+        ):
+            raise PermissionDenied("Inactive or changed account")
+        if token is not None and self._session(tx, token).account_id != current.account_id:
+            raise InvalidCredentialsError
+        return current
+
     def list_accounts(self, actor: Account) -> tuple[Account, ...]:
-        require_account_type(actor, AccountType.ADMIN)
-        return self._accounts.list_accounts()
+        with self._work.transaction(write=False) as tx:
+            require_account_type(self._current(tx, actor, None), AccountType.ADMIN)
+            return tx.accounts.list_accounts()
 
     def colleagues(self, actor: Account, feature: FeatureCode) -> tuple[str, ...]:
-        """Only names of active co-workers eligible for assignment to the same job."""
-        from jun_commerce.domain.shared.accounts import has_feature, require_feature
-
-        require_feature(actor, feature)
-        return tuple(
-            sorted(a.username for a in self._accounts.list_accounts() if has_feature(a, feature))
-        )
+        """Only active co-workers eligible for assignment to the same job."""
+        with self._work.transaction(write=False) as tx:
+            require_feature(self._current(tx, actor, None), feature)
+            return tuple(
+                sorted(a.username for a in tx.accounts.list_accounts() if has_feature(a, feature))
+            )
 
     def list_audit_entries(self, actor: Account) -> tuple[AccountAuditEntry, ...]:
-        require_account_type(actor, AccountType.ADMIN)
-        return self._accounts.audit_entries()
+        with self._work.transaction(write=False) as tx:
+            require_account_type(self._current(tx, actor, None), AccountType.ADMIN)
+            return tx.accounts.audit_entries()
 
-    def _save(self, actor: Account, target: Account, action: str) -> Account:
+    def _save(self, tx: AccountWork, actor: Account, target: Account, action: str) -> Account:
         features = ",".join(sorted(f.value for f in target.granted_features))
         roles = ",".join(sorted(r.value for r in target.approver_roles))
         entry = AccountAuditEntry(
@@ -104,7 +144,7 @@ class AccountService:
             f"active={target.is_active} features={features} roles={roles}",
             target.updated_at,
         )
-        self._accounts.save(target, entry)
+        tx.accounts.save(target, entry)
         return target
 
     def create_business_account(
@@ -115,10 +155,16 @@ class AccountService:
         password: str,
         granted_features: frozenset[FeatureCode],
         approver_roles: frozenset[Role] = frozenset(),
+        *,
+        token: str | None = None,
     ) -> Account:
         require_account_type(actor, AccountType.ADMIN)
+        validate_new_password(password)
+        if "\x00" in username or "\x00" in display_name:
+            raise ValueError("Invalid name")
         digest = self._hasher.hash(password)
-        with self._lock:
+        with self._work.transaction() as tx:
+            actor = self._current(tx, actor, token)
             now = self._clock()
             target = Account(
                 uuid4().hex,
@@ -132,21 +178,26 @@ class AccountService:
                 now,
                 approver_roles,
             )
-            return self._save(actor, target, "create")
+            return self._save(tx, actor, target, "create")
 
-    def _business_target(self, actor: Account, account_id: str) -> Account:
-        require_account_type(actor, AccountType.ADMIN)
-        target = self._accounts.get(account_id)
+    def _business_target(
+        self, tx: AccountWork, actor: Account, account_id: str, token: str | None
+    ) -> Account:
+        require_account_type(self._current(tx, actor, token), AccountType.ADMIN)
+        target = tx.accounts.get(account_id)
         if target.account_type is not AccountType.BUSINESS:
             raise PermissionDenied("Business target required")
         return target
 
-    def set_account_active(self, actor: Account, account_id: str, is_active: bool) -> Account:
-        with self._lock:
-            target = self._business_target(actor, account_id)
+    def set_account_active(
+        self, actor: Account, account_id: str, is_active: bool, *, token: str | None = None
+    ) -> Account:
+        with self._work.transaction() as tx:
+            target = self._business_target(tx, actor, account_id, token)
             if not is_active:
-                self._sessions.revoke_all(account_id)
+                tx.sessions.revoke_all(account_id)
             return self._save(
+                tx,
                 actor,
                 replace(target, is_active=is_active, updated_at=self._clock()),
                 "enable" if is_active else "disable",
@@ -158,10 +209,13 @@ class AccountService:
         account_id: str,
         granted_features: frozenset[FeatureCode],
         approver_roles: frozenset[Role] = frozenset(),
+        *,
+        token: str | None = None,
     ) -> Account:
-        with self._lock:
-            target = self._business_target(actor, account_id)
+        with self._work.transaction() as tx:
+            target = self._business_target(tx, actor, account_id, token)
             return self._save(
+                tx,
                 actor,
                 replace(
                     target,
@@ -171,3 +225,47 @@ class AccountService:
                 ),
                 "assign_features",
             )
+
+    def _rotate(
+        self,
+        tx: AccountWork,
+        actor: Account,
+        target: Account,
+        password: str,
+        action: str,
+        keep: str | None = None,
+    ) -> None:
+        validate_new_password(password)
+        if self._hasher.verify(password, target.password_hash):
+            raise ValueError("Choose a different password")
+        changed = replace(
+            target, password_hash=self._hasher.hash(password), updated_at=self._clock()
+        )
+        self._save(tx, actor, changed, action)
+        tx.sessions.revoke_all(target.account_id, keep=keep)
+        tx.attempts.clear(_token_hash(target.username))
+
+    def change_password(
+        self, actor: Account, current_password: str, new_password: str, *, token: str | None = None
+    ) -> None:
+        with self._work.transaction() as tx:
+            current = self._current(tx, actor, token)
+            error = self._check_password(tx, current.username, current, current_password)
+            if error is None:
+                self._rotate(
+                    tx,
+                    current,
+                    current,
+                    new_password,
+                    "change_password",
+                    _token_hash(token) if token else None,
+                )
+                return
+        raise error
+
+    def reset_password(
+        self, actor: Account, account_id: str, new_password: str, *, token: str | None = None
+    ) -> None:
+        with self._work.transaction() as tx:
+            target = self._business_target(tx, actor, account_id, token)
+            self._rotate(tx, actor, target, new_password, "reset_password")

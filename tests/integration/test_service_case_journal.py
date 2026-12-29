@@ -23,6 +23,7 @@ def _request(**fields: object) -> dict[str, object]:
     return {"request_id": uuid4().hex, **fields}
 
 
+@pytest.mark.usefixtures("account_database")
 def test_bearer_only_isolation_persistence_and_private_content(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("JUN_COMMERCE_SERVICE_DIR", str(tmp_path))
     with TestClient(create_app()) as client:
@@ -64,6 +65,7 @@ def test_bearer_only_isolation_persistence_and_private_content(tmp_path: Path, m
             == 404
         )
     with TestClient(create_app()) as restarted:
+        assert restarted.get("/api/v1/auth/me", headers=cs).status_code == 200
         cs = _login(restarted)
         assert len(restarted.get(CASES, headers=cs).json()) == 2
         turn = _request(case_id=case_id, revision=1, message="那能申请吗？")

@@ -15,7 +15,7 @@ from jun_commerce.application.product_research_service import ProductResearchSer
 from jun_commerce.application.profit_reconciliation_service import ProfitReconciliationService
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.application.supply_chain_service import SupplyChainService
-from jun_commerce.config import Settings
+from jun_commerce.config import AccountSettings, Settings
 from jun_commerce.domain.product_research.models import (
     ParsedIntent,
     PipelineStage,
@@ -23,6 +23,7 @@ from jun_commerce.domain.product_research.models import (
     ToolResult,
 )
 from jun_commerce.domain.service_compliance.ports import ApiKeyRoleResolverPort
+from jun_commerce.domain.shared.accounts import AccountStorageError
 from jun_commerce.domain.shared.control_plane import ControlPlane, Role
 from jun_commerce.domain.shared.ports import LLMPort
 from jun_commerce.domain.shared.tools import ToolRegistry, build_default_tool_registry
@@ -40,11 +41,10 @@ from jun_commerce.infrastructure.knowledge.service_compliance_golden import (
 )
 from jun_commerce.infrastructure.llm.openai_compatible import LLMProviderError, build_llm_adapter
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
-from jun_commerce.infrastructure.repositories.accounts_golden import load_golden_accounts
-from jun_commerce.infrastructure.repositories.accounts_memory import (
-    InMemoryAccountRepository,
-    InMemorySessionRepository,
-    ScryptPasswordHasher,
+from jun_commerce.infrastructure.repositories.accounts_memory import ScryptPasswordHasher
+from jun_commerce.infrastructure.repositories.accounts_postgres import (
+    PostgresAccountWork,
+    initialize_accounts,
 )
 from jun_commerce.infrastructure.repositories.ads_operations_golden import (
     build_ads_p1_service_from_golden,
@@ -147,7 +147,7 @@ class AdsScenario:
 @dataclass
 class AppContainer:
     settings: Settings
-    account_service: AccountService = field(init=False)
+    _accounts: AccountService | None = field(init=False, default=None, repr=False)
     api_key_resolver: ApiKeyRoleResolverPort
     llm: LLMPort
     tool_registry: ToolRegistry
@@ -166,21 +166,23 @@ class AppContainer:
     category: str
     erp_client: JunCommerceERPAdapter | None = None
 
-    def __post_init__(self) -> None:
-        # A configured service may be built by replacing the offline container's settings.
-        # Always give the new runtime its own sessions and credentials.
-        offline = (
-            self.settings.llm_provider == "stub"
-            and self.settings.erp_mode == "stub"
-            and self.settings.research_data_mode == "golden"
-            and self.settings.service_knowledge_mode == "golden"
-            and not self.settings.service_api_key
-        )
-        self.account_service = AccountService(
-            load_golden_accounts() if offline else InMemoryAccountRepository(),
-            InMemorySessionRepository(),
-            ScryptPasswordHasher(),
-        )
+    @property
+    def account_service(self) -> AccountService:
+        if self._accounts is None:
+            raise AccountStorageError
+        return self._accounts
+
+    def bind_accounts(self, accounts: AccountService) -> None:
+        self._accounts = accounts
+
+
+def runtime_accounts(audience: str) -> AccountService:
+    try:
+        settings = AccountSettings()
+    except ValueError:
+        raise AccountStorageError("Invalid account settings") from None
+    url = initialize_accounts(settings, seed=audience != "service")
+    return AccountService(PostgresAccountWork(url, audience), ScryptPasswordHasher())
 
 
 DEFAULT_ADS_CASE = "acc_034_weighted_vs_row_avg"
@@ -355,7 +357,7 @@ def build_workbench_container(
 ) -> AppContainer:
     """Enable online models and collection only for the local workbench.
 
-    Keep separate in-memory accounts, ERP and knowledge repositories. In particular
+    Keep ERP and knowledge repositories isolated from the configured service. In particular
     never attach production ERP credentials to the workbench's demo accounts.
     """
     provider = configured.llm_provider

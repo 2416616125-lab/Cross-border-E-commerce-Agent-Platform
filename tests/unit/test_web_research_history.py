@@ -1438,3 +1438,15 @@ def test_report_alone_never_authorizes_archiving(tmp_path):
         "调研完成",
         False,
     )
+
+
+def test_archive_allows_canonical_iso_timestamp_with_microseconds(tmp_path):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1).model_copy(update={"created": datetime(2026, 12, 29, 17, 25, 2, 123456)})
+    archive.save(item, "完整调研", "调研完成")
+    saved = archive.read(item.record_id)
+    assert saved is not None and saved.created == datetime(2026, 12, 29, 17, 25, 2, 123456)
+    assert not research_history._authorized_scalar(
+        ("created",), "2026-12-29T17:25:02.123456 4155550123"
+    )
+    assert not research_history._authorized_scalar(("other",), "2026-12-29T17:25:02.123456")

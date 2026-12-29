@@ -109,6 +109,13 @@ def test_policy_is_not_a_receipt(assertion):
 
 
 def test_configured_app_uses_only_scoped_routes_and_non_demo_credential():
+    with TestClient(create_app()) as demo:
+        result = demo.post(
+            "/api/v1/auth/login", json={"username": "cs_demo", "password": "cs_demo-demo"}
+        )
+        assert result.status_code == 200
+        replay = {"Authorization": "Bearer " + result.json()["access_token"]}
+
     settings = Settings.model_construct(service_api_key=SecretStr("configured-only"))
     with patch("jun_commerce.interfaces.api.app.get_settings", return_value=settings):
         app = create_service_app()
@@ -116,6 +123,7 @@ def test_configured_app_uses_only_scoped_routes_and_non_demo_credential():
     with TestClient(app) as client:
         endpoint = PATH + "inquiry"
         body = {"message": "退款金额", "claimed_role": "admin"}
+        assert client.post(endpoint, json=body, headers=replay).status_code == 401
         assert client.post(endpoint, json=body, headers=HEADERS).status_code == 403
         reply = client.post(endpoint, json=body, headers={"X-API-Key": "configured-only"})
         assert reply.status_code == 200

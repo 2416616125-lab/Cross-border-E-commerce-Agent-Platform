@@ -37,11 +37,29 @@ def validate_trends_proxy(raw: str | None) -> None:
     raise ValueError("仅支持 http:// 代理，请提供有效主机名")
 
 
-class Settings(BaseSettings):
+class AccountSettings(BaseSettings):
+    """Read only authentication settings when building an embedded API."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", extra="ignore", frozen=True, hide_input_in_errors=True
+    )
+    database_url: SecretStr | None = None
+    seed_demo_accounts: bool = True
+    admin_initial_password: SecretStr | None = None
+    maintainer_initial_password: SecretStr | None = None
+
+    def required_database(self) -> SecretStr:
+        if not self.database_url or not self.database_url.get_secret_value().strip():
+            raise ValueError("DATABASE_URL required")
+        return self.database_url
+
+
+class Settings(AccountSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         env_ignore_empty=True,
+        extra="forbid",
         hide_input_in_errors=True,
         allow_inf_nan=False,
         frozen=True,
@@ -79,7 +97,6 @@ class Settings(BaseSettings):
     service_api_key: SecretStr | None = None
     service_store_name: str | None = None
     service_knowledge_mode: Literal["golden", "pgvector"] = "golden"
-    database_url: SecretStr | None = None
     embedding_api_base_url: str | None = None
     embedding_api_key: SecretStr | None = None
     embedding_model: str = "bge-m3"

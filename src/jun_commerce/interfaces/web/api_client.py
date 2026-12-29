@@ -277,7 +277,12 @@ class WorkbenchApiClient:
                 response = self._client.post(path, headers=headers, json=payload, timeout=timeout)
             else:
                 response = self._client.post(path, headers=headers, json=payload)
-        self._check(response.status_code, path, "GET" if body is None else "POST")
+        self._check(
+            response.status_code,
+            path,
+            "GET" if body is None else "POST",
+            response.headers.get("Retry-After"),
+        )
         adapter: TypeAdapter[T] = TypeAdapter(schema)
         return adapter.validate_json(response.content)
 
@@ -418,11 +423,16 @@ class WorkbenchApiClient:
         return {"X-API-Key": key} if key is not None else {}
 
     @staticmethod
-    def _check(status: int, path: str, method: str) -> None:
+    def _check(status: int, path: str, method: str, retry: str | None = None) -> None:
         if not 200 <= status < 300:
             request = httpx.Request(method, path)
+            headers = {}
+            if status == 429 and retry and len(retry) <= 6 and retry.isascii() and retry.isdigit():
+                headers["Retry-After"] = str(max(1, int(retry)))
             raise httpx.HTTPStatusError(
-                f"HTTP {status}", request=request, response=httpx.Response(status, request=request)
+                f"HTTP {status}",
+                request=request,
+                response=httpx.Response(status, request=request, headers=headers),
             )
 
     def login(self, username: str, password: str) -> Row:
@@ -435,6 +445,20 @@ class WorkbenchApiClient:
             raise ValueError("无效登录响应")
         self.set_token(token)
         return {"account": result["account"]}
+
+    def change_password(self, current_password: str, new_password: str) -> None:
+        self._request(
+            "/api/v1/auth/change-password",
+            Row,
+            {"current_password": current_password, "new_password": new_password},
+        )
+
+    def admin_reset_password(self, account_id: str, new_password: str) -> None:
+        self._request(
+            f"/api/v1/admin/accounts/{_segment(account_id)}/password",
+            Row,
+            {"new_password": new_password},
+        )
 
     def logout(self) -> None:
         try:

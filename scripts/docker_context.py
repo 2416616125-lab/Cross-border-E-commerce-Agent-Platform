@@ -23,7 +23,10 @@ REQUIRED = {
         "Dockerfile",
         "pyproject.toml",
         "uv.lock",
+        "migrations/001_init_schema.sql",
+        "migrations/002_accounts_persistence.sql",
         "scripts/docker_context.py",
+        "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
         "src/jun_commerce/interfaces/web/cargo.jpg",
         "src/jun_commerce/interfaces/web/workbench.css",
     )

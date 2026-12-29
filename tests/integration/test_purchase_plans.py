@@ -279,6 +279,7 @@ def test_aggregate_budget_duplicate_batches_and_smart_edits():
         assert "人工调整" in revised["reason"]
 
 
+@pytest.mark.usefixtures("account_database")
 def test_plan_roles_and_private_preview():
     with TestClient(create_app()) as client:
         manager = login(client)
@@ -335,6 +336,7 @@ def test_deferred_zero_quantity_is_retained_as_evidence_without_creating_po():
         assert ticket["run"]["sku_key"] == "HIGH" and ticket["run"]["suggested_qty"] == 10
 
 
+@pytest.mark.usefixtures("account_database")
 def test_high_risk_plan_survives_partial_approval_and_requires_all_roles(monkeypatch, tmp_path):
     monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", str(tmp_path / "approvals.db"))
     with TestClient(create_app()) as client:

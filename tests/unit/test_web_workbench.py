@@ -592,3 +592,21 @@ def test_search_routes_children_without_exposing_write_tabs():
             assert ui.session_state["jc_target"] == "采购作业"
             assert ui.session_state["supply_ops_tab"] == tab
         assert nav.task_destination("智能采购规划") == "补货计划"
+
+
+def test_retry_after_preserved_without_sending_secrets_to_errors():
+    def transport(request):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "42", "X-Private": "private-marker"},
+            json={"detail": "private-marker"},
+        )
+
+    with WorkbenchApiClient(
+        "https://demo.invalid", transport=httpx.MockTransport(transport)
+    ) as api:
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            api.login("demo", "private-marker")
+        assert exc.value.response.headers["Retry-After"] == "42"
+        assert not exc.value.request.content and not exc.value.response.content
+        assert "X-Private" not in exc.value.response.headers and api.bearer_token is None
