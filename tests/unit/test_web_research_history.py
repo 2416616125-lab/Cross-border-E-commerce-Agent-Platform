@@ -9,7 +9,7 @@ from uuid import RFC_4122, UUID, uuid4
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from jun_commerce.interfaces.web import app, view_research
+from jun_commerce.interfaces.web import app, research_history, view_research
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.research_history import (
     Record,
@@ -1231,3 +1231,148 @@ def test_archive_preserves_only_exact_high_precision_margins():
             assert stage["data"][key] == format(number.normalize(), "f")
         for value in ("0.41555501239", "0.138001380001", "0.50000000000000000000000000001"):
             assert key not in _stage({"stage": "profit", "data": {key: value}})["data"]
+
+
+@pytest.mark.parametrize("path", ["direct", "stream", "fallback"])
+@pytest.mark.parametrize("period", ["4155550123 months", "4155550123m", "12 months", "3651d"])
+def test_trend_timeframe_projection(tmp_path, path, period):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    stage, terminal = item.events
+    stage["data"] = {"stage": "trend", "status": "completed", "data": {"timeframe": period}}
+    if path == "fallback":
+        terminal["data"]["report_markdown"] = json.dumps(
+            {"stage_results": {"trend": stage["data"]}}
+        )
+        item.events = (terminal,)
+    if path == "direct":
+        archive.save(item, "完整调研", "调研完成")
+        record_id = item.record_id
+    else:
+        task = _replay(archive, item)
+        assert task.status == "调研完成"
+        record_id = task.record_id
+    with archive._connect() as db:
+        [(body,)] = db.execute("SELECT snapshot FROM research_v1").fetchall()
+    restored = view_research._Task.restore(archive.read(record_id))
+    assert restored.stages[0]["data"] == ({"timeframe": "12m"} if period == "12 months" else {})
+    for text in (body, restored.report):
+        assert "4155550123" not in text and period not in text
+        assert ("12m" in text) == (period == "12 months")
+
+
+@pytest.mark.parametrize("field", ["inputs", "timeframe"])
+def test_timeframe_parameter_bounds(tmp_path, field):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    for period in ("4155550123m", "3651d", "3650 days"):
+        setattr(item, field, {"timeframe": period} if field == "inputs" else period)
+        if period == "3650 days":
+            archive.save(item, "完整调研", "调研完成")
+            assert "3650d" in archive.read(item.record_id).model_dump_json()
+        else:
+            with pytest.raises(SessionOnlyError):
+                archive.save(item, "完整调研", "调研完成")
+
+
+@pytest.mark.parametrize("value", ["4155550123", 4155550123, "B000000001", "165793011"])
+def test_archive_authorizes_even_new_nested_metrics_before_insert(tmp_path, value):
+    archive = ResearchHistory(tmp_path, "owner")
+    with (
+        patch.object(research_history, "_metrics", return_value={"new_metric": [{"value": value}]}),
+        pytest.raises(SessionOnlyError, match="隐私授权"),
+    ):
+        archive.save(_snapshot(1), "完整调研", "调研完成")
+    assert not (tmp_path / "history.sqlite3").exists()
+
+
+@pytest.mark.parametrize("path", ["direct", "task"])
+@pytest.mark.parametrize("partial", [True, False])
+def test_single_tool_partial_failure_without_error(tmp_path, path, partial):
+    archive = ResearchHistory(tmp_path, "owner")
+    task = view_research._Task(_MOUSE, False, inputs={"tool": "market_overview"})
+    chat = view_research.ProductResearchChatResponse(
+        intent="market_overview",
+        keyword=_MOUSE,
+        mode="single_tool",
+        answer="",
+        pipeline_stages=[],
+        report_markdown="",
+        early_stop_reason=None,
+        tool_result={"partial_failure": partial, "error": None, "data": {"total_product_count": 2}},
+    )
+    if path == "task":
+        with (
+            WorkbenchApiClient() as client,
+            patch.object(WorkbenchApiClient, "_request", return_value=chat) as request,
+        ):
+            task.run(client, archive, 0, False)
+        request.assert_called_once()
+        assert not task.storage_error and not task.error
+        assert task.status == ("部分数据缺失" if partial else "查询已完成")
+    else:
+        task.chat = chat
+        if partial:
+            with pytest.raises(SessionOnlyError):
+                archive.save(task.snapshot(), "单项查询", "查询已完成")
+        else:
+            archive.save(task.snapshot(), "单项查询", "查询已完成")
+    with archive._connect() as db:
+        assert db.execute("SELECT status FROM research_v1").fetchall() == (
+            [] if partial else [("查询已完成",)]
+        )
+
+
+@pytest.mark.parametrize("state", ["skipped", "stopped"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_pipeline_without_completed_stage_or_stop_reason(tmp_path, state, fallback):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    stage, terminal = item.events
+    stage["data"]["status"] = state
+    if fallback:
+        terminal["data"]["report_markdown"] = json.dumps(
+            {"stage_results": {"market_overview": stage["data"]}}
+        )
+        item.events = (terminal,)
+    assert _replay(archive, item).status == "未完成"
+    with pytest.raises(SessionOnlyError):
+        archive.save(item, "完整调研", "调研完成")
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    ("estimate", "expected"),
+    [
+        ({"data": {}}, ("需补充信息", False)),
+        ({"data": {"failed": True}}, ("需补充信息", False)),
+        ({"data": {"profit_margin": "0.3"}, "partial_failure": True}, ("需补充信息", False)),
+        ({"data": {"profit_margin": "0.3"}}, ("已测算", True)),
+    ],
+)
+def test_estimate_terminal_authorization(estimate, expected):
+    assert (
+        research_history.evaluate_terminal_status("", estimate, None, False, [], {}, None)
+        == expected
+    )
+
+
+def test_report_alone_never_authorizes_archiving(tmp_path):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    item.events = item.events[-1:]
+    assert _replay(archive, item).status == "未完成"
+    assert not archive.records("", "")
+    chat = view_research.ProductResearchChatResponse(
+        intent="full_pipeline",
+        mode="full_pipeline",
+        answer="",
+        pipeline_stages=[],
+        report_markdown="调研摘要",
+        early_stop_reason=None,
+    )
+    assert research_history.evaluate_terminal_status("", None, chat, True, [], {}, None) == (
+        "调研完成",
+        False,
+    )

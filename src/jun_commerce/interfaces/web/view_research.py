@@ -57,10 +57,8 @@ from jun_commerce.interfaces.web.research_history import (
     ResearchHistory,
     SessionOnlyError,
     Snapshot,
+    evaluate_terminal_status,
     is_safe_asin,
-    resolve_pipeline_stages,
-    stage_has_failure,
-    stage_is_terminal,
 )
 
 
@@ -649,27 +647,16 @@ class _Task:
         return self._final_status()
 
     def _final_status(self) -> str:
-        if self.error:
-            return "未完成"
-        if self.estimate is not None:
-            return "需补充信息" if self.estimate.get("error") else "已测算"
-        if self.pipeline:
-            effective_stages = resolve_pipeline_stages(self.stages, self.complete)
-            if not all(stage_is_terminal(row) for row in effective_stages):
-                return "未完成"
-            if any(stage_has_failure(row) for row in effective_stages):
-                return "部分数据缺失"
-        if self.stop:
-            return "提前停止"
-        if self.chat and not self.pipeline:
-            if self.chat.intent == "qna":
-                return "问答已完成"
-            if self.chat.tool_result and self.chat.tool_result.get("error"):
-                return "部分数据缺失"
-            if self.chat.mode == "qna":
-                return "需补充信息"
-            return "查询已完成"
-        return "调研完成"
+        label, _ = evaluate_terminal_status(
+            self.error,
+            self.estimate,
+            self.chat,
+            self.pipeline,
+            self.stages,
+            self.complete,
+            self.chat.early_stop_reason if self.chat else self.complete.get("early_stop_reason"),
+        )
+        return label
 
     def record(self, event: dict[str, object]) -> None:
         self.events += (event,)

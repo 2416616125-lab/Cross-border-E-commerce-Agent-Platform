@@ -358,20 +358,30 @@ def _fee_options() -> dict[str, set[str]]:
     }
 
 
+def _safe_timeframe(value: str) -> str | None:
+    if not analyze_privacy(value).original_export_allowed:
+        return None
+    period = normalize_timeframe(value)
+    if period is None or len(period) > 5 or int(period[:-1]) > 3650:
+        return None
+    return period if analyze_privacy(period).original_export_allowed else None
+
+
 def _parameter(key: str, value: str) -> str:
     if key == "asins":
         codes = value.split(",")
         if len(codes) <= 20 and all(is_safe_asin(code) for code in codes):
             return value.upper()
         raise SessionOnlyError("无效的商品编号。")
+    if key == "timeframe":
+        if period := _safe_timeframe(value):
+            return period
+        raise SessionOnlyError("时间范围无法安全归档。")
     if not analyze_privacy(value).original_export_allowed:
         raise SessionOnlyError("参数无法安全归档。")
     if key == "category_name":
         return _target(value)
-    if key == "timeframe":
-        if period := normalize_timeframe(value):
-            return period
-    elif key == "size_tier":
+    if key == "size_tier":
         return SizeTier(value).value
     elif key in {"category", "fee_schedule_version"}:
         if value in _fee_options()[key]:
@@ -433,8 +443,14 @@ def _number(key: str, value: object, bounds: tuple[int, int]) -> Decimal | None:
         return None
     if analyze_privacy(plain).detected_types not in ((), ("private_number",)):
         return None
-    ratio = Fraction(norm).limit_denominator(10_000)
-    return norm if Decimal(ratio.numerator) / Decimal(ratio.denominator) == norm else None
+    return norm if _exact_margin(norm) else None
+
+
+def _exact_margin(value: Decimal) -> bool:
+    with localcontext() as ctx:
+        ctx.prec = max(ctx.prec, len(value.as_tuple().digits))
+        ratio = Fraction(value.normalize()).limit_denominator(10_000)
+    return Decimal(ratio.numerator) / Decimal(ratio.denominator) == value
 
 
 def _fields(
@@ -460,7 +476,7 @@ def _fields(
             if isinstance(value, str) and _valid_date(value):
                 out[key] = value
         elif key == "timeframe":
-            if isinstance(value, str) and (period := normalize_timeframe(value)):
+            if isinstance(value, str) and (period := _safe_timeframe(value)):
                 out[key] = period
         elif key == "fee_schedule_version":
             if isinstance(value, str) and value in _fee_options()[key]:
@@ -614,6 +630,8 @@ def _stage(row: dict[str, Any]) -> dict[str, Any]:
         result["source"] = version
     if isinstance(data := row.get("data"), dict):
         result["data"] = _metrics(data, result["stage"], result.get("source"))
+    if "status" in row and "status" not in result:
+        raise SessionOnlyError("存在未完成的调研阶段。")
     if row.get("error"):
         result.setdefault("error", "阶段异常")
     if stage_has_failure(row) and not stage_has_failure(result):
@@ -744,6 +762,12 @@ def resolve_pipeline_stages(
     return rows
 
 
+def _stop_code(complete: Mapping[str, Any]) -> str | None:
+    stop = _report_object(complete).get("early_stop")
+    code = stop.get("reason_code") if isinstance(stop, dict) else None
+    return code if isinstance(code, str) and code in _ENUMS["early_stop_reason"] else None
+
+
 def _completion(
     data: dict[str, Any], title: str, market: str, rows: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -755,10 +779,8 @@ def _completion(
         or (isinstance(report, str) and not report.strip())
     ):
         raise SessionOnlyError("缺少可保存的调研结果。")
-    if isinstance(stop := _report_object(data).get("early_stop"), dict):
-        result.update(
-            _fields({"early_stop_reason": stop.get("reason_code")}, {"early_stop_reason"})
-        )
+    if reason := _stop_code(data):
+        result["early_stop_reason"] = reason
     if not all(stage_is_terminal(row) for row in rows):
         raise SessionOnlyError("存在未完成的调研阶段。")
     if not any(row.get("status") in {"completed", "stopped"} for row in rows):
@@ -772,15 +794,62 @@ def _completion(
     return result
 
 
-def _completed_result(row: dict[str, object]) -> bool:
+def _completed_result(row: Mapping[str, Any]) -> bool:
     data = row.get("data")
     return (
-        isinstance(data, dict)
+        not stage_has_failure(row)
+        and isinstance(data, Mapping)
         and bool(data)
-        and not data.get("failed")
-        and not row.get("error")
         and row.get("status", "completed") == "completed"
     )
+
+
+def evaluate_terminal_status(
+    error: str,
+    estimate: Mapping[str, Any] | None,
+    chat: ProductResearchChatResponse | None,
+    pipeline: bool,
+    stages: Sequence[Mapping[str, Any]],
+    complete: Mapping[str, Any],
+    early_stop_reason: str | None,
+) -> tuple[str, bool]:
+    if error or (pipeline and complete.get("error")):
+        return "未完成", False
+    if estimate is not None:
+        data = estimate.get("data")
+        if stage_has_failure(estimate) or not isinstance(data, Mapping) or not data:
+            return "需补充信息", False
+        return "已测算", True
+    if not pipeline:
+        if chat is None:
+            return "未完成", False
+        if chat.intent == "qna":
+            return "问答已完成", False
+        if chat.tool_result and stage_has_failure(chat.tool_result):
+            return "部分数据缺失", False
+        if chat.mode == "qna":
+            return "需补充信息", False
+        if not chat.tool_result or not _completed_result(chat.tool_result):
+            return "未完成", False
+        return "查询已完成", True
+
+    rows = resolve_pipeline_stages(stages, complete)
+    reason = early_stop_reason or _stop_code(complete)
+    if not rows:
+        if chat is not None and chat.report_markdown:
+            return ("提前停止" if reason else "调研完成"), False
+        return "未完成", False
+    if not all(stage_is_terminal(row) for row in rows):
+        return "未完成", False
+    if any(stage_has_failure(row) for row in rows):
+        return "部分数据缺失", False
+    states = {row["status"] for row in rows}
+    if reason:
+        if states & {"completed", "stopped"} and states <= {"completed", "stopped", "skipped"}:
+            return "提前停止", True
+    elif "completed" in states and states <= {"completed", "skipped"}:
+        return "调研完成", True
+    return "未完成", False
 
 
 def _chat_result(chat: ProductResearchChatResponse) -> ProductResearchChatResponse:
@@ -817,6 +886,57 @@ def _valid_record_id(value: str) -> str:
     if parsed.hex != value or parsed.version != 4 or parsed.variant != RFC_4122:
         raise ValueError("记录编号无效。")
     return value
+
+
+def _authorized_scalar(path: tuple[str, ...], text: str) -> bool:
+    privacy = analyze_privacy(text)
+    if privacy.original_export_allowed:
+        return True
+    key = path[-1]
+    if path == ("inputs", "asins"):
+        return all(is_safe_asin(code) for code in text.split(","))
+    if key in {"query", "keyword", "asin"} or path[-2:] == ("asins", "[]"):
+        return is_safe_asin(text)
+    if path[-3:] == ("nodes", "[]", "node_id"):
+        return any(code == text for code, _, _ in _categories())
+    if key in {"profit_margin", "profit_margin_pct"} and privacy.detected_types in (
+        (),
+        ("private_number",),
+    ):
+        try:
+            value = Decimal(text)
+        except InvalidOperation:
+            return False
+        lower, upper = _BOUNDS[key]
+        return (
+            value.is_finite()
+            and lower <= value <= upper
+            and value.adjusted() >= -4096
+            and _exact_margin(value)
+        )
+    return False
+
+
+def _authorize_snapshot_leaves(projected: Snapshot) -> None:
+    def walk(value: object, path: tuple[str, ...]) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if not path and key == "record_id":
+                    continue
+                if path == ("events", "[]", "data") and key == "report_markdown":
+                    continue
+                walk(child, (*path, key))
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, (*path, "[]"))
+        elif (
+            value is not None
+            and not isinstance(value, bool)
+            and not _authorized_scalar(path, str(value))
+        ):
+            raise SessionOnlyError("归档内容未通过隐私授权校验。")
+
+    walk(projected.model_dump(mode="json"), ())
 
 
 def project_safe_record(item: Snapshot) -> Snapshot:
@@ -881,7 +1001,7 @@ def _project_record(item: Snapshot, record_id: str) -> Snapshot:
         events.append({"event": "complete", "data": completion})
     else:
         raise ValueError("缺少结构化调研结果。")
-    return Snapshot(
+    projected = Snapshot(
         record_id=record_id,
         created=item.created,
         query=title,
@@ -894,6 +1014,8 @@ def _project_record(item: Snapshot, record_id: str) -> Snapshot:
         estimate=estimate,
         events=tuple(events),
     )
+    _authorize_snapshot_leaves(projected)
+    return projected
 
 
 class Record(BaseModel):
@@ -940,30 +1062,30 @@ class ResearchHistory:
             yield db
 
     def save(self, item: Snapshot, kind: str, status: str) -> None:
-        if item.chat is not None:
-            completed = kind == "单项查询" and status == "查询已完成"
-        elif item.estimate is not None:
-            completed = kind == "单品利润测算" and status in {"已测算", "单品测算完成"}
-        else:
-            completed = kind == "完整调研" and status in {"调研完成", "提前停止"}
         try:
             item = project_safe_record(item)
-            if completed and kind == "完整调研":
-                rows = [
-                    data for event in item.events[:-1] if isinstance(data := event["data"], dict)
-                ]
-                terminal = item.events[-1]["data"]
-                stopped = isinstance(terminal, dict) and bool(terminal.get("early_stop_reason"))
-                # _completion guarantees terminal rows and at least one completed or stopped step.
-                if any(stage_has_failure(row) for row in rows):
-                    raise SessionOnlyError("调研存在失败阶段。")
-                if status == "调研完成":
-                    completed = not stopped and all(
-                        row["status"] in {"completed", "skipped"} for row in rows
-                    )
-                else:
-                    completed = stopped
-            if not completed:
+            expected_kind = "完整调研"
+            if item.chat is not None:
+                expected_kind = "单项查询"
+            elif item.estimate is not None:
+                expected_kind = "单品利润测算"
+            rows = [data for event in item.events[:-1] if isinstance(data := event["data"], dict)]
+            terminal = item.events[-1]["data"] if item.events else {}
+            if not isinstance(terminal, dict):
+                raise SessionOnlyError("调研未完成。")
+            label, archivable = evaluate_terminal_status(
+                item.error,
+                item.estimate,
+                item.chat,
+                item.stream,
+                rows,
+                terminal,
+                terminal.get("early_stop_reason"),
+            )
+            if label == "部分数据缺失":
+                raise SessionOnlyError("调研存在失败阶段。")
+            alias = kind == "单品利润测算" and status == "单品测算完成" and label == "已测算"
+            if not archivable or kind != expected_kind or (status != label and not alias):
                 raise SessionOnlyError("仅归档已完成的调研。")
         except SessionOnlyError:
             raise
