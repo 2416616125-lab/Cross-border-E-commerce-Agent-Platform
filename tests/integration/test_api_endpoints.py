@@ -3189,3 +3189,80 @@ def test_procurement_v2_consistent_horizons(client, horizon, days):
     result = _procurement_result(client, f"{horizon} 采购预算100000元 高利润 单位贡献利润")
     assert result["status"] == "planned" and result["plans"]
     assert result["goal"]["horizon_days"] == days
+
+
+def test_online_knowledge_rules(client: TestClient, headers: dict[str, str]) -> None:
+    path = SERVICE + "knowledge/rules"
+    identifier = {"rule_id": "exchange"}
+    admin = {"X-API-Key": "key-admin"}
+    body = dict(
+        rule_id="exchange",
+        source="售后规范",
+        section="第二条",
+        title="换货",
+        text="支持换货。",
+        version="v1",
+        status="published",
+        effective_from="2026-01-01",
+        effective_to="2026-12-31",
+        region="US",
+        category="electronics",
+        allowed_roles=["cs_agent"],
+    )
+    assert client.get(path, headers=PLANNER).status_code == 403
+    assert client.post(path + "/upsert", headers=headers, json=body).status_code == 403
+    assert client.post(path + "/delete", json=identifier, headers=headers).status_code == 403
+    assert client.post(path + "/get", json=identifier, headers=headers).status_code == 404
+    for invalid in (
+        {"source": " "},
+        {"title": "buyer@example.com"},
+        {"text": "请提供身份证"},
+        {"allowed_roles": []},
+        {"rule_id": "buyer@example.com"},
+        {"parent_section": "13812345678"},
+    ):
+        response = client.post(path + "/upsert", headers=admin, json=body | invalid)
+        assert response.status_code == 422 and "buyer@example.com" not in response.text
+    created = client.post(path + "/upsert", headers=admin, json=body)
+    assert created.status_code == 200
+    rule = created.json()
+    assert rule["sha256"] == sha256("支持换货。".encode()).hexdigest()
+    assert client.post(path + "/get", json=identifier, headers=headers).json() == rule
+    assert rule in client.get(path, headers=headers).json()
+    updated = client.post(path + "/upsert", headers=admin, json=rule | {"version": "v2"})
+    assert updated.status_code == 200
+    assert client.post(path + "/get", json=identifier, headers=headers).json()["version"] == "v2"
+    assert client.post(path + "/delete", json=identifier, headers=admin).status_code == 200
+    assert client.post(path + "/delete", json=identifier, headers=admin).status_code == 404
+
+
+def test_fulfillment_gaps_preserve_explicit_counts(client, headers, service_payloads):
+    path = SERVICE + "returns/root-cause"
+    body = service_payloads["returns/root-cause"].copy()
+    body.pop("fulfilled_by_slice")
+
+    def rates():
+        result = client.post(path, headers=headers, json=body)
+        assert result.status_code == 200
+        return {
+            r["slice_value"]: r["return_rate"]["fulfilled_qty"] for r in result.json()["slices"]
+        }
+
+    assert rates() == {"B1": None, "B2": None, "B3": None}
+    # Same window, groups and SKUs as the sample, but a different observation.
+    body["records"] = [dict(row, record_id=f"other-{i}") for i, row in enumerate(body["records"])]
+    observed = client.post(path, headers=headers, json=body).json()["slices"]
+    assert observed and all(row["return_rate"]["return_rate"] is None for row in observed)
+    body["fulfilled_by_slice"] = {"B1": 95}
+    assert rates() == {"B1": 95, "B2": None, "B3": None}
+    body.pop("fulfilled_by_slice")
+    body["window_label"] = "other"
+    assert all(value is None for value in rates().values())
+    container = client.app.state.container
+    reader = Mock(return_value={"B1": 50, "B2": 45})
+    container.service_compliance_service = replace(
+        container.service_compliance_service, fulfillment_reader=reader
+    )
+    body["fulfilled_by_slice"] = {"B1": 0, "B2": None}
+    assert rates() == {"B1": 0, "B2": 45, "B3": None}
+    assert reader.call_args.args[:3] == (Role.CS_AGENT, "other", "batch")

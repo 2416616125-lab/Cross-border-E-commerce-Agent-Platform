@@ -467,3 +467,25 @@ def test_embedding_failure_hides_provider_error() -> None:
     port.embed.assert_called_once()
     assert private not in repr(port.embed.call_args)
     assert error.value.__context__ is None
+
+
+def test_online_index_refresh_and_delete() -> None:
+    local = LocalHybridKnowledgeStore()
+    local.upsert_rule(RULE)
+    assert local.list_rules() == (RULE,)
+    assert local.search(QUERY, actor_role=Role.CS_AGENT).hits
+    updated = replace(RULE, title="换货", text="支持换货。")
+    local.upsert_rule(updated, {"exchange": Decimal(1)})
+    assert local.get_rule(RULE.rule_id) == updated
+    assert not local.search(QUERY, actor_role=Role.CS_AGENT).hits
+    assert local.delete_rule(RULE.rule_id) and not local.delete_rule(RULE.rule_id)
+    assert not local.list_rules()
+
+    db = MemoryConnection()
+    store = PgVectorHybridKnowledgeStore(db, Dense())
+    store.upsert_rule(RULE)
+    assert db.calls[-1][1][-1] == "[" + ",".join(["0.1"] * 1024) + "]"
+    with pytest.raises(ValueError):
+        PgVectorHybridKnowledgeStore(db).upsert_rule(RULE)
+    migration = Path(__file__).resolve().parents[2] / "migrations/005_knowledge_hnsw_index.sql"
+    assert "USING hnsw (embedding vector_cosine_ops)" in migration.read_text()

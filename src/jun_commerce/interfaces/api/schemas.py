@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256 as digest
 from re import fullmatch
 from typing import Annotated, Literal
 
@@ -42,8 +43,9 @@ from jun_commerce.domain.profit_reconciliation.p2_governance import (
     ReportVersionSnapshot,
 )
 from jun_commerce.domain.service_compliance import p2_governance as p2
+from jun_commerce.domain.service_compliance.models import KnowledgeRule, RuleStatus
 from jun_commerce.domain.service_compliance.p1_workflows import ReturnSliceDimension
-from jun_commerce.domain.service_compliance.privacy import analyze_privacy
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy, audit_service_privacy
 from jun_commerce.domain.shared import ApprovalState, ExchangeRate, Money, StopReason
 from jun_commerce.domain.shared.accounts import AccountAuditEntry, AccountType, FeatureCode
 from jun_commerce.domain.shared.control_plane import (
@@ -875,6 +877,62 @@ Quantity = Annotated[int, Field(strict=True, ge=0)]
 SampleSize = Annotated[int, Field(strict=True, ge=1)]
 
 
+def _validate_rule_id(value: str) -> str:
+    if (
+        value.strip() != value
+        or not analyze_privacy(value).original_export_allowed
+        or not audit_service_privacy(value, is_outbound_reply=True).compliant
+    ):
+        raise ValueError("Invalid rule ID")
+    return value
+
+
+class KnowledgeRuleIdRequest(RequestModel):
+    rule_id: Annotated[str, Field(min_length=1, max_length=4096), AfterValidator(_validate_rule_id)]
+
+
+class KnowledgeRuleRequest(KnowledgeRuleIdRequest):
+    source: Text
+    section: Text
+    title: Text
+    text: Text
+    version: Text
+    status: RuleStatus
+    effective_from: date
+    effective_to: date | None = None
+    region: Text
+    category: Text
+    allowed_roles: frozenset[Role] = Field(min_length=1)
+    sha256: Text | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    parent_section: str = ""
+    chunk_index: StrictInt = Field(default=0, ge=0)
+    needs_review: StrictBool = False
+    date_expression_note: str = ""
+
+    constraints: tuple[()] = ()
+
+    def to_rule(self) -> KnowledgeRule:
+        if self.effective_to and self.effective_to < self.effective_from:
+            raise ValueError("Invalid rule dates")
+        values = self.model_dump(exclude={"rule_id", "sha256"})
+        for field in values.values():
+            if (
+                isinstance(field, str)
+                and field
+                and (
+                    not field.strip()
+                    or not analyze_privacy(field).original_export_allowed
+                    or not audit_service_privacy(field, is_outbound_reply=True).compliant
+                )
+            ):
+                raise ValueError("Invalid knowledge field")
+        return KnowledgeRule(
+            rule_id=self.rule_id,
+            sha256=self.sha256 or digest(self.text.encode()).hexdigest(),
+            **values,
+        )
+
+
 class ReturnDetail(RequestModel):
     record_id: Text
     sku: Text
@@ -891,7 +949,7 @@ class ReturnDetail(RequestModel):
 class RootCauseRequest(RequestModel):
     records: list[ReturnDetail] = Field(min_length=1)
     dimension: ReturnSliceDimension
-    fulfilled_by_slice: dict[Text, Quantity | None]
+    fulfilled_by_slice: dict[Text, Quantity | None] = Field(default_factory=dict)
     window_label: Text
     min_fulfilled_sample: SampleSize = 30
 

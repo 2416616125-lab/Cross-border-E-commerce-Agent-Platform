@@ -894,3 +894,98 @@ def test_order_and_citation_metadata_cannot_issue_instructions() -> None:
         assert result.citation_results[0].passed
         assert result.status is sc.DraftStatus.NEEDS_REVISION
         assert directive not in result.draft_text and directive not in result.order_facts_summary
+
+
+def test_chat_second_hop_keeps_scope_and_conflict_guard() -> None:
+    rule = replace(RULE, source="售后规范", section="第二条", text="支持换货。")
+    query = SearchQuery("交易", "交易", (), DAY, "US", "3C")
+    hit = LocalHybridKnowledgeStore([rule]).search(query, actor_role=Role.CS_AGENT)
+    empty = replace(hit, hits=(), filtered_out_rule_ids=("expired",))
+    store = Mock()
+    store.search.side_effect = [empty, hit, replace(empty, rule_conflicts=("conflict",))]
+    app = replace(service(), knowledge_store=store)
+    observations = []
+
+    def draft():
+        return app.generate_customer_draft(
+            "你好，请问交易",
+            order_facts=sc.OrderFactSnapshot("O-1", "智能手表", DAY, "签收"),
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            observe=observations.append,
+        )
+
+    assert draft().status is sc.DraftStatus.READY_TO_SEND
+    trace = observations[-1].retrieval_trace
+    assert trace.hop_count == 2 and trace.filtered_out_rule_ids == ("expired",)
+    assert store.search.call_count == 2
+    retry = store.search.call_args.args[0]
+    assert (retry.region, retry.category, retry.as_of) == ("US", "3C", DAY)
+    assert draft().handoff_reason == "rule_conflict"
+    assert store.search.call_count == 3
+
+
+def test_chat_translation_is_bound_to_verified_claim_and_order() -> None:
+    from unittest.mock import patch
+
+    from jun_commerce.application.service_cases import ChatTurn, Context, reply
+    from jun_commerce.domain.service_compliance.p2_governance import (
+        MultilingualReplyResult,
+        SupportedLanguage,
+    )
+
+    rule = replace(RULE, source="售后规范", section="第二条", text="支持换货。")
+    reader = Mock(return_value=("签收", False))
+    app = replace(service(rule), order_reader=reader)
+    turn = ChatTurn(
+        request_id="a" * 32,
+        message="交易",
+        context=Context(
+            language=SupportedLanguage.EN, sku="X1", quantity=2, order_no="O-1", return_no="R-2"
+        ),
+    )
+    for facts, compliant in ((True, True), (False, True), (True, False)):
+        result = MultilingualReplyResult(
+            SupportedLanguage.EN,
+            rule.text,
+            "Exchange supported. SKU X1, Quantity 2",
+            (),
+            facts,
+            compliant,
+        )
+        with patch.object(
+            ServiceComplianceService, "render_multilingual_reply", return_value=result
+        ) as render:
+            case = reply(turn, None, app, credential="staff", as_of=DAY, region="US", category="3C")
+        reader.assert_called_with("O-1", Role.CS_AGENT, "R-2")
+        args = render.call_args.kwargs
+        assert args["source_reply"] == rule.text and args["applicable_rules"] == (rule,)
+        assert args["order_status"] == "签收" and not args["has_refund_receipt"]
+        assert not args["anchor"].order_no
+        event = case.events[-1]
+        assert bool(event.answer.translation) == (facts and compliant)
+        assert (event.status == "需人工处理") == (not facts or not compliant)
+
+
+def test_legacy_order_reader_cannot_confirm_a_selected_return() -> None:
+    def legacy_reader(order_no: str, role: Role) -> tuple[str, bool]:
+        assert (order_no, role) == ("O-1", Role.CS_AGENT)
+        return "refunded", True
+
+    app = replace(service(RULE), order_reader=legacy_reader)
+    for selected, expected in ((None, ("refunded", True)), ("R-2", ("", False))):
+        observe = Mock()
+        app.generate_customer_draft(
+            "交易",
+            order_facts=sc.OrderFactSnapshot("O-1", "耳机", DAY, ""),
+            return_no=selected,
+            api_key="staff",
+            as_of=DAY,
+            region="US",
+            category="3C",
+            observe=observe,
+        )
+        state = observe.call_args.args[0]
+        assert (state.order_status, state.has_refund_receipt) == expected

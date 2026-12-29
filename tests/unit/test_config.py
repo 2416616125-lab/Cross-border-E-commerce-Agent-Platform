@@ -94,7 +94,7 @@ def test_safe_summary():
         supplier_catalog_path="private-marker.csv",
         **values,
     )
-    assert len(fields) == 10 and "service_api_key" in fields
+    assert len(fields) == 11 and {"service_api_key", "service_admin_api_key"} <= set(fields)
     assert all(isinstance(getattr(settings, field), SecretStr) for field in fields)
     summary = settings.safe_summary()
     assert not set(summary).intersection(fields + ["supplier_catalog_path"])
@@ -104,10 +104,13 @@ def test_safe_summary():
 
 def test_service_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SERVICE_API_KEY", "private-marker")
+    monkeypatch.setenv("SERVICE_ADMIN_API_KEY", "private-admin")
     monkeypatch.setenv("SERVICE_STORE_NAME", "private-store")
     monkeypatch.setenv("SERVICE_KNOWLEDGE_MODE", "pgvector")
     settings = get_settings()
     assert settings.service_api_key.get_secret_value() == "private-marker"
+    assert settings.service_admin_api_key.get_secret_value() == "private-admin"
+    assert "service_admin_api_key" not in settings.safe_summary()
     assert settings.service_store_name == "private-store"
     assert settings.service_knowledge_mode == "pgvector"
     assert "private-" not in str(settings.safe_summary())

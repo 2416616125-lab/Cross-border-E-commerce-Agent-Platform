@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -184,6 +184,11 @@ def analyze_return_root_cause(
             min_fulfilled_sample=min_fulfilled_sample,
             observation_mature=observation_mature,
         )
+        if not rate.fulfilled_qty:
+            warning = "履约量未知，履约样本不足，退货率未知，不能据此认定质量问题"
+            if rate.low_sample_warning:
+                warning += "；" + rate.low_sample_warning
+            rate = replace(rate, low_sample_warning=warning)
         slices.append(
             ReturnRootCauseSlice(
                 dimension,
