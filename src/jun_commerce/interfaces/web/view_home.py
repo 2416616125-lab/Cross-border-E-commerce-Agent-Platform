@@ -23,8 +23,8 @@ from jun_commerce.interfaces.web.presentation import (
     numbers,
     panel,
     sections,
+    shortcut_destination,
     svg_uri,
-    task_destination,
 )
 
 # Prefer one primary action per module. The picker includes all authorized tasks.
@@ -89,7 +89,7 @@ def _shortcuts(links: dict[str, str]) -> None:
     with panel("launch", "快速开始"):
         pinned = st.session_state.get("jc_pinned")
         if pinned:
-            pinned = list(dict.fromkeys(map(task_destination, pinned)))
+            pinned = list(dict.fromkeys(map(shortcut_destination, pinned)))
         selected = (
             [item for item in pinned if item in links] if pinned is not None else list(links)[:6]
         )
@@ -152,12 +152,9 @@ def _activity(links: dict[str, str], gaps: int | None, awaiting: int = 0) -> Non
         "智能客服": ("headset_mic", "智能客服", "查看对话和回复建议"),
         "选品问答": ("manage_search", "选品调研", research_status),
         "投放分析": ("campaign", "投放分析", "按归因窗口检查转化"),
-        "合规预审": ("verified_user", "合规预审", "核对材料与适用条款"),
     }
-    if "采购审批" not in links and "采购执行" in links:
-        status["采购执行"] = ("local_shipping", "采购执行", "查看采购单与运行进度")
-    if "智能客服" in links:
-        status.pop("合规预审")
+    if "采购审批" not in links and "采购作业" in links:
+        status["采购作业"] = ("local_shipping", "采购作业", "查看采购计划、执行与到货进度")
     with panel("feed"):
         with st.container(key="jc_feed_head", horizontal=True, vertical_alignment="center"):
             st.html("<h3>工作动态</h3>")

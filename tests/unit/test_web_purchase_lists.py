@@ -116,7 +116,7 @@ def test_no_eligible_supplier_keeps_reason_without_enabling_an_order(stock_page)
     catalog.reviews = {item.sku: result, "NO-QUOTE": select_supplier([])}
     catalog.quotes = [q for q in catalog.quotes if q.stock_source == "预算示例"]
     with patch.object(WorkbenchApiClient, "supplier_screening", return_value=catalog):
-        page.sidebar.radio[1].set_value("采购计划").run()
+        page.sidebar.radio[1].set_value("采购作业").run()
         assert not page.exception and not page.error
         assert "未提供报价" in markup(page) and "资质待审核" in markup(page)
         assert not any(b.label == "提交采购计划" for b in page.button)
@@ -152,7 +152,12 @@ def test_editor_budget_withdraw_resubmit_and_status_preserve_plan_and_reason(sto
     page, client = stock_page
     click(page, "计算补货计划")
     click(page, "带入采购表单")
-    assert page.main.radio(key="jc_task").options == ["采购计划", "补货草稿"]
+    assert page.segmented_control(key="supply_ops_selection").options == [
+        "计划编制",
+        "待执行与撤回",
+        "在途与到货",
+        "补货草稿",
+    ]
     assert any("供应商比较与推荐理由" in item.label for item in page.expander)
     assert any("推荐 SUP-B" in item.value for item in page.text)
     assert "综合得分" in markup(page) and "SUP-A" in markup(page)
@@ -188,7 +193,7 @@ def test_editor_budget_withdraw_resubmit_and_status_preserve_plan_and_reason(sto
     next(t for t in page.text_input if t.label == "计划名称").input("促销调整")
     click(page, "保存修改")
     assert client.procurement_plans()[0]["status"] == "withdrawn"
-    page.sidebar.radio[1].set_value("采购执行").run()
+    page.segmented_control(key="supply_ops_selection").set_value("待执行与撤回").run()
     click(page, "重新发起")
     assert next(b for b in page.button if b.label == "执行采购计划").disabled
     (result,) = client.procurement_plans()
@@ -198,11 +203,14 @@ def test_editor_budget_withdraw_resubmit_and_status_preserve_plan_and_reason(sto
     assert not client.pending_purchases()
 
 
-@pytest.mark.parametrize(("scope", "section"), [("execute", "采购执行"), ("status", "采购状态")])
+@pytest.mark.parametrize(
+    ("scope", "section"), [("execute", "待执行与撤回"), ("status", "在途与到货")]
+)
 def test_plan_list_search_date_range_reset_and_pages(stock_page, scope, section):
     page, client = stock_page
     plans = _sample_plans(client)
-    page.sidebar.radio[1].set_value(section).run()
+    page.sidebar.radio[1].set_value("采购作业").run()
+    page.segmented_control(key="supply_ops_selection").set_value(section).run()
     assert not page.exception
     assert "以各批次的审批和 ERP 回执为准" not in markup(page)
     assert "刷新采购状态" not in {b.label for b in page.button}
@@ -381,12 +389,16 @@ def test_status_actions_require_plan_and_confirmation(state, grant):
         client.supply_chain_resume.assert_not_called()
 
 
-def test_legacy_segment_switch_updates_navigation_without_creating_a_draft(stock_page):
+def test_segment_switch_keeps_operations_open_without_creating_a_draft(stock_page):
     page, client = stock_page
-    page.sidebar.radio[1].set_value("采购计划").run()
+    page.sidebar.radio[1].set_value("采购作业").run()
     with patch.object(WorkbenchApiClient, "supply_chain_replenish") as draft:
         page.segmented_control(key="supply_ops_selection").set_value("补货草稿").run()
-        assert not page.exception and page.main.radio(key="jc_task").value == "补货草稿"
+        assert (
+            not page.exception
+            and page.segmented_control(key="supply_ops_selection").value == "补货草稿"
+        )
+        assert page.sidebar.radio[1].value == "采购作业"
         assert page.text_input(key="replenish_sku").value == ""
         draft.assert_not_called()
     assert not client.procurement_plans()

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+from jun_commerce.interfaces.web import presentation as nav
 from jun_commerce.interfaces.web import view_supply
 from jun_commerce.interfaces.web.api_client import Row, WorkbenchApiClient
 from jun_commerce.interfaces.web.app import build_navigation
@@ -243,7 +244,7 @@ def test_safety_only_grants(client: WorkbenchApiClient) -> None:
     login(client, "admin")
     client.admin_create_account("quality", "Quality", "quality-demo", ["service:safety_compliance"])
     client.logout()
-    assert build_navigation(login(client, "quality")) == ["客服、退货与合规"]
+    assert build_navigation(login(client, "quality")) == ["管理分析"]
     assert client.service_metrics([])["fact_accuracy_rate"] is None
     denied(lambda: client.service_inquiry("退货"))
     denied(lambda: client.knowledge_search("退货"))
@@ -534,3 +535,60 @@ def test_procurement_v2_page(grant):
         view_supply.supply(MagicMock(), grants)
         assert planning.called == visible
         assert stock.called == (grant == "supply_chain:view")
+
+
+def test_consolidated_navigation_and_search():
+    assert nav.sections(nav.ADMIN, set()) == ["账号管理", "权限变更审计"]
+    assert nav.sections(nav.MAINTAINER, set()) == ["运行与工具", "动作账本", "策略与版本复算"]
+    for module, query, destination in [
+        (nav.ADMIN, "审批角色", "账号管理"),
+        (nav.ADMIN, "新建业务账号", "账号管理"),
+        (nav.MAINTAINER, "工具清单", "运行与工具"),
+        (nav.MAINTAINER, "回滚", "策略与版本复算"),
+    ]:
+        assert list(nav.search_results([module], set(), query)) == [(module, destination)]
+    grants = {"service:support", "service:safety_compliance"}
+    assert nav.sections(nav.SERVICE, grants) == ["智能客服", "客诉处理", "退货处理", "退货根因分析"]
+    assert not nav.sections(nav.SERVICE, {"service:safety_compliance"})
+    assert not list(nav.search_results([nav.SERVICE], grants, "合规预审"))
+
+
+def test_search_routes_children_without_exposing_write_tabs():
+    research = {"research:use"}
+    assert nav.sections(nav.RESEARCH, research) == [
+        "选品问答",
+        "单项调研",
+        "完整调研",
+        "调研记录与报告",
+    ]
+    with patch.object(nav, "st") as ui:
+        ui.session_state = {}
+        for name in (
+            "市场概览",
+            "趋势分析",
+            "类目穿透",
+            "竞品分析",
+            "评论分析",
+            "关键词研究",
+            "单品利润测算",
+            "供应商寻源",
+            "综合评分",
+        ):
+            nav.go(*next(nav.search_results([nav.RESEARCH], research, name)))
+            assert ui.session_state["jc_target"] == "单项调研"
+            assert ui.session_state["rs_tool"] == name
+        read = {"supply_chain:view"}
+        assert nav.sections(nav.SUPPLY, read) == ["补货计划", "采购作业", "采购分析"]
+        assert nav.sections(nav.SUPPLY, {"approval:decide"}) == ["采购审批"]
+        for name, tab in [
+            ("采购计划", "计划编制"),
+            ("采购执行", "待执行与撤回"),
+            ("采购状态", "在途与到货"),
+            ("补货草稿", "补货草稿"),
+        ]:
+            if name in ("采购执行", "补货草稿"):
+                assert not list(nav.search_results([nav.SUPPLY], read, name))
+            nav.go(*next(nav.search_results([nav.SUPPLY], {"supply_chain:buy"}, name)))
+            assert ui.session_state["jc_target"] == "采购作业"
+            assert ui.session_state["supply_ops_tab"] == tab
+        assert nav.task_destination("智能采购规划") == "补货计划"

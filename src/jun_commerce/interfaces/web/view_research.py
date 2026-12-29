@@ -2174,15 +2174,39 @@ _TOOL_GROUP = {tool: group for group, tools in _TOOL_GROUPS.items() for tool in 
 def _tool_selector(ui: ModuleType) -> str:
     state = ui.session_state
     target = state.get("jc_target")
-    if target in _TOOL_GROUP:
+    targeted = target in _TOOL_GROUP
+    if targeted:
         state["rs_tool"] = state.pop("jc_target")
     current = state.get("rs_tool")
+    sync = targeted or state.get("_rs_synced_tool") != current
+
+    def selection_default(key: str, value: str) -> str | None:
+        # Let Streamlit initialize new widgets. Restore existing ones before rendering.
+        if key not in state:
+            return value
+        if sync or state[key] is None:
+            state[key] = value
+        return None
+
     group = _TOOL_GROUP.get(current, "市场与趋势")
-    chosen = ui.segmented_control("调研方向", list(_TOOL_GROUPS), default=group) or group
+    chosen = (
+        ui.segmented_control(
+            "调研方向",
+            list(_TOOL_GROUPS),
+            key="rs_tool_group",
+            default=selection_default("rs_tool_group", group),
+        )
+        or group
+    )
     tools = _TOOL_GROUPS[chosen]
     default = current if current in tools else tools[0]
-    tool = ui.segmented_control("调研工具", tools, default=default) or default
+    key = f"rs_tool_pick_{chosen}"
+    tool = (
+        ui.segmented_control("调研工具", tools, key=key, default=selection_default(key, default))
+        or default
+    )
     state["rs_tool"] = tool
+    state["_rs_synced_tool"] = tool
     return tool
 
 

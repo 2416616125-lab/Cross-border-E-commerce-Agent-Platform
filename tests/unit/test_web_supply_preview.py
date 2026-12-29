@@ -60,7 +60,8 @@ def test_acc_011_013_preview_has_policy_and_supplier_scores_without_a_draft(page
         assert not page.main.radio
         assert any("综合得分" in el.proto.body for el in page.get("html"))
         _click(page, "带入采购表单")
-        assert page.sidebar.radio[1].value == "采购计划"
+        assert page.sidebar.radio[1].value == "采购作业"
+        assert page.segmented_control(key="supply_ops_selection").value == "计划编制"
         assert page.multiselect[0].value == [result.sku]
         assert page.number_input[0].value == result.suggested_qty
         assert page.selectbox[-1].value == "SUP-B"
@@ -259,8 +260,8 @@ def test_stock_failure_never_substitutes_a_draft_for_a_read_only_calculation(pag
         assert not page.main.radio
         assert "提交补货草稿" not in {b.label for b in page.button}
         assert any("暂无可用的库存快照" in i.value for i in page.info)
-        page.sidebar.radio[1].set_value("采购计划").run()
-        page.main.radio(key="jc_task").set_value("补货草稿").run()
+        page.sidebar.radio[1].set_value("采购作业").run()
+        page.segmented_control(key="supply_ops_selection").set_value("补货草稿").run()
         assert [b.label for b in page.form_submit_button] == ["提交补货草稿"]
         _click(page, "提交补货草稿")
         assert any("请填写商品编号" in w.value for w in page.warning)

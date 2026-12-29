@@ -110,14 +110,19 @@ def test_shortcuts_sync_navigation_survive_reruns_and_expire_at_logout(page: App
     page.multiselect(key="shortcut_choices").set_value(chosen).run()
     _click(page, "结算对账")
     assert [r.value for r in page.sidebar.radio] == [PROFIT, "结算对账"]
-    assert {b.label for b in page.form_submit_button} == {"预览整月调整", "保存跟进", "争议预审"}
+    assert page.segmented_control(key="bill_view").value == "账单与回款"
+    assert not page.form_submit_button
+    page.segmented_control(key="bill_view").set_value("月末复核锁定").run()
+    assert [b.label for b in page.form_submit_button] == ["预览整月调整"]
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
+    assert {b.label for b in page.form_submit_button} == {"保存跟进", "争议预审"}
     assert not page.main.radio and "P-82" in _html(page)
     _click(page, "工作台")
     assert page.multiselect(key="shortcut_choices").value == chosen
     _click(page, "补货计划")
     assert page.sidebar.radio[0].value == SUPPLY
     assert not page.metric and not page.dataframe
-    page.toggle(key="stock_compare").set_value(True).run()
+    page.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     assert page.sidebar.radio[1].value == "补货计划"
     _click(page, "生成采购方案")
     assert page.session_state["purchase_preview"]["executed_orders"] == 0
@@ -191,6 +196,7 @@ def test_home_activity_and_shortcuts_open_existing_views_without_submitting(page
             _click(page, "工作台")
         _click(page, "结算对账")
         assert page.sidebar.radio[1].value == "结算对账"
+        page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
         assert not page.main.radio and "结算差异" in _html(page)
         assert "jc_events" not in page.session_state
         chat.assert_not_called()
@@ -216,6 +222,7 @@ def test_ad_experiment_and_dispute_are_explicit_review_requests(page: AppTest, m
     monkeypatch.setattr(WorkbenchApiClient, "operations", record)
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.sidebar.radio[1].set_value("结算对账").run()
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
     assert not any(action == "fee" for action, _, _ in calls)
     _fill_evidence(page)
     next(t for t in page.text_input if t.label == "费率版本").input("old")
@@ -258,7 +265,7 @@ def test_research_summary_uses_percentage_points_and_handles_partial_reports() -
 def test_plan_edits_restore_conditions_and_keep_the_selected_plan(page: AppTest) -> None:
     _login(page)
     _click(page, "补货计划")
-    page.toggle(key="stock_compare").set_value(True).run()
+    page.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     query = "未来30天 预算8万元 高利润 单位贡献利润"
     next(x for x in page.text_area if x.label == "采购目标").input(query)
     _click(page, "生成采购方案")
@@ -278,7 +285,8 @@ def test_each_purchase_approval_requires_its_own_decision_and_confirmation(page:
     _login(page)
     _click(page, "采购审批")
     assert not any(b.label == "启动运行" for b in page.button)
-    page.sidebar.radio[1].set_value("采购计划").run()
+    page.sidebar.radio[1].set_value("采购作业").run()
+    assert page.segmented_control(key="supply_ops_selection").value == "计划编制"
     page.text_input[0].input("多款采购")
     page.multiselect[0].set_value(["store-A_T恤_白_M", "TEE-RD-S"]).run()
     page.number_input[0].set_value(240).run()
@@ -287,7 +295,8 @@ def test_each_purchase_approval_requires_its_own_decision_and_confirmation(page:
     assert not page.checkbox[0].value
     page.checkbox[0].check().run()
     _click(page, "执行采购计划")
-    assert page.sidebar.radio[1].value == "采购状态"
+    assert page.sidebar.radio[1].value == "采购作业"
+    assert page.segmented_control(key="supply_ops_selection").value == "在途与到货"
     _click(page, "前往采购审批")
     tickets = [b.key.removeprefix("approve-") for b in page.button if b.label == "批准"]
     assert len(set(tickets)) == 2 and "CNY 2,400.00" in _html(page)
@@ -298,7 +307,8 @@ def test_each_purchase_approval_requires_its_own_decision_and_confirmation(page:
         page.text_area[0].input("引用 " + ticket)
         _click(page, "确认批准")
         assert ticket not in _html(page)
-    page.sidebar.radio[1].set_value("采购状态").run()
+    page.sidebar.radio[1].set_value("采购作业").run()
+    page.segmented_control(key="supply_ops_selection").set_value("在途与到货").run()
     assert "待下单" in _html(page)
     for _ in tickets:
         batch = next(x for x in page.selectbox if x.label == "处理批次")
@@ -318,6 +328,7 @@ def test_permission_change_discards_previous_workspace(
     _login(page)
     page.sidebar.radio[0].set_value(PROFIT).run()
     page.sidebar.radio[1].set_value("结算对账").run()
+    page.segmented_control(key="bill_view").set_value("差异跟进与预审").run()
     _fill_evidence(page)
     _click(page, "争议预审")
     assert page.success and "jc_events" in page.session_state and "P-82" in _html(page)
@@ -352,7 +363,8 @@ def test_service_history_is_redacted_and_return_rates_keep_unknowns(page: AppTes
     assert "buyer@example.test" not in rendered + str(history)
     assert "退货流程" not in str(page.session_state["jc_events"])
     page.sidebar.radio[1].set_value("退货根因分析").run()
-    page.main.radio[0].set_value("手工录入明细").run()
+    source = next(c for c in page.segmented_control if c.label == "分析数据")
+    source.set_value("手工录入明细").run()
     _click(page, "退货归因")
     assert all(label in _html(page) for label in ("1.05%", "20.00%", "履约量未知", "100.0%"))
     _click(page, "退出登录")
@@ -361,16 +373,15 @@ def test_service_history_is_redacted_and_return_rates_keep_unknowns(page: AppTes
 
 def test_policy_replay_keeps_active_version_and_level(page: AppTest) -> None:
     _login(page, "maintainer")
-    assert page.sidebar.radio[1].value == "运行概览" and "golden-v1" in _html(page)
-    page.sidebar.radio[1].set_value("策略治理").run()
+    assert page.sidebar.radio[1].value == "运行与工具" and "golden-v1" in _html(page)
+    _click(page, "多版本复算")
+    assert page.sidebar.radio[1].value == "策略与版本复算"
     assert "golden-v1" in _html(page) and "半自动" in _html(page)
     assert next(b for b in page.button if b.label == "设置自主级别").disabled
-    _click(page, "多版本复算")
-    assert page.sidebar.radio[1].value == "版本记录与复算"
     _click(page, "执行复算")
     _, rows = page.session_state["policy_result"]
     assert rows[0]["policy_version"] == "golden-v1" and rows[0]["outcome"] == "approval"
-    page.sidebar.radio[1].set_value("策略治理").run()
+    page.sidebar.radio[1].set_value("策略与版本复算").run()
     assert "采购经理" in _html(page) and "半自动" in _html(page)
 
 
@@ -415,16 +426,27 @@ def test_account_links_use_the_chosen_user_and_never_submit_changes(page: AppTes
         patch.object(WorkbenchApiClient, "admin_set_account_status") as status,
         patch.object(WorkbenchApiClient, "admin_assign_features") as features,
     ):
-        for label, section, field in [
-            ("调整权限", "功能权限", "edit_user"),
-            ("账号启停", "账号启停", "status_user"),
-            ("查看授权记录", "权限变更审计", "audit_user"),
-        ]:
-            page.button(key="user_show_1").click().run()
-            user = page.session_state["account_chosen"]
+        assert page.sidebar.radio[1].value == "账号管理"
+        row = [b for b in page.button if (b.key or "").startswith("user_show_")][1]
+        account_id = row.key.removeprefix("user_show_")
+        user = row.proto.help.removeprefix("查看 ").removesuffix(" 的权限")
+        for label in ("调整功能权限", "账号启停", "查看授权记录"):
+            page.button(key=row.key).click().run()
+            assert page.session_state["account_chosen"] == user
             _click(page, label)
-            assert page.sidebar.radio[1].value == section
-            assert page.selectbox(key=field).value == user
+            if label == "查看授权记录":
+                assert page.sidebar.radio[1].value == "权限变更审计"
+                assert page.selectbox(key="audit_user").value == user
+            else:
+                assert page.sidebar.radio[1].value == "账号管理"
+                assert any(t.value.endswith(" · " + user) for t in page.text)
+                if label == "调整功能权限":
+                    assert [b.label for b in page.form_submit_button] == ["保存完整授权"]
+                    assert any(
+                        (m.key or "").startswith(f"edit-{account_id}-") for m in page.multiselect
+                    )
+                else:
+                    assert page.button(key="status-" + account_id).disabled
             page.sidebar.radio[1].set_value("账号管理").run()
         status.assert_not_called()
         features.assert_not_called()

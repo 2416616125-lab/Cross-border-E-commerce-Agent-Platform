@@ -2,6 +2,7 @@
 
 from datetime import date
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import pytest
 from streamlit.testing.v1 import AppTest
@@ -39,7 +40,18 @@ def test_single_research_tools_are_independent(view, stage):
     view.sidebar.radio[0].set_value(RESEARCH).run()
     view.sidebar.radio[1].set_value("单项调研").run()
     label = RESEARCH_STAGE_NAMES[stage] if stage != "profit" else "单品利润测算"
-    view.main.radio(key="jc_task").set_value(label).run()
+    assert not any(r.key == "jc_task" for r in view.main.radio)
+    group = {
+        "market_overview": "市场与趋势",
+        "trend": "市场与趋势",
+        "category": "市场与趋势",
+        "competitor": "竞品与评论",
+        "review": "竞品与评论",
+        "keyword": "竞品与评论",
+    }.get(stage, "利润与寻源")
+    view.segmented_control[0].set_value(group).run()
+    view.segmented_control[1].set_value(label).run()
+    assert view.session_state["rs_tool"] == label
     with patch.object(WorkbenchApiClient, "research_pipeline_stream") as pipeline:
         if stage == "profit":
             click(view, "带入无线鼠标示例")
@@ -60,7 +72,7 @@ def test_single_research_tools_are_independent(view, stage):
             assert view.sidebar.radio[1].value == "调研记录与报告"
             assert label in markup(view)
             click(view, "返回调研")
-            assert view.main.radio(key="jc_task").value == label
+            assert view.segmented_control[1].value == label
             if stage == "score":
                 assert [number.value for number in view.number_input] == [80] * 5
         pipeline.assert_not_called()
@@ -68,7 +80,7 @@ def test_single_research_tools_are_independent(view, stage):
 
 def test_smart_choice_to_manual_release_approvals_and_arrivals(view):
     view.sidebar.radio[0].set_value(SUPPLY).run()
-    view.toggle(key="stock_compare").set_value(True).run()
+    view.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     next(x for x in view.text_area if x.label == "采购目标").input(
         "未来30天 预算10万元 高利润 单位贡献利润"
     )
@@ -79,7 +91,8 @@ def test_smart_choice_to_manual_release_approvals_and_arrivals(view):
     assert view.session_state["plan_choice"] == chosen["plan_id"]
     with patch.object(WorkbenchApiClient, "procurement_v2_plan") as replan:
         click(view, "提交采购计划")
-        assert view.sidebar.radio[1].value == "采购计划"
+        assert view.sidebar.radio[1].value == "采购作业"
+        assert view.segmented_control(key="supply_ops_selection").value == "计划编制"
         assert "已提交" in markup(view)
         assert all(row["sku_key"] in markup(view) for row in chosen["lines"])
         plan_id = view.selectbox(key="selected_plans").value
@@ -89,7 +102,8 @@ def test_smart_choice_to_manual_release_approvals_and_arrivals(view):
         view.checkbox(key=f"check_{plan_id}_1").check().run()
         click(view, "执行采购计划")
         replan.assert_not_called()
-    assert view.sidebar.radio[1].value == "采购状态"
+    assert view.sidebar.radio[1].value == "采购作业"
+    assert view.segmented_control(key="supply_ops_selection").value == "在途与到货"
     assert "待审批" in markup(view)
     click(view, "前往采购审批")
     for _ in range(2):
@@ -97,7 +111,8 @@ def test_smart_choice_to_manual_release_approvals_and_arrivals(view):
         assert "审批金额" in markup(view) and "预计到货" in markup(view)
         view.text_area[0].input("已核对单价")
         click(view, "确认批准")
-    view.sidebar.radio[1].set_value("采购状态").run()
+    view.sidebar.radio[1].set_value("采购作业").run()
+    view.segmented_control(key="supply_ops_selection").set_value("在途与到货").run()
     for _ in range(2):
         assert "待下单" in markup(view)
         view.checkbox[0].check().run()
@@ -133,7 +148,8 @@ def test_smart_choice_to_manual_release_approvals_and_arrivals(view):
 
 def test_manual_plan_edit_supplier_and_sku_budget_guard(view):
     view.sidebar.radio[0].set_value(SUPPLY).run()
-    view.sidebar.radio[1].set_value("采购计划").run()
+    view.sidebar.radio[1].set_value("采购作业").run()
+    view.segmented_control(key="supply_ops_selection").set_value("计划编制").run()
     view.text_input[0].input("春季备货")
     view.multiselect[0].set_value(["store-A_T恤_白_M", "TEE-RD-S"]).run()
     view.number_input[0].set_value(999999).run()
@@ -152,21 +168,23 @@ def test_manual_plan_edit_supplier_and_sku_budget_guard(view):
 
 def test_smart_draft_preserves_quotes_and_closes_original_preview(view):
     view.sidebar.radio[0].set_value(SUPPLY).run()
-    view.toggle(key="stock_compare").set_value(True).run()
+    view.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     click(view, "生成采购方案")
     click(view, "保存为草稿")
-    assert view.sidebar.radio[1].value == "采购计划"
+    assert view.sidebar.radio[1].value == "采购作业"
+    assert view.segmented_control(key="supply_ops_selection").value == "计划编制"
     assert view.selectbox[1].disabled
     click(view, "提交采购计划")
     view.sidebar.radio[1].set_value("补货计划").run()
-    view.toggle(key="stock_compare").set_value(True).run()
+    view.segmented_control(key="stock_mode").set_value("预算方案规划（V2）").run()
     click(view, "查看已生成的采购计划")
     assert "已提交" in markup(view)
 
 
 def test_manual_batches_and_low_supplier_minimum(view):
     view.sidebar.radio[0].set_value(SUPPLY).run()
-    view.sidebar.radio[1].set_value("采购计划").run()
+    view.sidebar.radio[1].set_value("采购作业").run()
+    view.segmented_control(key="supply_ops_selection").set_value("计划编制").run()
     view.text_input[0].input("分批补货")
     view.multiselect[0].set_value(["TEE-RD-S"]).run()
     view.number_input[0].set_value(72).run()
@@ -215,7 +233,14 @@ def test_pending_po_displays_separate_coverage_and_rejection_allows_a_new_plan(v
     def calculate():
         view.sidebar.radio[1].set_value("补货计划").run()
         click(view, "计算补货计划")
-        return {m.label: m.value for m in view.metric}
+        strip = next(
+            h.proto.body
+            for h in view.get("html")
+            if 'class="jc-numbers"' in h.proto.body and "<span>建议补货量</span>" in h.proto.body
+        )
+        return {
+            cell.findtext("span"): cell.findtext("strong") for cell in ElementTree.fromstring(strip)
+        }
 
     assert calculate()["建议补货量"] == "240"
     click(view, "带入采购表单")
@@ -230,10 +255,12 @@ def test_pending_po_displays_separate_coverage_and_rejection_allows_a_new_plan(v
     assert "待审批 240 件" in " ".join(c.value for c in view.caption)
     assert "采购中" in markup(view)
     assert "带入采购表单" not in [b.label for b in view.button]
-    view.sidebar.radio[1].set_value("采购执行").run()
+    view.sidebar.radio[1].set_value("采购作业").run()
+    view.segmented_control(key="supply_ops_selection").set_value("待执行与撤回").run()
     assert not any(b.label in ("启动运行", "执行采购计划") for b in view.button)
     assert not any("运行恢复" in e.label for e in view.expander)
-    view.sidebar.radio[1].set_value("采购计划").run()
+    view.sidebar.radio[1].set_value("采购作业").run()
+    view.segmented_control(key="supply_ops_selection").set_value("计划编制").run()
     view.multiselect[0].set_value(["store-A_T恤_白_M"]).run()
     assert next(b for b in view.button if b.label == "提交采购计划").disabled
     assert not next(b for b in view.button if b.label == "保存为草稿").disabled

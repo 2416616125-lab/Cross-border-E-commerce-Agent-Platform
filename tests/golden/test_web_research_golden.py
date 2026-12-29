@@ -107,8 +107,11 @@ def test_acc_002_005_006_007_010_023_configured_web_pipeline() -> None:
         assert "维生素AD (US)" in report and "SearchApi (Amazon Search)" in report
         assert "利润率 0.43" in report and "来源" in report and "置信度" in report
         assert "search-marker" not in report and "golden." not in report
-        assert "商品样本 1 条" in str(ui.text.call_args_list)
-        assert "USD 29.00" in str(ui.text.call_args_list)
+        summary = next(
+            call.args[0] for call in ui.html.call_args_list if "商品样本" in call.args[0]
+        )
+        assert "<dt>商品样本</dt><dd>1</dd>" in summary
+        assert "<dt>中位价</dt><dd>USD 29.00</dd>" in summary
         assert ui.dataframe.call_args_list[0].args[0][0]["ASIN"] == "B0LOCAL123"
         assert "评论样本 1 条" in str(ui.text.call_args_list)
         assert ui.dataframe.call_args_list[1].args[0][0]["报价"] == "USD 3.14"
@@ -134,7 +137,7 @@ def test_acc_002_005_006_007_010_023_configured_web_pipeline() -> None:
         single = MagicMock()
         single.chat_input.return_value = "市场概览 维生素AD"
         synchronous(api, single)
-        assert "USD 29.00" in str(single.text.call_args_list)
+        assert "USD 29.00" in str(single.html.call_args_list)
         assert "SearchApi (Amazon Search)" in str(single.text.call_args_list)
         assert len(calls) == 8
 

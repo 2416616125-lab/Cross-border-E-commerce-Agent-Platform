@@ -160,7 +160,8 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
     # Simulate a record created by a release that still archived chat questions.
     session.archive.save(session.task.snapshot(), session.task.kind, session.task.status)
     page.sidebar.radio[1].set_value("单项调研").run()
-    page.main.radio(key="jc_task").set_value("单品利润测算").run()
+    page.segmented_control[0].set_value("利润与寻源").run()
+    assert page.segmented_control[1].value == "单品利润测算"
     next(b for b in page.button if b.label == "带入无线鼠标示例").click().run()
     next(b for b in page.button if b.label == "仅测算利润").click().run()
     page.sidebar.radio[1].set_value("完整调研").run()

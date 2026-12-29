@@ -54,11 +54,6 @@ from jun_commerce.interfaces.web.service_records import (
     stamp,
 )
 
-from .view_service_analytics import history_audit as _history
-from .view_service_analytics import service_metrics as _metrics
-
-__all__ = ["_history", "_metrics", "service"]
-
 _ACTIONS = {
     "unknown_language": "未识别到支持的语言",
     "review_draft": "请人工复核退款执行回执",

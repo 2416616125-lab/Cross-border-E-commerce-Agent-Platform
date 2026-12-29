@@ -76,7 +76,8 @@ def test_price_only_query_opens_estimator_and_invalid_data_stays_local(monkeypat
     page.sidebar.radio[1].set_value("选品问答").run()
     page.chat_input[0].set_value("计算一下卖 $29.99 的利润").run()
     next(b for b in page.button if b.label == "去补充利润参数").click().run()
-    assert not page.exception and page.main.radio(key="jc_task").value == "单品利润测算"
+    assert not page.exception and page.sidebar.radio[1].value == "单项调研"
+    assert page.segmented_control[1].value == "单品利润测算"
     assert page.text_input(key="calc_selling_price").value == "29.99"
     with (
         patch.object(WorkbenchApiClient, "research_profit") as estimate,
