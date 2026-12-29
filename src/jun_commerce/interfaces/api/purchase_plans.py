@@ -32,7 +32,7 @@ from jun_commerce.domain.supply_chain.models import (
     SalesWindow,
 )
 from jun_commerce.domain.supply_chain.supplier_scoring import SupplierExclusion
-from jun_commerce.infrastructure.erp import ERPStubAdapter
+from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
 from jun_commerce.infrastructure.erp.procurement_snapshot import Snapshot
 from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
 from jun_commerce.infrastructure.repositories.purchase_plans import (
@@ -52,8 +52,13 @@ from jun_commerce.infrastructure.repositories.supply_chain_memory import (
 from .deps import AppContainer, SupplyScenario
 
 
-def _attach_stock(container: AppContainer, erp: ERPStubAdapter, snapshot: Snapshot) -> None:
+def _attach_stock(
+    container: AppContainer, erp: ERPStubAdapter | JunCommerceERPAdapter, snapshot: Snapshot
+) -> None:
     # Use separate inventory repositories but the same PO store, checkpoint lock and approval plane.
+    if isinstance(erp, JunCommerceERPAdapter) and snapshot.source == "模拟 ERP":
+        container.supply_cases = {}
+        return
     products = snapshot.products
     sales = {}
     inventory = {}
@@ -86,7 +91,8 @@ def _attach_stock(container: AppContainer, erp: ERPStubAdapter, snapshot: Snapsh
                 candidates.append(q.candidate())
         suppliers[row.sku] = tuple(candidates)
         excluded[row.sku] = tuple(exclusions)
-    erp.include_suppliers(q.supplier_id for options in suppliers.values() for q in options)
+    if isinstance(erp, ERPStubAdapter):
+        erp.include_suppliers(q.supplier_id for options in suppliers.values() for q in options)
     service = replace(
         container.supply_chain_service,
         sales_repo=InMemorySalesRepository(sales),
@@ -154,6 +160,8 @@ def _catalog(container: AppContainer, snapshot: Snapshot | None = None) -> Scree
                 recommended=not rank,
                 budget=rule.budget,
             )
+    if isinstance(container.supply_chain_service.erp_port, JunCommerceERPAdapter):
+        return ScreenedCatalog(quotes=list(quotes.values()), reviews=reviews)
     for scenario in load_procurement_v2_cases().values():
         for item in scenario.port.facts:
             if item.sku_key in seen:
@@ -204,7 +212,12 @@ def plan_service(
     )
     try:
         snapshot = None
-        if isinstance(erp, ERPStubAdapter) and not container.settings.service_api_key:
+        restore_receipt = None
+        if (
+            isinstance(erp, (ERPStubAdapter, JunCommerceERPAdapter))
+            and not container.settings.service_api_key
+        ):
+            restore_receipt = erp.restore_confirmation
             snapshot = store.stock()
             _attach_stock(container, erp, snapshot)
         sources: dict[str, tuple[SupplyChainService, date]] = {}
@@ -214,7 +227,7 @@ def plan_service(
             store,
             container.supply_chain_service,
             lambda: _catalog(container, snapshot),
-            erp.restore_confirmation if isinstance(erp, ERPStubAdapter) else None,
+            restore_receipt,
             sources,
         )
     except BaseException:

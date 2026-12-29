@@ -1,13 +1,14 @@
 """Read-only Jun Commerce API v5.1.0 with local simulated PO receipts."""
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from threading import Lock
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from jun_commerce.config import Settings
@@ -28,7 +29,7 @@ from jun_commerce.domain.supply_chain.purchase_order import (
     PurchaseOrderStatus,
 )
 
-from .stub import ERPStubAdapter
+from .stub import ERPStubAdapter, _confirmation
 
 Transport = Callable[[str, str, dict[str, str], dict[str, object] | None, float], tuple[int, str]]
 ERP_ENDPOINTS: dict[str, tuple[str, str]] = {
@@ -74,6 +75,26 @@ _HISTORY_FIELDS = {"date", "source", "rate", "base_currency", "quote_currency", 
 
 class ERPAdapterError(Exception):
     """Public errors never include request or response data."""
+
+
+def validate_erp_base_url(raw: str) -> str:
+    if not isinstance(raw, str) or not raw or re.search(r"[\s\x00-\x1f\x7f]", raw):
+        raise ValueError("Invalid ERP base URL")
+    try:
+        parts = urlsplit(raw)
+        if (
+            parts.scheme == "https"
+            and parts.hostname
+            and parts.username is None
+            and parts.password is None
+            and not parts.query
+            and not parts.fragment
+            and parts.port != 0
+        ):
+            return raw.rstrip("/")
+    except ValueError:
+        pass
+    raise ValueError("Invalid ERP base URL")
 
 
 def _decimal(value: object) -> Decimal:
@@ -153,7 +174,7 @@ class JunCommerceERPAdapter:
     ) -> None:
         self._control_plane = control_plane
         self._po_repositories = po_repositories
-        self._base_url = base_url.rstrip("/")
+        self._base_url = validate_erp_base_url(base_url)
         self._app_id = app_id
         self._app_secret = app_secret
         self._transport = transport or _transport
@@ -162,12 +183,20 @@ class JunCommerceERPAdapter:
         self._expires = 0.0
         self._auth_lock = Lock()
         self._po_lock = Lock()
+        self._sequence: int = 0
         self._orders: dict[str, tuple[PurchaseOrder, ERPReceipt]] = {}
 
     def __repr__(self) -> str:
         return "JunCommerceERPAdapter()"
 
     def authenticate(self) -> str:
+        if (
+            not self._app_id
+            or not self._app_id.strip()
+            or not self._app_secret
+            or not self._app_secret.strip()
+        ):
+            raise ValueError("Missing ERP HTTP configuration")
         with self._auth_lock:
             now = monotonic()
             if self._token and now < self._expires:
@@ -340,6 +369,38 @@ class JunCommerceERPAdapter:
             if not items or type(total) is not int or offset >= total:
                 return False
 
+    def owns_receipt_number(self, po_number: str) -> bool:
+        return (
+            isinstance(po_number, str)
+            and re.fullmatch(r"LOCAL-PO-0*[1-9][0-9]*", po_number) is not None
+        )
+
+    def restore_confirmation(self, order: PurchaseOrder) -> None:
+        if self._control_plane is None or not self._po_repositories:
+            raise ValueError("Read-only ERP adapter cannot restore PO confirmations")
+        receipt, seq = _confirmation(order, self.owns_receipt_number)
+        key = order.idempotency_key
+        with self._po_lock:
+            existing = self._orders.get(key)
+            if existing is not None:
+                if _order_terms(existing[0]) == _order_terms(order) and existing[1] == receipt:
+                    return
+                raise ValueError("Conflicting ERP confirmation")
+            if any(saved.po_number == receipt.po_number for _, saved in self._orders.values()):
+                raise ValueError("Duplicate ERP confirmation number")
+            self._orders[key] = (order, receipt)
+            self._sequence = max(self._sequence, seq)
+
+    def snapshot_state(self) -> tuple[int, dict[str, tuple[PurchaseOrder, ERPReceipt]]]:
+        with self._po_lock:
+            return self._sequence, self._orders.copy()
+
+    def restore_state(
+        self, snapshot: tuple[int, dict[str, tuple[PurchaseOrder, ERPReceipt]]]
+    ) -> None:
+        with self._po_lock:
+            self._sequence, self._orders = snapshot[0], snapshot[1].copy()
+
     def create_purchase_order(self, po: PurchaseOrder) -> ERPReceipt:
         """Simulate only the submission marked by the control plane. No remote write."""
         with self._po_lock:
@@ -415,8 +476,9 @@ class JunCommerceERPAdapter:
             raise PermissionDenied("Active PO execution required for new ERP confirmation")
         if not self._supplier_exists(po.supplier_id):
             return ERPReceipt(None, ERPReceiptStatus.REJECTED, "Unknown supplier", key)
+        self._sequence += 1
         receipt = ERPReceipt(
-            f"LOCAL-PO-{len(self._orders) + 1:06d}",
+            f"LOCAL-PO-{self._sequence:06d}",
             ERPReceiptStatus.CONFIRMED,
             "Local simulation only",
             key,
@@ -433,20 +495,13 @@ def build_erp_adapter(
 ) -> ERPPort | JunCommerceERPAdapter:
     if settings.erp_mode == "stub":
         return ERPStubAdapter(valid_suppliers=())
-    url = settings.erp_base_url
+    url = validate_erp_base_url(settings.erp_base_url or "")
     app_id = settings.erp_app_id
     secret = settings.erp_app_secret
-    if (
-        not url
-        or not url.strip()
-        or not app_id
-        or not app_id.strip()
-        or not secret
-        or not secret.get_secret_value().strip()
-    ):
+    if not app_id or not app_id.strip() or not secret or not secret.get_secret_value().strip():
         raise ValueError("Missing ERP HTTP configuration")
     return JunCommerceERPAdapter(
-        url.strip(),
+        url,
         app_id,
         secret.get_secret_value(),
         control_plane=control_plane,

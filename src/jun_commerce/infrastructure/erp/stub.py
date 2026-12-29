@@ -1,8 +1,32 @@
-from collections.abc import Iterable
+import re
+from collections.abc import Callable, Iterable
 from threading import Lock
 
 from jun_commerce.domain.shared.money import Money
-from jun_commerce.domain.supply_chain import ERPReceipt, ERPReceiptStatus, PurchaseOrder
+from jun_commerce.domain.supply_chain import (
+    ERPReceipt,
+    ERPReceiptStatus,
+    PurchaseOrder,
+    PurchaseOrderStatus,
+)
+
+_Confirmed = dict[str, tuple[tuple[str, str, int, int, str], ERPReceipt]]
+
+
+def _confirmation(order: PurchaseOrder, owns: Callable[[str], bool]) -> tuple[ERPReceipt, int]:
+    receipt = order.erp_receipt
+    if (
+        order.status is not PurchaseOrderStatus.CONFIRMED
+        or order.erp_submission_attempted is not True
+        or receipt is None
+        or receipt.status is not ERPReceiptStatus.CONFIRMED
+        or receipt.idempotency_key != order.idempotency_key
+        or not isinstance(receipt.po_number, str)
+    ):
+        raise ValueError("Expected ERP confirmation")
+    if not owns(receipt.po_number):
+        raise ValueError("Foreign ERP confirmation")
+    return receipt, int(receipt.po_number.rsplit("-", 1)[1])
 
 
 class ERPStubAdapter:
@@ -12,7 +36,7 @@ class ERPStubAdapter:
         self._suppliers = frozenset(valid_suppliers)
         self._prefix = f"{prefix}-{year}"
         self._lock = Lock()
-        self._confirmed: dict[str, tuple[tuple[str, str, int, int, str], ERPReceipt]] = {}
+        self._confirmed: _Confirmed = {}
         self._sequence = 0
 
     def include_suppliers(self, ids: Iterable[str]) -> None:
@@ -20,15 +44,15 @@ class ERPStubAdapter:
         with self._lock:
             self._suppliers = self._suppliers.union(ids)
 
+    def owns_receipt_number(self, po_number: str) -> bool:
+        return (
+            isinstance(po_number, str)
+            and re.fullmatch(re.escape(self._prefix) + r"-0*[1-9][0-9]*", po_number) is not None
+        )
+
     def restore_confirmation(self, order: PurchaseOrder) -> None:
-        """Restore committed demo receipts without making a submission."""
-        receipt = order.erp_receipt
-        if receipt is None or not receipt.po_number:
-            raise ValueError("Expected ERP confirmation")
-        if not receipt.po_number.startswith(self._prefix + "-"):
-            raise ValueError("Foreign ERP confirmation")
+        receipt, seq = _confirmation(order, self.owns_receipt_number)
         with self._lock:
-            self._sequence = max(self._sequence, int(receipt.po_number.rsplit("-", 1)[1]))
             payload = (
                 order.sku_key,
                 order.supplier_id,
@@ -36,7 +60,23 @@ class ERPStubAdapter:
                 order.unit_price.cents,
                 order.unit_price.currency,
             )
+            existing = self._confirmed.get(order.idempotency_key)
+            if existing is not None:
+                if existing == (payload, receipt):
+                    return
+                raise ValueError("Conflicting ERP confirmation")
+            if any(saved.po_number == receipt.po_number for _, saved in self._confirmed.values()):
+                raise ValueError("Duplicate ERP confirmation number")
             self._confirmed[order.idempotency_key] = (payload, receipt)
+            self._sequence = max(self._sequence, seq)
+
+    def snapshot_state(self) -> tuple[int, _Confirmed]:
+        with self._lock:
+            return self._sequence, self._confirmed.copy()
+
+    def restore_state(self, snapshot: tuple[int, _Confirmed]) -> None:
+        with self._lock:
+            self._sequence, self._confirmed = snapshot[0], snapshot[1].copy()
 
     def create_purchase_order(self, po: PurchaseOrder) -> ERPReceipt:
         return self.submit_raw(

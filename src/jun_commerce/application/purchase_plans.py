@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from threading import RLock
 from typing import Annotated, Literal, Protocol
 from uuid import uuid4
@@ -42,6 +44,7 @@ from jun_commerce.domain.shared.control_plane import (
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.supply_chain import (
     CheckpointStatus,
+    ERPReceiptStatus,
     PurchaseOrder,
     PurchaseOrderStatus,
     SupplierSelectionResult,
@@ -291,6 +294,10 @@ class PurchasePlans:
                     snapshot = getattr(owner, "_purchase_rollback", None)
                     if snapshot:
                         undo.append(snapshot())
+            snapshot_erp = getattr(self._erp, "snapshot_state", None)
+            restore_erp = getattr(self._erp, "restore_state", None)
+            if callable(snapshot_erp) and callable(restore_erp):
+                undo.append(partial(restore_erp, snapshot_erp()))
             try:
                 with self.store.transaction():
                     self._refresh()
@@ -470,7 +477,10 @@ class PurchasePlans:
             if (
                 approval.state is not ApprovalState.EXECUTED
                 or run.status is not CheckpointStatus.COMPLETED
+                or order.erp_submission_attempted is not True
                 or not order.erp_receipt
+                or order.erp_receipt.status is not ERPReceiptStatus.CONFIRMED
+                or order.erp_receipt.idempotency_key != order.idempotency_key
                 or order.erp_receipt.po_number != run.erp_po_no
                 or not run.arrival_tracking
                 or run.arrival_tracking.erp_po_no != run.erp_po_no
@@ -518,13 +528,22 @@ class PurchasePlans:
             service.control_plane.restore_purchase_approval(approval, state.ledger)
         except InvalidStateTransitionError as exc:
             raise PlanConflictError from exc
+        if order.status is PurchaseOrderStatus.CONFIRMED:
+            assert order.erp_receipt is not None
+            number = order.erp_receipt.po_number
+            owns = getattr(self._erp, "owns_receipt_number", None)
+            if owns is None or owns(number):
+                self._restore_receipt(order)
+            elif not isinstance(number, str) or not re.fullmatch(
+                r"(?:LOCAL-PO|PO-[0-9]{4})-0*[1-9][0-9]*", number
+            ):
+                raise ValueError("Foreign ERP confirmation")
+            # A different simulator's receipt remains authoritative only in the repositories.
         if current == run and local == order:
             return
         service.po_repo.save(order)
         assert service.checkpoint_repo is not None
         service.checkpoint_repo.save(run)
-        if order.status is PurchaseOrderStatus.CONFIRMED:
-            self._restore_receipt(order)
 
     def _open_purchases(self, *, retry_key: str | None = None) -> dict[str, list[OpenPurchase]]:
         """Read in the caller's transaction. Plan POs also appear in the checkpoint store."""

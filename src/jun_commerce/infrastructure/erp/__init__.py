@@ -5,6 +5,7 @@ from .jun_commerce_erp import (
     build_erp_adapter,
     parse_exchange_rate,
     parse_money,
+    validate_erp_base_url,
 )
 from .stub import ERPStubAdapter
 
@@ -16,4 +17,5 @@ __all__ = [
     "build_erp_adapter",
     "parse_exchange_rate",
     "parse_money",
+    "validate_erp_base_url",
 ]

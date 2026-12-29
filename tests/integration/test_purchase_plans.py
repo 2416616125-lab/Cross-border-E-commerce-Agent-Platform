@@ -8,11 +8,16 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from jun_commerce.application.procurement_v2_service import ProcurementV2Service
+from jun_commerce.config import Settings
+from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.domain.supply_chain.models import InTransitShipment
-from jun_commerce.infrastructure.erp import ERPStubAdapter
+from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
 from jun_commerce.interfaces.api.app import create_app
+from jun_commerce.interfaces.api.deps import build_default_container
+from jun_commerce.interfaces.api.purchase_plans import plan_service
 
 BASE = "/api/v1/procurement"
 PLANS = BASE + "/plans"
@@ -890,3 +895,121 @@ def test_sqlite_preview_cross_worker_and_restart(monkeypatch, tmp_path):
         assert plan.is_success
     with TestClient(create_app()) as restarted:
         assert restarted.post(PLANS, json=body, headers=login(restarted)).json() == plan.json()
+
+
+def _purchase_container(http):
+    if not http:
+        return build_default_container()
+    return build_default_container(
+        Settings.model_construct(
+            llm_provider="stub",
+            erp_mode="http",
+            erp_base_url="https://erp.invalid/demo",
+            erp_app_id="sample",
+            erp_app_secret=SecretStr("sample"),
+        )
+    )
+
+
+def _confirm_imported(plans, sku, expected):
+    service = plans.service
+    erp = service.erp_port
+    quote = next(q for q in plans.catalog().quotes if q.sku_key == sku)
+    with plans.replenishing(sku, sku):
+        run = service.submit_plan_line(
+            key=sku,
+            actor_role=Role.PLANNER,
+            sku_key=sku,
+            supplier_id=quote.supplier_id,
+            qty=60,
+            unit_price=quote.unit_price,
+            order_date=date(2026, 12, 26),
+            eta=date(2027, 1, 3),
+            rationale="补货",
+            purchase_review=service.preview_purchase(sku, quote, 60, quote.carton, Role.PLANNER),
+        )
+    with plans.tracking(None, approval_id=run.approval_id, action="批准"):
+        service.approve_purchase_order(run.po_id, Role.APPROVER_MANAGER)
+    assert erp.snapshot_state() == (0, {})
+    with (
+        patch.object(
+            plans.store, "save_standalone_execution", side_effect=RuntimeError("save failed")
+        ),
+        pytest.raises(RuntimeError, match="save failed"),
+        plans.tracking(None, run_id=run.run_id, action="执行"),
+    ):
+        assert service.resume_run(run.run_id, actor_role=Role.PLANNER).erp_po_no == expected
+    assert erp.snapshot_state() == (0, {})
+    assert service.get_checkpoint(run.run_id) == run
+    with plans.tracking(None, run_id=run.run_id, action="执行"):
+        done = service.resume_run(run.run_id, actor_role=Role.PLANNER)
+        assert done.erp_po_no == expected
+    erp.restore_state((0, {}))
+    plans.sync()
+    assert erp.snapshot_state()[1][sku][1].po_number == expected
+    return done
+
+
+@pytest.mark.parametrize("first_http", [True, False])
+def test_switch_erp_and_restore_imported_stock(tmp_path, monkeypatch, first_http):
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", str(tmp_path / "switch.db"))
+    container = _purchase_container(True)
+    plans = plan_service(container)
+    try:
+        assert not container.supply_cases and not plans.catalog().quotes
+        sample = plans.store.stock()
+        assert sample.source == "模拟 ERP"
+        plans.store.import_stock(sample.model_copy(update={"source": "ERP 接口"}))
+    finally:
+        plans.store.close()
+
+    numbers = {True: "LOCAL-PO-000001", False: "PO-2026-0001"}
+    runs = {}
+    for http, sku in [(first_http, "MSE-WL-BK"), (not first_http, "MSE-WL-WH")]:
+        container = _purchase_container(http)
+        original = container.supply_chain_service
+        plans = plan_service(container)
+        try:
+            assert plans.service is not original
+            if http:
+                assert {q.stock_source for q in plans.catalog().quotes} == {"ERP 接口"}
+            for previous in runs.values():
+                assert plans.service.get_checkpoint(previous.run_id) == previous
+                assert plans.open_purchases()[previous.sku_key][0].erp_po_no == previous.erp_po_no
+            with patch.object(
+                JunCommerceERPAdapter,
+                "list_suppliers",
+                return_value={"items": [{"supplier_id": "ERP-01A"}, {"supplier_id": "ERP-01B"}]},
+            ) as suppliers:
+                runs[http] = _confirm_imported(plans, sku, numbers[http])
+                assert suppliers.call_count == (2 if http else 0)
+        finally:
+            plans.store.close()
+
+    for http, run in runs.items():
+        plans = plan_service(_purchase_container(http))
+        try:
+            assert len(plans.open_purchases()) == 2
+            seq, orders = plans.service.erp_port.snapshot_state()
+            assert seq == 1 and set(orders) == {run.idempotency_key}
+            assert orders[run.idempotency_key][1].po_number == numbers[http]
+        finally:
+            plans.store.close()
+
+    plans = plan_service(_purchase_container(False))
+    try:
+        entry = plans.store.standalone_executions()[0]
+        entry.order = replace(
+            entry.order, erp_receipt=replace(entry.order.erp_receipt, po_number="EXT-999")
+        )
+        entry.run = replace(
+            entry.run,
+            erp_po_no="EXT-999",
+            arrival_tracking=replace(entry.run.arrival_tracking, erp_po_no="EXT-999"),
+        )
+        plans.store.save_standalone_execution(entry)
+    finally:
+        plans.store.close()
+    for http in (True, False):
+        with pytest.raises(ValueError, match="Foreign ERP confirmation"):
+            plan_service(_purchase_container(http))

@@ -195,7 +195,29 @@ def test_commit_failure_restores_draft_and_sequence():
         assert plans.service.po_repo.get_by_idempotency_key(key) is None
         assert plane.get_approval(draft.approval_id).state.value == "approved"
         with plans.tracking(None, run_id=draft.run_id, action="执行"):
-            assert plans.service.resume_run(draft.run_id, actor_role=Role.PLANNER).po_id
+            po = plans.service.resume_run(draft.run_id, actor_role=Role.PLANNER)
+            assert po.po_id
+        with plans.tracking(None, approval_id=po.approval_id, action="批准"):
+            plans.service.approve_purchase_order(po.po_id, Role.APPROVER_MANAGER)
+        erp = plans.service.erp_port
+        assert erp.snapshot_state() == (0, {})
+        with (
+            patch.object(plans.store, "transaction", failed_commit),
+            pytest.raises(RuntimeError, match="commit failed"),
+            plans.tracking(None, run_id=po.run_id, action="执行"),
+        ):
+            done = plans.service.resume_run(po.run_id, actor_role=Role.PLANNER)
+            assert done.erp_po_no == "PO-2026-0001"
+            assert erp.snapshot_state()[0] == 1
+        assert erp.snapshot_state() == (0, {})
+        assert plans.service.get_checkpoint(po.run_id) == po
+        assert not plans.service.po_repo.get(po.po_id).erp_submission_attempted
+        assert plane.get_approval(po.approval_id).state.value == "approved"
+        with plans.tracking(None, run_id=po.run_id, action="执行"):
+            assert (
+                plans.service.resume_run(po.run_id, actor_role=Role.PLANNER).erp_po_no
+                == "PO-2026-0001"
+            )
     finally:
         plans.store.close()
 
