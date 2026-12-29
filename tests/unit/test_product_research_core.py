@@ -715,9 +715,25 @@ class ProductResearchP1Tests(TestCase):
                 ],
             },
         )
-        self.assertEqual(result.praise_points, ("quiet", "Quiet clicks"))
+        self.assertIs(result, rules)
+        samples = [
+            ("positive", "Quiet clicks and smooth scrolling"),
+            ("negative", "broken hinge"),
+            ("mixed", "Great fit"),
+            ("positive", "Great fit but not waterproof"),
+            ("positive", "Private user@example.com"),
+            ("positive", "Private [email]"),
+        ]
+        for invalid in (False, True, -1, 6, 0.0, "0", 1, 2, 3, 4, 5):
+            result = merge_review_insights(rules, samples, {"praise_indices": [invalid]})
+            self.assertIs(result, rules)
+        result = merge_review_insights(
+            rules, samples, {"praise_indices": [0, 0], "pain_indices": [0, 1, 2]}
+        )
+        self.assertEqual(result.praise_points, ("quiet", samples[0][1]))
         self.assertEqual(result.pain_points, ("broken", "broken hinge"))
         self.assertEqual(result.improvement_suggestions, rules.improvement_suggestions)
+        self.assertEqual(result.insight_source, "llm_assisted")
 
     def test_unrated_review_validation(self) -> None:
         sample = ReviewSample("x", None, "durable", US, sentiment="positive", aspect="Build")

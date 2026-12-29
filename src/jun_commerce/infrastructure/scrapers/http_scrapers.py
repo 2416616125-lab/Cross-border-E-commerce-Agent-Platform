@@ -67,14 +67,32 @@ _SITES = {
 Transport = Callable[[str, dict[str, str], float], tuple[int, str]]
 
 
+def _body_limit(status: int) -> int:
+    return 8 * 1024 * 1024 if status == 200 else 65536
+
+
+def _read_response(response: Any, status: int) -> tuple[int, str]:
+    limit = _body_limit(status)
+    try:
+        raw = response.read(limit)
+    except Exception:
+        if not isinstance(response, HTTPError):
+            raise
+        return status, ""
+    charset = getattr(response.headers, "get_content_charset", lambda: None)()
+    encoding = charset if isinstance(charset, str) and charset.strip() else "utf-8"
+    try:
+        return status, raw.decode(encoding, errors="replace")
+    except LookupError:
+        return status, raw.decode("utf-8", errors="replace")
+
+
 def _transport(url: str, headers: dict[str, str], timeout: float) -> tuple[int, str]:
     request = Request(url)
     for name, value in headers.items():
         request.add_unredirected_header(name, value)
     with urlopen(request, timeout=timeout) as response:
-        return int(response.status), response.read().decode(
-            response.headers.get_content_charset() or "utf-8", errors="replace"
-        )
+        return _read_response(response, int(response.status))
 
 
 T = TypeVar("T")
@@ -862,7 +880,7 @@ def _trends_session(proxy: str | None) -> Transport:
 
     def send(url: str, headers: dict[str, str], timeout: float) -> tuple[int, str]:
         with opener.open(Request(url, headers=headers), timeout=timeout) as response:
-            return int(response.status), response.read().decode("utf-8", errors="replace")
+            return _read_response(response, int(response.status))
 
     return send
 
@@ -951,10 +969,8 @@ class HttpResearchDataProvider:
                 status = exc.code
                 try:
                     retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                    if exc.fp is not None and (status == 429 or 500 <= status < 600):
-                        body = exc.read(65536).decode("utf-8", errors="replace")
-                except OSError:
-                    body = ""
+                    if exc.fp is not None:
+                        status, body = _read_response(exc, status)
                 finally:
                     if exc.fp is not None:
                         exc.close()
@@ -966,6 +982,7 @@ class HttpResearchDataProvider:
             except Exception:
                 _LOG.warning("采集请求失败")
                 raise _CollectionError("请求失败") from None
+            body = body[: _body_limit(status)]
             if status == 403 or is_anti_bot_html(body):
                 if not paid and budget:
                     budget.blocked_sources.add(scope)

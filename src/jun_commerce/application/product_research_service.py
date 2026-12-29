@@ -77,6 +77,7 @@ from jun_commerce.domain.product_research.prompts import (
 )
 from jun_commerce.domain.product_research.report import (
     build_report_fallback_payload,
+    english_improvement,
     parse_report_narrative,
     render_research_report,
     report_model_input,
@@ -90,20 +91,6 @@ from jun_commerce.domain.shared.text import unwrap_json_fence
 
 if TYPE_CHECKING:
     from jun_commerce.infrastructure.scrapers.cache import ResearchTTLCache
-
-_EN_IMPROVEMENTS = {
-    "增加连接稳定性与断线重连测试": "Test connection stability and reconnection",
-    "调整握持曲线并开展长时试用": "Adjust grip contours and run extended trials",
-    "更换静音开关并复测噪声": "Fit quiet switches and retest noise",
-    "加强出厂检查与跌落测试": "Improve outgoing inspections and drop tests",
-    "优化待机功耗并验证续航": "Reduce standby power and verify battery life",
-    "优化响应延迟并测试高负载表现": "Reduce latency and test under heavy load",
-    "改进外壳用料与表面处理": "Improve housing materials and finish",
-    "增加连接稳定性测试": "Test connection stability",
-    "降低运行噪声并复测": "Reduce operating noise and retest",
-    "增加耐久测试": "Add durability tests",
-}
-
 
 _MISSING_SCHEDULE = "missing_fee_schedule"
 _UNLISTED_CATEGORY = "unlisted_referral_category"
@@ -408,7 +395,7 @@ class ProductResearchService:
         report_results = results.copy()
         if report_language == "en" and review and isinstance(review.data, ReviewAnalysis):
             suggestions = tuple(
-                _EN_IMPROVEMENTS.get(item, item) for item in review.data.improvement_suggestions
+                english_improvement(item) for item in review.data.improvement_suggestions
             )
             report_results[PipelineStage.REVIEW] = replace(
                 review, data=replace(review.data, improvement_suggestions=suggestions)

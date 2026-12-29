@@ -545,6 +545,16 @@ def compute_review_analysis(
     )
 
 
+_CONTRAST = re.compile(r"\b(?:but|however|except|although|yet)\b|但是|不过|可惜|就是", re.I)
+_NEGATION = re.compile(r"\b(?:not|never|no)\b|n['’]t\b|不|没", re.I)
+
+
+def _review_polarity(polarity: str, text: str) -> str:
+    if _CONTRAST.search(text) or (polarity == "positive" and _NEGATION.search(text)):
+        return "mixed"
+    return polarity
+
+
 def review_samples(
     analysis: ReviewAnalysis, reviews: Sequence[ReviewSample]
 ) -> list[tuple[str, str]]:
@@ -553,7 +563,7 @@ def review_samples(
         if row.asin.strip().upper() not in analysis.asins:
             continue
         decision = analyze_privacy(row.text)
-        text = decision.redacted_text[:300]
+        text = decision.redacted_text
         if not decision.sanitized_export_allowed or not text.strip():
             continue
         polarity = row.sentiment or "mixed"
@@ -564,6 +574,17 @@ def review_samples(
                 polarity = "negative"
             else:
                 polarity = "mixed"
+        if row.sentiment and row.sentiment != polarity:
+            polarity = "mixed"
+        polarity = _review_polarity(polarity, text)
+        if not decision.original_export_allowed or "[" in text or "]" in text:
+            polarity = "mixed"
+        if len(text) > 300:
+            boundaries = re.finditer(r"[。！？]|[.!?](?=\s)", text)
+            end = max((m.end() for m in boundaries if m.end() <= 300), default=0)
+            if not end:
+                continue
+            text = text[:end]
         samples.append((polarity, text))
         if len(samples) == 30:
             break
@@ -584,42 +605,32 @@ def merge_review_insights(
     pain = list(analysis.pain_points)
     fixes = list(analysis.improvement_suggestions)
     for key, bucket, points in (
-        ("praise_themes", "positive", praise),
-        ("pain_themes", "negative", pain),
+        ("praise", "positive", praise),
+        ("pain", "negative", pain),
     ):
-        items = payload.get(key)
-        if not isinstance(items, list):
+        indices = payload.get(key + "_indices")
+        if indices is None:
+            legacy = payload.get(key + "_themes")
+            if isinstance(legacy, list):
+                indices = [item.get("review_index") for item in legacy if isinstance(item, dict)]
+        if not isinstance(indices, list):
             continue
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            index = item.get("review_index")
+        for index in indices:
             if type(index) is not int or not 0 <= index < len(samples):
                 continue
             polarity, text = samples[index]
-            quote = item.get("quote")
             if (
-                polarity not in (bucket, "mixed")
-                or not isinstance(quote, str)
-                or not 2 <= len(quote) <= 80
-                or quote != quote.strip()
-                or "[" in quote
-                or "]" in quote
-                or not any(c.isalpha() for c in quote)
-                or not analyze_privacy(quote).original_export_allowed
+                _review_polarity(polarity, text) != bucket
+                or "[" in text
+                or "]" in text
+                or not any(c.isalpha() for c in text)
+                or not analyze_privacy(text).original_export_allowed
             ):
                 continue
-            for part in re.split(r"\[[^\]]*\]", text):
-                start = part.find(quote)
-                if start >= 0:
-                    verbatim = part[start : start + len(quote)]
-                    break
-            else:
-                continue
-            words = verbatim.casefold()
+            words = text.casefold()
             if any(point.casefold() == words for point in points):
                 continue
-            points.append(verbatim)
+            points.append(text)
             if bucket == "negative":
                 tokens = set(re.findall(r"[a-z]+", words))
                 matched = [
@@ -627,9 +638,9 @@ def merge_review_insights(
                 ]
                 if not matched:
                     matched = [
-                        f"核查并改进样本反馈：{verbatim}"
-                        if re.search("[㐀-鿿]", verbatim)
-                        else f"Investigate review feedback: {verbatim}"
+                        f"核查并改进样本反馈：{text}"
+                        if re.search("[㐀-鿿]", text)
+                        else f"Investigate review feedback: {text}"
                     ]
                 for fix in matched:
                     if fix not in fixes:

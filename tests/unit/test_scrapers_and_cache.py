@@ -151,6 +151,41 @@ def test_verification_pages_stop_immediately(marker):
     assert transport.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "status,challenge,calls", [(400, True, 1), (503, True, 1), (400, False, 2)]
+)
+def test_competitor_http_error_stops_only_on_challenge(status, challenge, calls):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    url = "https://www.amazon.com/dp/B0TEST0001"
+    page = b'<title>Robot Check</title><form action="/errors/validateCaptcha"></form>'
+    stream = BytesIO(page if challenge else b"bad request")
+    transport = Mock(side_effect=[HTTPError(url, status, "", {}, stream), (200, PRODUCT)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, sleep_fn=Mock(), searchapi_api_key=None
+    )
+    provider.fetch_competitors("lamp", US, ["B0TEST0001", "B0TEST0002"])
+    assert stream.closed
+    assert transport.call_count == calls
+    if not challenge:
+        assert transport.call_args.args[0].endswith("/B0TEST0002")
+
+
+def test_http_error_read_failure_is_bounded_and_closed():
+    from urllib.error import HTTPError
+
+    stream = Mock()
+    stream.read.side_effect = OSError("incomplete response")
+    error = HTTPError("https://www.amazon.com", 400, "", {}, stream)
+    transport = Mock(side_effect=[error, (200, PRODUCT)])
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    provider.fetch_competitors("lamp", US, ["B0TEST0001", "B0TEST0002"])
+    stream.read.assert_called_once_with(65536)
+    stream.close.assert_called_once()
+    assert transport.call_count == 2
+
+
 def test_retry_after_and_single_attempt():
     from io import BytesIO
     from urllib.error import HTTPError

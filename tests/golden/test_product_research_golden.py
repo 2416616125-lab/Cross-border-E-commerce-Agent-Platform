@@ -28,6 +28,7 @@ from jun_commerce.domain.product_research.models import (
     ProfitBreakdown,
     ResearchIntent,
     ReviewAnalysis,
+    ReviewSample,
     SupplierSourcingAnalysis,
     ToolResult,
     TrendAnalysis,
@@ -447,6 +448,38 @@ def test_english_fallback_translates_score_and_preserves_external_text():
     assert stages["score"]["source"] == "Market, trends, competitors, profit and suppliers"
     assert stages["score"]["data"]["advice"] == "Proceed with caution"
     assert stages["category"]["evidence"] == stages["category"]["error"] == external
+
+
+def test_english_review_feedback_on_renderer_failure() -> None:
+    from jun_commerce.domain.product_research.report import (
+        build_report_fallback_payload,
+        render_research_report,
+    )
+
+    p = load_golden_research_provider()
+    asin = MOUSE.competitors[0].asin
+    p.reviews[:] = [ReviewSample(asin, Decimal(1), "转轴松动", Marketplace.US)]
+    stub = StubLLMAdapter(json.dumps({"pain_indices": [0]}))
+    renderer = Mock(side_effect=RuntimeError)
+    service = ProductResearchService(
+        p, p, p, p, stub, report_renderer=renderer, clock=lambda: p.updated_at
+    )
+    expected = ["Investigate review feedback: 转轴松动"]
+    run = service.run_full_pipeline(
+        MOUSE.keyword, additional_params={"timeframe": MOUSE.timeframe}, report_language="en"
+    )
+    assert run.report_fallback_used
+    rendered = renderer.call_args.args[2][Stage.REVIEW].data
+    assert rendered.improvement_suggestions == tuple(expected)
+    review = json.loads(run.report_markdown)["stage_results"]["review"]["data"]
+    assert review["insight_source"] == "llm_assisted"
+    assert review["improvement_suggestions"] == expected
+    result = service.run_single_tool(Stage.REVIEW, asin, Marketplace.US, {}).tool_result
+    stages = {Stage.REVIEW: result}
+    payload = build_report_fallback_payload("mouse", Marketplace.US, stages, language="en")
+    assert payload["stage_results"]["review"]["data"]["improvement_suggestions"] == expected
+    report = render_research_report("mouse", Marketplace.US, stages, language="en")
+    assert expected[0] in report
 
 
 def test_acc_007_degradation() -> None:

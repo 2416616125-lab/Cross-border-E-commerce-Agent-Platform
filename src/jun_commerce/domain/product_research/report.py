@@ -234,6 +234,27 @@ def _english_source(source: str) -> str:
     return " / ".join(parts)
 
 
+_EN_IMPROVEMENTS = {
+    "增加连接稳定性与断线重连测试": "Test connection stability and reconnection",
+    "调整握持曲线并开展长时试用": "Adjust grip contours and run extended trials",
+    "更换静音开关并复测噪声": "Fit quiet switches and retest noise",
+    "加强出厂检查与跌落测试": "Improve outgoing inspections and drop tests",
+    "优化待机功耗并验证续航": "Reduce standby power and verify battery life",
+    "优化响应延迟并测试高负载表现": "Reduce latency and test under heavy load",
+    "改进外壳用料与表面处理": "Improve housing materials and finish",
+    "增加连接稳定性测试": "Test connection stability",
+    "降低运行噪声并复测": "Reduce operating noise and retest",
+    "增加耐久测试": "Add durability tests",
+}
+
+
+def english_improvement(text: str) -> str:
+    prefix = "核查并改进样本反馈："
+    if text.startswith(prefix):
+        return "Investigate review feedback: " + text[len(prefix) :]
+    return _EN_IMPROVEMENTS.get(text, text)
+
+
 def _english_stage(stage: dict[str, object]) -> None:
     source = stage.get("source")
     if isinstance(source, str):
@@ -244,6 +265,11 @@ def _english_stage(stage: dict[str, object]) -> None:
             stage[key] = _english_evidence(value)
     data = stage.get("data")
     if isinstance(data, dict):
+        suggestions = data.get("improvement_suggestions")
+        if isinstance(suggestions, list):
+            data["improvement_suggestions"] = [
+                english_improvement(item) if isinstance(item, str) else item for item in suggestions
+            ]
         for key in ("note", "fx_note", "estimation_note", "referral_rate_basis", "advice"):
             value = data.get(key)
             if isinstance(value, str):
@@ -350,7 +376,9 @@ def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple
             ratios,
             join_points(data.praise_points),
             join_points(data.pain_points),
-            join_points(data.improvement_suggestions),
+            ", ".join(
+                english_improvement(item) if en else item for item in data.improvement_suggestions
+            ),
         )
         items = tuple(f"{k} {v or '—'}" for k, v in zip(review_labels, review_values, strict=True))
         label = ""
