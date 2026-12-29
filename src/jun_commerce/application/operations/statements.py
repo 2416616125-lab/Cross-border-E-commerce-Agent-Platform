@@ -238,10 +238,11 @@ def month_snapshot(shop: Shop, statement: Row, body: Row, today: date) -> Row:
     last = snapshots[-1] if snapshots else {}
     basis = statement["basis"]
     # Rebuild from the current export, never from an obsolete total.
-    carried = sum(v["delta"] for v in snapshots)
+    carried = sum(v["delta"] for v in snapshots if v.get("currency", "USD") == shop.currency)
     before = amount.cents + carried
     full = shop.covered(period)
     common = dict(
+        currency=shop.currency,
         note=body["note"],
         action=body["action"],
         basis=basis,

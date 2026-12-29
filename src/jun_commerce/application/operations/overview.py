@@ -1,5 +1,6 @@
 """Read-only business overview and links to authorized work, calculated from the same data."""
 
+from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal
 
@@ -34,9 +35,15 @@ def _points(rate: Decimal | None, reference: Decimal | None) -> str | None:
 
 
 def management_report(
-    shop: Shop, period: Period, window: int, history: History, tasks: list[Row], today: date
+    shop: Shop,
+    period: Period,
+    window: int,
+    history: History,
+    tasks: list[Row],
+    today: date,
+    month_snapshots: Mapping[str, list[Row]] | None = None,
 ) -> tuple[Row, list[ComputedLine]]:
-    report, lines = profit_report(shop, period)
+    report, lines = profit_report(shop, period, month_snapshots=month_snapshots)
     total, previous = report["total"], report["previous"]
     current = _rate(total)
     cash = statement_report(shop, "", history, [], period=period)

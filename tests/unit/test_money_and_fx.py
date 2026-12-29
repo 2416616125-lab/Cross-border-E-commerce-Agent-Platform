@@ -11,6 +11,7 @@ from jun_commerce.domain.shared import (
     InvalidMoneyError,
     MissingExchangeRateError,
     Money,
+    MultiCurrencyConverter,
     USDToCNYConverter,
     format_percentage,
     safe_ratio,
@@ -75,9 +76,28 @@ class MoneyTests(TestCase):
             with self.assertRaises((InvalidExchangeRateError, TypeError)):
                 ExchangeRate.create(rate, DAY, "bank")
         with self.assertRaises(InvalidExchangeRateError):
-            ExchangeRate.create(7, DAY, "bank", "CNY", "USD")
+            ExchangeRate.create(7, DAY, "bank", "CNY", "CNY")
+        with self.assertRaises(InvalidExchangeRateError):
+            ExchangeRate.create(7, DAY, "bank", "BAD", "USD")
+        reverse = ExchangeRate.create(7, DAY, "bank", "CNY", "USD")
+        with self.assertRaises(InvalidExchangeRateError):
+            USDToCNYConverter().convert(Money(1, "CNY"), reverse)
         with self.assertRaises(CurrencyMismatchError):
             USDToCNYConverter().cny_to_usd(Money(1, "USD"), ExchangeRate.create(7, DAY, "bank"))
+
+    def test_multi_currency(self):
+        converter = MultiCurrencyConverter()
+        for currency, rate in (("EUR", "8"), ("GBP", "9"), ("JPY", "0.05")):
+            fx = ExchangeRate.create(rate, DAY, "bank", currency, "CNY")
+            local = Money(100, currency)
+            cny = Money.from_str(rate, "CNY")
+            self.assertEqual(converter.convert(local, fx), (cny, Decimal(rate)))
+            self.assertEqual(converter.convert_to(cny, currency, fx), (local, Decimal(1)))
+            self.assertIs(converter.convert_to(local, currency, None)[0], local)
+            with self.assertRaises(InvalidExchangeRateError):
+                converter.convert_to(cny, "USD", fx)
+            with self.assertRaises(MissingExchangeRateError):
+                converter.convert_to(local, "CNY", None)
 
     def test_historical_fx(self) -> None:
         c = USDToCNYConverter()

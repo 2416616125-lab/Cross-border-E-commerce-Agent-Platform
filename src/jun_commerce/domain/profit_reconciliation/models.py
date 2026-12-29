@@ -88,7 +88,7 @@ class FxMetadata:
         ExchangeRate(
             self.rate, self.fx_date, self.fx_source, self.base_currency, self.quote_currency
         )
-        if self.direction != f"1 USD = {self.rate} CNY":
+        if self.direction != f"1 {self.base_currency} = {self.rate} {self.quote_currency}":
             raise ValueError("invalid FX direction")
 
     @classmethod
@@ -99,7 +99,7 @@ class FxMetadata:
             fx.rate,
             fx.fx_date,
             fx.fx_source,
-            f"1 USD = {fx.rate} CNY",
+            f"1 {fx.base_currency} = {fx.rate} {fx.quote_currency}",
         )
 
 
@@ -123,6 +123,7 @@ class OrderEconomicRecord:
     ad_fee: Money | None = None
     cash_received: Money | None = None
     settlement_amount: Money | None = None
+    cogs_local: Money | None = None
 
     def __post_init__(self) -> None:
         for key in (self.order_no, self.store_id, self.sku_key, self.caliber_version):
@@ -145,6 +146,7 @@ class OrderEconomicRecord:
             ("ad_fee", currency),
             ("cash_received", currency),
             ("settlement_amount", currency),
+            ("cogs_local", currency),
             ("cogs_usd", "USD"),
             ("cogs_cny", "CNY"),
         ):
@@ -184,6 +186,7 @@ class ProfitBridgeResult:
     stop_reason: StopReason | None = None
     note: str | None = None
     exact_profit_cents_ratio: tuple[int, int] | None = None
+    cogs_converted: Money | None = None
 
     def __post_init__(self) -> None:
         if self.deduction_scope.caliber is not CaliberType.CONTRIBUTION_PROFIT:

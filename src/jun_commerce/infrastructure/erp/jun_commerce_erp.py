@@ -115,19 +115,23 @@ def parse_money(amount: object, currency: str) -> Money:
 
 
 def parse_exchange_rate(payload: Mapping[str, object]) -> ExchangeRate:
-    if payload.keys() == {"fx_source", "fx_date", "rate"}:
+    base = payload.get("base_currency", "USD")
+    quote = payload.get("quote_currency", "CNY")
+    if not isinstance(base, str) or not isinstance(quote, str):
+        raise ValueError("Invalid exchange rate currencies")
+    if payload.keys() - {"base_currency", "quote_currency"} == {"fx_source", "fx_date", "rate"}:
         source, day = payload["fx_source"], payload["fx_date"]
     else:
         if not _HISTORY_FIELDS.issubset(payload):
             raise ValueError("Incomplete exchange rate history")
         if payload["evidence_status"] != "matched":
             raise ValueError("Unmatched exchange rate evidence")
-        if payload["base_currency"] != "USD" or payload["quote_currency"] != "CNY":
-            raise ValueError("Expected USD/CNY")
         source, day = payload["source"], payload["date"]
     if not isinstance(source, str) or not source.strip() or not isinstance(day, str):
         raise ValueError("Missing fx_source or fx_date")
-    return ExchangeRate(_decimal(payload["rate"]), date.fromisoformat(day), source.strip())
+    return ExchangeRate(
+        _decimal(payload["rate"]), date.fromisoformat(day), source.strip(), base, quote
+    )
 
 
 class _NoRedirect(HTTPRedirectHandler):

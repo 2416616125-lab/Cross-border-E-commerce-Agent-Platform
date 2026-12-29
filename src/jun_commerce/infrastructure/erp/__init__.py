@@ -1,3 +1,4 @@
+from .finance_snapshot import ERPFinanceSnapshot, ERPFinanceSnapshotAdapter
 from .jun_commerce_erp import (
     ERP_ENDPOINTS,
     ERPAdapterError,
@@ -12,6 +13,8 @@ from .stub import ERPStubAdapter
 __all__ = [
     "ERP_ENDPOINTS",
     "ERPAdapterError",
+    "ERPFinanceSnapshot",
+    "ERPFinanceSnapshotAdapter",
     "ERPStubAdapter",
     "JunCommerceERPAdapter",
     "build_erp_adapter",

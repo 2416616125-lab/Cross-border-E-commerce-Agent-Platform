@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -7,6 +8,7 @@ from datetime import date
 from enum import Enum
 
 from jun_commerce.domain.shared import CurrencyMismatchError, ExchangeRate, Money
+from jun_commerce.domain.shared.text import unwrap_json_fence
 
 from .models import (
     DeductionScopeItem,
@@ -204,16 +206,20 @@ def _identifier(item: DiscrepancyItem) -> str:
     return ":".join((item.source_order_no, *item.source_record_ids))
 
 
-def discrepancy_question(item: DiscrepancyItem) -> str:
+def _question(item: DiscrepancyItem) -> tuple[str, str]:
     if item.expected is None:
-        return "订单预期记录是否缺失"
+        return "expected", "订单预期记录是否缺失"
     if item.actual is None:
-        return "结算明细是否缺失"
+        return "actual", "结算明细是否缺失"
     if item.difference is None:
-        return "收扣符号或金额口径是否一致"
+        return "difference", "收扣符号或金额口径是否一致"
     if not item.fee_rate_version:
-        return "适用费率版本及有效期是否匹配"
-    return "逐笔计费依据与适用费率是否一致"
+        return "version", "适用费率版本及有效期是否匹配"
+    return "fee", "逐笔计费依据与适用费率是否一致"
+
+
+def discrepancy_question(item: DiscrepancyItem) -> str:
+    return _question(item)[1]
 
 
 def render_deterministic_financial_explanation(
@@ -222,10 +228,13 @@ def render_deterministic_financial_explanation(
     discrepancies: Sequence[DiscrepancyItem] = (),
     evidence_refs: Sequence[str] = (),
     fx_rate: ExchangeRate | None = None,
+    fx_rates: Sequence[ExchangeRate] | None = None,
 ) -> GroundedFinancialExplanation:
     sales: Money | None
     settlement: Money | None = getattr(bridge, "settlement_amount", None)
-    cost: Money | None = getattr(bridge, "cogs_usd", None)
+    cost: Money | None = getattr(bridge, "cogs_converted", None) or getattr(
+        bridge, "cogs_usd", None
+    )
     if isinstance(bridge, ProfitBridgeResult):
         subject, sales, profit = bridge.order_no, bridge.net_sales, bridge.contribution_profit
         scope = bridge.deduction_scope.items
@@ -263,7 +272,7 @@ def render_deterministic_financial_explanation(
         fields.append(("原因", bridge.missing_or_blocked_reason))
     hypotheses: tuple[str, ...] = ()
     if discrepancies:
-        top = rank_discrepancies(discrepancies, fx_rate=fx_rate)[0]
+        top = rank_discrepancies(discrepancies, fx_rate=fx_rate, fx_rates=fx_rates)[0]
         fields.extend(
             [
                 ("Top差异编号", _identifier(top)),
@@ -382,22 +391,91 @@ def build_evidence_backed_hypotheses(
     as_of: date,
     discrepancies: Sequence[DiscrepancyItem],
     fx_rate: ExchangeRate | None = None,
+    fx_rates: Sequence[ExchangeRate] | None = None,
     finance_owner: str = "财务负责人",
 ) -> EvidenceBackedHypothesisPack:
-    ranked = rank_discrepancies(discrepancies, fx_rate=fx_rate)
+    ranked = rank_discrepancies(discrepancies, fx_rate=fx_rate, fx_rates=fx_rates)
     if not subject_id.strip() or not finance_owner.strip():
         raise ValueError("主体与财务负责人不能为空")
     hypotheses = tuple(
-        TestableHypothesis(
-            _identifier(item),
-            item.impact_amount,
-            item.status,
-            f"待验证：{discrepancy_question(item)}？交{finance_owner}确认。",
-            (sanitize_unverified_causal_claims(item.next_evidence)[0],),
-            finance_owner,
-        )
-        for item in ranked
+        allowed_hypothesis_templates(item)[0].render(item, finance_owner) for item in ranked
     )
     return EvidenceBackedHypothesisPack(
         subject_id, as_of, tuple(h.discrepancy_id for h in hypotheses), hypotheses
     )
+
+
+@dataclass(frozen=True)
+class HypothesisTemplate:
+    template_id: str
+    hypothesis: str
+    checklist: tuple[tuple[str, str], ...]
+
+    def render(self, item: DiscrepancyItem, finance_owner: str) -> TestableHypothesis:
+        return TestableHypothesis(
+            _identifier(item),
+            item.impact_amount,
+            item.status,
+            self.hypothesis,
+            tuple(text for _, text in self.checklist),
+            finance_owner,
+        )
+
+    def selection(self, discrepancy_id: str) -> dict[str, object]:
+        return dict(
+            discrepancy_id=discrepancy_id,
+            template_id=self.template_id,
+            checklist_ids=[key for key, _ in self.checklist],
+        )
+
+
+def allowed_hypothesis_templates(item: DiscrepancyItem) -> tuple[HypothesisTemplate, ...]:
+    kind, question = _question(item)
+    scope = f"{kind}.{item.status.value}.{item.evidence_completeness.value}"
+    required = ((f"{scope}.next", sanitize_unverified_causal_claims(item.next_evidence)[0]),)
+    return (
+        HypothesisTemplate(f"{scope}.standard", f"待验证：{question}？交财务确认。", required),
+        HypothesisTemplate(
+            f"{scope}.source",
+            f"请财务对照原始凭证确认：{question}？",
+            (*required, (f"{scope}.source", "核对原始凭证与差异记录的对应关系")),
+        ),
+    )
+
+
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate selection field")
+    return fields
+
+
+def apply_hypothesis_template_selection(
+    pack: EvidenceBackedHypothesisPack, discrepancies: Sequence[DiscrepancyItem], raw_response: str
+) -> EvidenceBackedHypothesisPack:
+    if not isinstance(raw_response, str):
+        return pack
+    try:
+        rows = json.loads(unwrap_json_fence(raw_response), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return pack
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(pack.hypotheses)
+        or len(rows) != len(discrepancies)
+    ):
+        return pack
+    if tuple(map(_identifier, discrepancies)) != pack.ranked_discrepancy_ids:
+        return pack
+    selected = []
+    for row, baseline, item in zip(rows, pack.hypotheses, discrepancies, strict=True):
+        templates = allowed_hypothesis_templates(item)
+        if templates[0].render(item, baseline.finance_owner) != baseline:
+            return pack
+        for template in templates:
+            if row == template.selection(baseline.discrepancy_id):
+                selected.append(template.render(item, baseline.finance_owner))
+                break
+        else:
+            return pack
+    return replace(pack, hypotheses=tuple(selected))

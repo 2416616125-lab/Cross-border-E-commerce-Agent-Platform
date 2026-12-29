@@ -1,7 +1,7 @@
 """Store-scoped contribution reporting. Money crosses this boundary in integer cents."""
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -16,7 +16,7 @@ from jun_commerce.domain.profit_reconciliation import (
     compute_multi_sku_contribution,
     compute_profit_bridge,
 )
-from jun_commerce.domain.shared import ExchangeRate, Money
+from jun_commerce.domain.shared import ExchangeRate, Money, format_percentage, safe_ratio
 
 Row = dict[str, Any]
 
@@ -221,7 +221,7 @@ def totals(rows: Sequence[ComputedLine]) -> Row:
         "gross": _sum([b.gross_sales for b in bridges]),
         "discount": _sum([b.discount for b in bridges]),
         "refund": _sum([b.refund for b in bridges]),
-        "cost": cents(getattr(result, "cogs_usd", None)),
+        "cost": cents(getattr(result, "cogs_converted", None) or getattr(result, "cogs_usd", None)),
         "platform": _sum([b.platform_fee for b in bridges]),
         "fulfillment": _sum([b.fulfillment_fee for b in bridges]),
         "ad": _sum([b.ad_fee for b in bridges]),
@@ -255,12 +255,54 @@ def _sales_change(row: Row, prior: Row) -> Row | None:
     )
 
 
+def _adjustments(
+    period: Period, currency: str, total: Row, snapshots: Mapping[str, list[Row]]
+) -> Row:
+    items: list[Row] = []
+    seen: set[str] = set()
+    for month, events in sorted(snapshots.items()):
+        overlaps = period.start.isoformat()[:7] <= month <= period.end.isoformat()[:7]
+        events = [event for event in events if event.get("currency", "USD") == currency]
+        locked = any(event["action"] == "lock" for event in events)
+        for event in events:
+            ref = event.get("reference")
+            if (
+                event["action"] not in ("save", "lock")
+                or not event.get("delta")
+                or not ref
+                or ref in seen
+            ):
+                continue
+            effective = event.get("effective")
+            if not overlaps and not (effective and period.includes(date.fromisoformat(effective))):
+                continue
+            seen.add(ref)
+            items.append(
+                dict(
+                    month=month,
+                    reference=ref,
+                    kind=event["kind"],
+                    delta=event["delta"],
+                    effective=effective,
+                    locked=locked,
+                )
+            )
+    delta = sum(item["delta"] for item in items)
+    profit = total.get("profit")
+    adjusted = profit + delta if profit is not None else None
+    rate = total.get("rate")
+    if delta and adjusted is not None and total["net"] > 0:
+        rate = format_percentage(safe_ratio(adjusted, total["net"]), 2)
+    return dict(delta=delta, adjusted_profit=adjusted, adjusted_rate=rate, items=items)
+
+
 def profit_report(
     shop: Shop,
     period: Period,
     skus: Sequence[str] = (),
     orders: Sequence[str] = (),
     selection: str = "all",
+    month_snapshots: Mapping[str, list[Row]] | None = None,
 ) -> tuple[Row, list[ComputedLine]]:
     current = calculate(shop.select(period, skus, orders))
     unmatched = sorted(set(orders) - {r.line.record.order_no for r in current})
@@ -283,7 +325,11 @@ def profit_report(
     previous = totals(prior) or None
     baseline = totals_by_sku(prior)
     total = totals(current)
+    adjustments = _adjustments(period, shop.currency, total, month_snapshots or {})
     if total:
+        total.update(
+            adjustment_delta=adjustments["delta"], adjusted_profit=adjustments["adjusted_profit"]
+        )
         total["delta"] = difference(total["profit"], previous.get("profit") if previous else None)
     for sku, row in products.items():
         last = baseline.get(sku, {})
@@ -296,6 +342,7 @@ def profit_report(
         )
     return {
         "total": total,
+        "month_end_adjustments": adjustments,
         "previous": previous,
         "products": list(products.values()),
         "prior_only": [dict(sku=k, **v) for k, v in baseline.items() if k not in products],

@@ -461,6 +461,11 @@ class Caliber(Projection):
     note: str | None
 
 
+class MoneyPayload(Projection):
+    cents: int
+    currency: str
+
+
 class ProfitBridgeResponse(Projection):
     order_no: str
     sku_key: str
@@ -471,6 +476,7 @@ class ProfitBridgeResponse(Projection):
     cogs_usd: Decimal | None = Field(
         validation_alias=AliasPath("cogs_usd", "amount_decimal"), default=None
     )
+    cogs_converted: MoneyPayload | None = None
     fx_metadata: FxMetadata | None
     currency: str
     as_of: date
