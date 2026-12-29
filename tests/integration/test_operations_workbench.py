@@ -146,12 +146,29 @@ def test_statement_journal_survives_restart_and_rejects_stale_actions(tmp_path, 
             )["status"]
             == "review"
         )
-        assert second.operations("statements", **DEC)["recovered"] == 0
-        second.operations("resolve", **(update | {"version": 2}), action="verify")
+        review = second.operations("statements", **DEC)
+        assert review["recovered"] == 0
+        pending = next(i for i in review["issues"] if i["version"])
+        assert pending["recorded_by"] == "finance_demo"
+        assert not pending["legacy_unattributed_receipt"]
+        with pytest.raises(httpx.HTTPStatusError) as bypass:
+            second.operations(
+                "resolve", **(update | {"version": 2}), action="normal", reference="BANK-021"
+            )
+        assert bypass.value.response.status_code == 422
+        with pytest.raises(httpx.HTTPStatusError) as denied:
+            second.operations("resolve", **(update | {"version": 2}), action="verify")
+        assert denied.value.response.status_code == 403
+        with WorkbenchApiClient() as first:
+            first.login("ops_demo", "ops_demo-demo")
+            first.operations("resolve", **(update | {"version": 2}), action="verify")
         latest = second.operations("statements", **DEC)
         assert latest["recovered"] == 8000 and latest["unresolved"] == 4000
         assert latest["received"] == 914000
-        assert len(next(i for i in latest["issues"] if i["version"])["history"]) == 3
+        verified = next(i for i in latest["issues"] if i["version"])
+        assert len(verified["history"]) == 3
+        assert verified["recorded_by"] == "finance_demo"
+        assert verified["verified_by"] == "ops_demo"
 
 
 def test_whole_month_snapshots_preserve_prior_and_block_duplicate_adjustment(operator):

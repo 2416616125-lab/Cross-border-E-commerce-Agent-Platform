@@ -9,6 +9,7 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 MAX_PAID_RESEARCH_REQUESTS = 4
+RESEARCH_MAX_PAID_REQUESTS_CEILING = 12
 
 
 def validate_trends_proxy(raw: str | None) -> None:
@@ -110,7 +111,7 @@ class Settings(AccountSettings):
     default_target_profit_margin: Decimal = Field(default=Decimal("0.25"), ge=0, le=1)
     cache_ttl_hours: int = Field(default=6, gt=0)
     research_max_paid_requests: int = Field(
-        default=MAX_PAID_RESEARCH_REQUESTS, ge=0, le=MAX_PAID_RESEARCH_REQUESTS
+        default=MAX_PAID_RESEARCH_REQUESTS, ge=0, le=RESEARCH_MAX_PAID_REQUESTS_CEILING
     )
     scraper_delay_seconds: float = Field(default=1.5, ge=0)
     scraper_max_retries: int = Field(default=3, ge=0)
