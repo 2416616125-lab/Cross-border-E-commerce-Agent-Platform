@@ -239,6 +239,7 @@ def _docker_includes(rules: list[str], path: str) -> bool:
 REQUIRED_POSTGRES_FILES = (
     "migrations/001_init_schema.sql",
     "migrations/002_accounts_persistence.sql",
+    "migrations/003_unified_persistence.sql",
     "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
 )
 
@@ -574,3 +575,18 @@ def test_build_verifies_before_install() -> None:
         "/app/data/golden",
         "/app/migrations",
     ]
+
+
+def test_unified_tables_are_probed(smoke):
+    assert {
+        "procurement_stock",
+        "purchase_plans",
+        "purchase_runs",
+        "standalone_purchase_executions",
+        "procurement_previews",
+        "operations_events",
+        "support_cases",
+        "support_events",
+        "support_orders",
+        "research_history",
+    } <= smoke.TABLES

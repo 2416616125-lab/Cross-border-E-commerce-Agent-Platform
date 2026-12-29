@@ -152,40 +152,62 @@ def _rma(row: Row) -> RMARecord:
     )
 
 
+def rma_values(record: RMARecord) -> tuple[object, ...]:
+    amount = record.refund_amount
+    return (
+        record.rma_id,
+        record.order_no,
+        record.return_no,
+        record.stage.value,
+        record.sku,
+        record.requested_qty,
+        record.received_qty,
+        record.restock_qty,
+        amount.cents if amount is not None else None,
+        amount.currency if amount is not None else None,
+        record.refund_executed,
+        record.ticket_closed,
+        record.inspection_record,
+    )
+
+
 class PostgresRMARepository(_Repository):
+    def __init__(self, connection: SqlConnection, owner: str | None = None):
+        super().__init__(connection)
+        self.owner = owner
+
     def add(self, record: RMARecord) -> None:
-        amount = record.refund_amount
-        self.connection.execute(
-            "INSERT INTO rma_records ("
-            + _RMA_COLUMNS
-            + ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-            (
-                record.rma_id,
-                record.order_no,
-                record.return_no,
-                record.stage.value,
-                record.sku,
-                record.requested_qty,
-                record.received_qty,
-                record.restock_qty,
-                amount.cents if amount is not None else None,
-                amount.currency if amount is not None else None,
-                record.refund_executed,
-                record.ticket_closed,
-                record.inspection_record,
-            ),
-        )
+        if self.owner is None:
+            self.connection.execute(
+                "INSERT INTO rma_records ("
+                + _RMA_COLUMNS
+                + ") VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                rma_values(record),
+            )
+        else:
+            self.connection.execute(
+                "INSERT INTO rma_records ("
+                + _RMA_COLUMNS
+                + ",owner) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (*rma_values(record), self.owner),
+            )
 
     def list_by_order(self, order_no: str) -> tuple[RMARecord, ...]:
+        query: LiteralString = "SELECT " + _RMA_COLUMNS + " FROM rma_records WHERE order_no = %s"
+        if self.owner is not None:
+            query += " AND owner = %s"
         rows = self.connection.execute(
-            "SELECT " + _RMA_COLUMNS + " FROM rma_records WHERE order_no = %s ORDER BY rma_id",
-            (order_no,),
+            query + " ORDER BY rma_id",
+            (order_no,) if self.owner is None else (order_no, self.owner),
         ).fetchall()
         return tuple(map(_rma, rows))
 
     def list_all(self) -> tuple[RMARecord, ...]:
+        query: LiteralString = "SELECT " + _RMA_COLUMNS + " FROM rma_records"
+        if self.owner is not None:
+            query += " WHERE owner = %s"
         rows = self.connection.execute(
-            "SELECT " + _RMA_COLUMNS + " FROM rma_records ORDER BY rma_id", ()
+            query + " ORDER BY rma_id", () if self.owner is None else (self.owner,)
         ).fetchall()
         return tuple(map(_rma, rows))
 

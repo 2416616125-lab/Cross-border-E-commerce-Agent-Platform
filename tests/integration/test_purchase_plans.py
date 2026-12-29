@@ -175,17 +175,25 @@ def test_two_line_approval_and_erp_recovery(monkeypatch, tmp_path: Path):
         plan = client.post(PLANS, json=smart(preview)).json()
         assert plan["deferred_skus"] == ["LOW"]
         execute = PLANS + "/" + plan["plan_id"] + "/execute"
-        # Leave a gap in the sequence before persisting two approvals.
-        assert client.post("/api/v1/supply-chain/runs", json={}).status_code == 200
+        response = client.post("/api/v1/supply-chain/runs", json={})
+        assert response.status_code == 200
+        standalone = response.json()
         result = client.post(execute, json={"version": 1}).json()
         one, two = result["lines"]
         assert one["po_id"] != two["po_id"]
         assert one["approval_id"] != two["approval_id"]
+        assert standalone["approval_id"] not in (one["approval_id"], two["approval_id"])
         assert result["status"] == "pending_approval"
         assert client.post(resume(one), json={}).status_code == 403
     with TestClient(create_app()) as client:
         manager = login(client)
-        assert len(client.get(PENDING, headers=manager).json()) == 2
+        pending = client.get(PENDING, headers=manager).json()
+        assert len(pending) == 3
+        assert {row["run"]["approval_id"] for row in pending} == {
+            standalone["approval_id"],
+            one["approval_id"],
+            two["approval_id"],
+        }
         approve = {"decision": "approve"}
         legacy = {"X-API-Key": "procurement-manager-key"}
         assert client.post(decide(one), headers=legacy, json=approve).status_code == 403
@@ -199,7 +207,8 @@ def test_two_line_approval_and_erp_recovery(monkeypatch, tmp_path: Path):
         )
     with TestClient(create_app()) as client:
         client.headers.update(login(client))
-        assert client.get(PENDING).json() == []
+        pending = client.get(PENDING).json()
+        assert [row["run"]["approval_id"] for row in pending] == [standalone["approval_id"]]
         first = client.post(resume(one), json={}).json()
         assert first["arrival_tracking"]["status"] == "scheduled"
         assert first["suggested_qty"] == one["order_qty"]
@@ -848,3 +857,36 @@ def test_smart_plan_withdrawal_preserves_original_budget_and_option():
         assert restored["selected_option"] == doc["selected_option"]
         assert restored["budget"] == doc["budget"]
         assert execute_plan(client, restored).is_success
+
+
+def test_workbench_initialization_failure_closes_plans_and_restores_container():
+    from jun_commerce.config import Settings
+
+    app = create_app(research_from_env=True)
+    offline = app.state.container
+    settings = Settings.model_construct(llm_provider="stub")
+    with (
+        patch("jun_commerce.interfaces.api.app.get_settings", return_value=settings),
+        patch("jun_commerce.interfaces.api.app.plan_service") as purchase_factory,
+        patch(
+            "jun_commerce.interfaces.api.app.journal",
+            side_effect=RuntimeError("journal unavailable"),
+        ),
+        pytest.raises(RuntimeError, match="journal unavailable"),
+        TestClient(app),
+    ):
+        pytest.fail("Startup should fail")
+    purchase_factory.return_value.store.close.assert_called_once_with()
+    assert app.state.container is offline
+
+
+def test_sqlite_preview_cross_worker_and_restart(monkeypatch, tmp_path):
+    monkeypatch.setenv("JUN_COMMERCE_PROCUREMENT_DB", str(tmp_path / "preview.db"))
+    with TestClient(create_app()) as first, TestClient(create_app()) as second:
+        first.headers.update(login(first))
+        second.headers.update(login(second))
+        body = smart(first.post(PREVIEW, json=QUERY).json())
+        plan = second.post(PLANS, json=body)
+        assert plan.is_success
+    with TestClient(create_app()) as restarted:
+        assert restarted.post(PLANS, json=body, headers=login(restarted)).json() == plan.json()

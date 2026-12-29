@@ -249,7 +249,11 @@ def initialize_accounts(settings: AccountSettings, *, seed: bool = True) -> Secr
             db.execute("SELECT pg_advisory_xact_lock(63782301, 2)")
             db.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
                 filename TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
-            for name in ("001_init_schema.sql", "002_accounts_persistence.sql"):
+            for name in (
+                "001_init_schema.sql",
+                "002_accounts_persistence.sql",
+                "003_unified_persistence.sql",
+            ):
                 if db.execute(
                     "SELECT 1 FROM schema_migrations WHERE filename=%s", (name,)
                 ).fetchone():

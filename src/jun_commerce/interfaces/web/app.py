@@ -26,7 +26,7 @@ from jun_commerce.interfaces.web.presentation import (
     login_cover,
     navigation,
 )
-from jun_commerce.interfaces.web.research_history import ResearchHistory
+from jun_commerce.interfaces.web.research_history import ApiResearchHistory
 from jun_commerce.interfaces.web.view_research import _research_chat as _research_chat
 from jun_commerce.interfaces.web.view_research import (
     clear_question,
@@ -292,9 +292,7 @@ def _workbench(client: WorkbenchApiClient) -> None:
     elif page == RESEARCH:
         archive = None
         if account.get("account_id"):
-            archive = ResearchHistory.for_account(
-                st.session_state["backend"], str(account["account_id"]), str(account["username"])
-            )
+            archive = ApiResearchHistory(client)
         research_page(client, archive=archive)
     elif page == SUPPLY:
         from jun_commerce.interfaces.web.view_supply import supply

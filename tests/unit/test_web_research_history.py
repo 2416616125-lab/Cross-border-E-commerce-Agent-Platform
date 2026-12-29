@@ -2,16 +2,18 @@
 
 import json
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import patch
 from uuid import RFC_4122, UUID, uuid4
 
+import httpx
 import pytest
 from streamlit.testing.v1 import AppTest
 
+from jun_commerce.application import research_history as history_rules
 from jun_commerce.interfaces.web import app, research_history, view_research
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.research_history import (
+    ApiResearchHistory,
     Record,
     ResearchHistory,
     SessionOnlyError,
@@ -242,7 +244,8 @@ def test_history_keeps_more_than_eight_and_never_writes_credentials(monkeypatch)
     assert token and token.encode() not in contents and b"ops_demo-demo" not in contents
 
 
-def test_new_login_recalls_each_result_without_recollection(monkeypatch):
+def test_new_login_recalls_each_result_without_recollection(monkeypatch, web_account_service):
+    store = web_account_service
     page = _page(monkeypatch)
     page.chat_input[0].set_value("什么是 FBA？").run()
     session = page.session_state["research_session"]
@@ -253,20 +256,18 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
     legacy = _snapshot(77).model_copy(
         update={"query": task.query, "stream": False, "events": (), "chat": task.chat}
     )
-    with session.archive._connect() as db:
-        db.execute(
-            "INSERT INTO research_v1 VALUES (?,?,?,?,?,?,?,?)",
-            (
-                session.archive.owner,
-                legacy.record_id,
-                legacy.created.isoformat(),
-                legacy.query,
-                task.kind,
-                task.status,
-                legacy.market,
-                legacy.model_dump_json(),
-            ),
-        )
+    owner = session.archive.client.me()["account_id"]
+    store._rows[owner, legacy.record_id] = (
+        Record(
+            record_id=legacy.record_id,
+            created=legacy.created,
+            query=legacy.query,
+            kind=task.kind,
+            status=task.status,
+            market=legacy.market,
+        ),
+        legacy,
+    )
 
     page.sidebar.radio[1].set_value("单项调研").run()
     page.segmented_control[0].set_value("利润与寻源").run()
@@ -285,9 +286,14 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
         patch.object(WorkbenchApiClient, "research_profit") as profit,
     ):
         page = _page(monkeypatch)
-        with patch.object(ResearchHistory, "read", side_effect=AssertionError("eager read")):
+        with (
+            patch.object(ApiResearchHistory, "read", side_effect=AssertionError) as api_read,
+            patch.object(ResearchHistory, "read", side_effect=AssertionError) as local_read,
+        ):
             page.sidebar.radio[1].set_value("调研记录与报告").run()
             assert not page.exception and not page.error and not page.get("download_button")
+            api_read.assert_not_called()
+            local_read.assert_not_called()
             assert len(_open_rows(page)) == 3
             assert not any("选择记录" in item.label for item in page.selectbox)
         page.button(key=f"rs_open_{task.record_id}").click().run()
@@ -295,7 +301,7 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
         page.segmented_control[0].set_value("九步依据").run()
         page.button(key="rs_step_market_overview").click().run()
         assert any("<h3>市场概览</h3>" in h.proto.body for h in page.get("html"))
-        reopened = session.archive.read(task.record_id)
+        reopened = page.session_state["research_session"].archive.read(task.record_id)
         report = view_research._Task.restore(reopened).report
         with patch.object(view_research.st, "download_button") as download:
             page.segmented_control[0].set_value("报告原文").run()
@@ -328,13 +334,13 @@ def test_new_login_recalls_each_result_without_recollection(monkeypatch):
     app.st.cache_resource.clear()
 
 
-def test_storage_failure_keeps_visible_result_and_does_not_retry(monkeypatch, tmp_path: Path):
-    path = tmp_path / "unwritable"
-    path.write_text("file")
-    monkeypatch.setenv("JUN_COMMERCE_HISTORY_DIR", str(path))
+def test_storage_failure_keeps_visible_result_and_does_not_retry(monkeypatch):
     page = _page(monkeypatch)
     with patch.object(
-        ResearchHistory, "save", autospec=True, side_effect=ResearchHistory.save
+        WorkbenchApiClient,
+        "save_research_history",
+        autospec=True,
+        side_effect=httpx.ConnectError("offline"),
     ) as save:
         page.sidebar.radio[1].set_value("单项调研").run()
         page.text_input(key="single_kw_market_overview").input("ergonomic wireless mouse")
@@ -359,7 +365,7 @@ def test_storage_failure_keeps_visible_result_and_does_not_retry(monkeypatch, tm
 def test_question_is_session_only_even_for_structured_results(monkeypatch, query):
     page = _page(monkeypatch)
     session = page.session_state["research_session"]
-    with patch.object(ResearchHistory, "save") as save:
+    with patch.object(ApiResearchHistory, "save") as save:
         page.chat_input[0].set_value(query).run()
         task = session.task
         assert task.done.wait(5) and task.chat
@@ -377,8 +383,7 @@ def test_question_is_session_only_even_for_structured_results(monkeypatch, query
     item = _snapshot(1).model_copy(update={"stream": False, "events": (), "chat": task.chat})
     with pytest.raises(ValueError):
         session.archive.save(item, task.kind, task.status)
-    with session.archive._connect() as db:
-        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (0,)
+    assert session.archive.search("", "").total == 0
 
 
 def test_unstructured_question_cannot_be_archived(monkeypatch):
@@ -1297,7 +1302,7 @@ def test_timeframe_parameter_bounds(tmp_path, field):
 def test_archive_authorizes_even_new_nested_metrics_before_insert(tmp_path, value):
     archive = ResearchHistory(tmp_path, "owner")
     with (
-        patch.object(research_history, "_metrics", return_value={"new_metric": [{"value": value}]}),
+        patch.object(history_rules, "_metrics", return_value={"new_metric": [{"value": value}]}),
         pytest.raises(SessionOnlyError, match="隐私授权"),
     ):
         archive.save(_snapshot(1), "完整调研", "调研完成")

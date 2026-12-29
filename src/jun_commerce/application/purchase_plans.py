@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from threading import Lock
+from threading import RLock
 from typing import Annotated, Literal, Protocol
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    model_validator,
+)
 
 from jun_commerce.application.supply_chain_service import SupplyChainService
 from jun_commerce.domain.procurement_v2.models import ProcurementPlanOption, ProcurementV2Result
@@ -22,9 +31,11 @@ from jun_commerce.domain.shared.accounts import (
 )
 from jun_commerce.domain.shared.control_plane import (
     ActionLedgerRecord,
+    ActionType,
     ApprovalSnapshot,
     ApprovalState,
     AutonomyLevel,
+    InvalidStateTransitionError,
     PermissionDenied,
     Role,
 )
@@ -36,7 +47,7 @@ from jun_commerce.domain.supply_chain import (
     SupplierSelectionResult,
     WorkflowCheckpoint,
 )
-from jun_commerce.domain.supply_chain.models import OpenPurchase, PurchaseReview
+from jun_commerce.domain.supply_chain.models import OpenPurchase, PurchaseReview, ReplenishmentDraft
 from jun_commerce.domain.supply_chain.replenishment import purchase_coverage
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
@@ -194,9 +205,26 @@ class Execution(Model):
     """Trusted service-only snapshot. Never accepted from or returned to a client."""
 
     run: WorkflowCheckpoint
-    order: PurchaseOrder
+    order: PurchaseOrder | None = None
+    draft: ReplenishmentDraft | None = None
+    # Preserve the closed draft authorization after conversion to a separate PO ticket.
+    draft_approval: ApprovalSnapshot | None = None
+    draft_ledger: ActionLedgerRecord | None = None
+    # Draft ledgers reference the SKU, so bind the independent intent separately.
+    draft_intent_id: str | None = None
     approval: ApprovalSnapshot
     ledger: ActionLedgerRecord
+
+    @property
+    def draft_only(self) -> bool:
+        # A replenishment without a workflow has no resumable run.
+        return self.run.run_id == f"draft:{self.approval.approval_id}"
+
+    @model_validator(mode="after")
+    def _require_target(self) -> Execution:
+        if self.order is None and self.draft is None:
+            raise ValueError("Missing purchase target")
+        return self
 
 
 class SavedPlan(Model):
@@ -211,6 +239,8 @@ class SavedPlan(Model):
 class PlanStore(Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
     def all(self) -> list[SavedPlan]: ...
+    def standalone_executions(self) -> list[Execution]: ...
+    def save_standalone_execution(self, execution: Execution) -> None: ...
     def open_lines(self) -> Iterator[PlanLine]: ...
     def linked_runs(self) -> set[str]: ...
     def last_approval_sequence(self) -> int: ...
@@ -218,6 +248,8 @@ class PlanStore(Protocol):
     def existing(self, owner: str, key: str, preview: str | None) -> SavedPlan | None: ...
     def linked(self, run_id: str | None, approval_id: str | None) -> SavedPlan | None: ...
     def save(self, record: SavedPlan) -> None: ...
+    def save_preview(self, preview_id: str, owner: str, preview: ProcurementV2Result) -> None: ...
+    def get_preview(self, preview_id: str, owner: str) -> ProcurementV2Result | None: ...
     def close(self) -> None: ...
 
 
@@ -236,23 +268,186 @@ class PurchasePlans:
         self.catalog = catalog
         self._stock_sources = stock_sources
         self._restore_receipt = restore_receipt
-        self._lock = Lock()
-        self._previews: OrderedDict[str, tuple[str, ProcurementV2Result]] = OrderedDict()
-        # Load pending jobs before the first pending-approval or resume request.
-        with store.transaction():
-            states = (state for entry in store.all() for state in entry.executions.values())
-            for state in sorted(
-                states, key=lambda s: int(s.ledger.record_id.removeprefix("record-"))
-            ):
-                self._restore(state)
+        self._local_lock = RLock()
+        self.sync()
 
-    def _restore(self, state: Execution) -> None:
+    def sync(self) -> None:
+        with self._transaction():
+            pass
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        # Keep the same worker serialized through commit and any subsequent rollback.
+        with self._local_lock:
+            service = self.service
+            undo: list[Callable[[], None]] = []
+            if self._restore_receipt:
+                for owner in (
+                    service.control_plane,
+                    service.draft_repo,
+                    service.po_repo,
+                    service.checkpoint_repo,
+                ):
+                    snapshot = getattr(owner, "_purchase_rollback", None)
+                    if snapshot:
+                        undo.append(snapshot())
+            try:
+                with self.store.transaction():
+                    self._refresh()
+                    yield
+            except BaseException:
+                for rollback in reversed(undo):
+                    rollback()
+                raise
+
+    def _refresh(self) -> None:
+        # A worker may confirm an order after another has loaded its pending approval.
+        # Restore those receipts too, so the next simulated PO number stays unique.
+        states = self.store.standalone_executions()
+        states.extend(state for entry in self.store.all() for state in entry.executions.values())
+        states.sort(key=lambda s: int(s.ledger.record_id.removeprefix("record-")))
+        latest = {s.run.idempotency_key: s for s in states}
+        for state in states:
+            self._restore(
+                state,
+                superseded=state.draft_only and latest[state.run.idempotency_key] is not state,
+            )
+        self.service.sync_approval_sequence(self.store.last_approval_sequence())
+
+    def _restore_draft(self, state: Execution, superseded: bool) -> None:
+        draft, run = state.draft, state.run
+        if draft is None:
+            if state.draft_approval or state.draft_ledger or state.draft_intent_id:
+                raise PlanConflictError
+            return
+        policy = draft.control_plane_decision
+        previous = self.service.draft_repo.get_by_idempotency_key(run.idempotency_key)
+        if (
+            not policy
+            or draft.idempotency_key != run.idempotency_key
+            or draft.sku_key != run.sku_key
+            or draft.as_of != run.as_of
+            or draft.suggested_qty != run.suggested_qty
+            or draft.cargo_value != run.draft_amount
+            or draft.approval_route.value != policy.outcome.value
+            or (
+                not superseded
+                and previous
+                and previous.control_plane_decision
+                and previous != draft
+                and not state.draft_only
+            )
+        ):
+            raise PlanConflictError
+        if state.order is None:
+            approval, ledger = state.approval, state.ledger
+            if (
+                state.draft_approval
+                or state.draft_ledger
+                or run.po_id is not None
+                or run.approval_policy != policy
+                or run.approval_id != approval.approval_id
+                or run.erp_po_no
+                or run.arrival_tracking
+                or run.status
+                not in (
+                    CheckpointStatus.PENDING_APPROVAL,
+                    CheckpointStatus.REJECTED,
+                    CheckpointStatus.STOPPED,
+                )
+                or (
+                    run.status is CheckpointStatus.REJECTED
+                    and approval.state is not ApprovalState.REJECTED
+                )
+                or (run.status is CheckpointStatus.STOPPED)
+                != (approval.state is ApprovalState.EXECUTED)
+            ):
+                raise PlanConflictError
+        elif policy.approval_id:
+            if (
+                not state.draft_approval
+                or not state.draft_ledger
+                or state.draft_approval.state is not ApprovalState.EXECUTED
+                or state.draft_approval.approval_id == state.approval.approval_id
+            ):
+                raise PlanConflictError
+            approval, ledger = state.draft_approval, state.draft_ledger
+        else:
+            if (
+                policy.outcome.value != "auto"
+                or state.draft_approval
+                or state.draft_ledger
+                or state.draft_intent_id
+            ):
+                raise PlanConflictError
+            self.service.draft_repo.save(draft)
+            return
+        if (
+            policy.approval_id != approval.approval_id
+            or state.draft_intent_id != approval.intent_id
+            or ledger.record_id != "record-" + approval.approval_id.removeprefix("approval-")
+            or policy.required_approvers != approval.required_approvers
+            or ledger.action_type is not ActionType.DRAFT
+            or ledger.object_ref != run.sku_key
+            or ledger.idempotency_key != run.idempotency_key
+            or ledger.policy_version != policy.policy_version
+            or ledger.outcome != policy.outcome
+            or ledger.risk_level != policy.risk_level
+        ):
+            raise PlanConflictError
+        try:
+            self.service.control_plane.restore_purchase_approval(approval, ledger)
+        except InvalidStateTransitionError as exc:
+            raise PlanConflictError from exc
+        if not superseded:
+            self.service.draft_repo.save(draft)
+
+    def _restore(self, state: Execution, *, superseded: bool = False) -> None:
         service = self.service
         run, order, approval = state.run, state.order, state.approval
+        current = service.get_checkpoint(run.run_id)
         if not self._restore_receipt:
             raise ValueError("Cannot import simulated purchases into a live ERP")
+        if service.erp_port is not self._erp:
+            raise PermissionDenied("ERP changed since plan initialization")
+        self._restore_draft(state, superseded)
+        if state.draft_only:
+            if order or current:
+                raise PlanConflictError
+            return
+        if current and current.po_id is None and order is not None:
+            if (
+                not state.draft_approval
+                or current.approval_id != state.draft_approval.approval_id
+                or not state.draft
+                or current.approval_policy != state.draft.control_plane_decision
+            ):
+                raise PlanConflictError
+            current = replace(
+                current,
+                po_id=run.po_id,
+                approval_id=run.approval_id,
+                approval_policy=run.approval_policy,
+            )
+        if order is None:
+            if (
+                current
+                and current != run
+                and (
+                    current.status is not CheckpointStatus.PENDING_APPROVAL
+                    or replace(
+                        current, status=run.status, detail=run.detail, stop_reason=run.stop_reason
+                    )
+                    != run
+                )
+            ):
+                raise PlanConflictError
+            assert service.checkpoint_repo is not None
+            service.checkpoint_repo.save(run)
+            return
         if (
-            order.po_id != run.po_id
+            state.ledger.action_type is not ActionType.PURCHASE_ORDER
+            or order.po_id != run.po_id
             or order.po_id != approval.intent_id
             or order.approval_id != approval.approval_id
             or approval.approval_id != run.approval_id
@@ -264,15 +459,67 @@ class PurchasePlans:
             or state.ledger.idempotency_key != order.idempotency_key
             or order.control_plane_decision != run.approval_policy
             or not run.approval_policy
+            or run.approval_policy.approval_id != approval.approval_id
             or run.approval_policy.required_approvers != approval.required_approvers
             or run.approval_policy.policy_version != state.ledger.policy_version
             or run.approval_policy.outcome != state.ledger.outcome
             or run.approval_policy.risk_level != state.ledger.risk_level
         ):
             raise ValueError("Purchase snapshot mismatch")
-        if service.get_checkpoint(run.run_id) == run:
+        if order.status is PurchaseOrderStatus.CONFIRMED:
+            if (
+                approval.state is not ApprovalState.EXECUTED
+                or run.status is not CheckpointStatus.COMPLETED
+                or not order.erp_receipt
+                or order.erp_receipt.po_number != run.erp_po_no
+                or not run.arrival_tracking
+                or run.arrival_tracking.erp_po_no != run.erp_po_no
+                or run.arrival_tracking.po_id != order.po_id
+            ):
+                raise PlanConflictError
+        elif run.erp_po_no or run.arrival_tracking or run.status is CheckpointStatus.COMPLETED:
+            raise PlanConflictError
+        local = service.po_repo.get(order.po_id)
+        if current and current != run:
+            # A completed checkpoint can only advance from scheduled to arrived.
+            if current.status is CheckpointStatus.COMPLETED and current.arrival_tracking:
+                arrival = current.arrival_tracking
+                expected = replace(current, arrival_tracking=replace(arrival, status="arrived"))
+            elif current.status is CheckpointStatus.PENDING_APPROVAL:
+                expected = replace(
+                    current,
+                    status=run.status,
+                    detail=run.detail,
+                    erp_po_no=run.erp_po_no,
+                    arrival_tracking=run.arrival_tracking,
+                )
+            else:
+                raise PlanConflictError
+            if expected != run:
+                raise PlanConflictError
+        if (
+            local
+            and local != order
+            and (
+                local.status is not PurchaseOrderStatus.PENDING_APPROVAL
+                or local.erp_submission_attempted
+                or replace(
+                    local,
+                    status=order.status,
+                    erp_receipt=order.erp_receipt,
+                    failure_reason=order.failure_reason,
+                    erp_submission_attempted=order.erp_submission_attempted,
+                )
+                != order
+            )
+        ):
+            raise PlanConflictError
+        try:
+            service.control_plane.restore_purchase_approval(approval, state.ledger)
+        except InvalidStateTransitionError as exc:
+            raise PlanConflictError from exc
+        if current == run and local == order:
             return
-        service.control_plane.restore_purchase_approval(approval, state.ledger)
         service.po_repo.save(order)
         assert service.checkpoint_repo is not None
         service.checkpoint_repo.save(run)
@@ -290,35 +537,34 @@ class PurchasePlans:
                 )
             )
 
-        # Standalone replenishment becomes a purchase only after draft approval.
-        # The approval can already be rejected before anyone resumes its checkpoint.
-        linked = self.store.linked_runs()
-        for run in self.service.list_checkpoints():
-            if not run.po_id or run.run_id in linked or run.idempotency_key == retry_key:
+        # Shared snapshots supersede cached copies. Retain local-only reservations
+        # for live ERP sessions.
+        standalone = self.store.standalone_executions()
+        persisted = self.store.linked_runs() | {item.run.run_id for item in standalone}
+        standalone.extend(
+            self._snapshot(run)
+            for run in self.service.list_checkpoints()
+            if run.po_id and run.approval_id and run.run_id not in persisted
+        )
+        for execution in standalone:
+            run, po, state = execution.run, execution.order, execution.approval.state
+            if po is None or run.idempotency_key == retry_key or state is ApprovalState.REJECTED:
                 continue
             if run.arrival_tracking and run.arrival_tracking.status == "arrived":
                 continue
-            po = self.service.po_repo.get(run.po_id)
-            if (
-                not po
-                or not po.approval_id
-                or po.status in (PurchaseOrderStatus.FAILED, PurchaseOrderStatus.REJECTED)
-            ):
-                continue
-            state = self.service.control_plane.get_approval(po.approval_id).state
-            if state is not ApprovalState.REJECTED:
+            if po.status not in (PurchaseOrderStatus.FAILED, PurchaseOrderStatus.REJECTED):
                 orders.setdefault(po.sku_key, []).append(
                     OpenPurchase(po.po_id, po.qty, state is ApprovalState.PENDING, run.erp_po_no)
                 )
         return orders
 
     def open_purchases(self) -> dict[str, list[OpenPurchase]]:
-        with self.store.transaction():
+        with self._local_lock, self.store.transaction():
             return self._open_purchases()
 
     def pending_checkpoints(self) -> tuple[WorkflowCheckpoint, ...]:
         """Exclude locally cached tickets whose persisted batch is no longer pending."""
-        with self.store.transaction():
+        with self._transaction():
             pending = tuple(
                 run
                 for run in self.service.list_checkpoints()
@@ -335,11 +581,46 @@ class PurchasePlans:
             )
 
     @contextmanager
-    def replenishing(self, sku: str, key: str | None) -> Iterator[Sequence[OpenPurchase]]:
+    def replenishing(
+        self, sku: str, key: str | None, *, actor_role: Role = Role.PLANNER
+    ) -> Iterator[Sequence[OpenPurchase]]:
         """Serialize standalone PO creation with plan execution and approval decisions."""
-        with self.store.transaction():
-            self.service.sync_approval_sequence(self.store.last_approval_sequence())
+        with self._transaction():
+            ledger = self.service.control_plane.ledger
+            offset = len(ledger)
             yield self._open_purchases(retry_key=key).get(sku, ())
+            # An automatically approved draft can already have a PO on first run.
+            if key:
+                assert self.service.checkpoint_repo is not None
+                run = self.service.checkpoint_repo.get_by_idempotency_key(key)
+                if run and run.approval_id and not self.store.linked(run.run_id, None):
+                    self._save_standalone(run)
+                    return
+            # /replenish and early stops can issue a ticket without a resumable run.
+            for row in ledger.query()[offset:]:
+                if row.action_type is not ActionType.DRAFT or not row.approval_id:
+                    continue
+                draft = self.service.draft_repo.get_by_idempotency_key(row.idempotency_key)
+                if (
+                    not draft
+                    or not draft.control_plane_decision
+                    or draft.control_plane_decision.approval_id != row.approval_id
+                ):
+                    raise PlanConflictError
+                self._save_standalone(
+                    WorkflowCheckpoint(
+                        f"draft:{row.approval_id}",
+                        draft.sku_key,
+                        draft.as_of,
+                        draft.idempotency_key,
+                        CheckpointStatus.PENDING_APPROVAL,
+                        actor_role,
+                        suggested_qty=draft.suggested_qty,
+                        approval_id=row.approval_id,
+                        approval_policy=draft.control_plane_decision,
+                        draft_amount=draft.cargo_value,
+                    )
+                )
 
     def _additional_limit(self, sku: str, orders: Sequence[OpenPurchase]) -> int | None:
         source = self._stock_sources.get(sku)
@@ -391,10 +672,7 @@ class PurchasePlans:
     def remember(self, account: Account, preview: ProcurementV2Result) -> str:
         """Issue an opaque, owner-scoped reference to a read-only planning result."""
         token = uuid4().hex
-        with self._lock:
-            self._previews[token] = account.account_id, preview
-            if len(self._previews) > 128:
-                self._previews.popitem(last=False)
+        self.store.save_preview(token, account.account_id, preview)
         return token
 
     def _selected(
@@ -403,11 +681,9 @@ class PurchasePlans:
         require_feature(account, FeatureCode.SUPPLY_CHAIN_PLAN)
         if body.lines is not None or not body.preview_id or not body.option_id:
             raise ValueError("Choose exactly one server-side option")
-        with self._lock:
-            preview = self._previews.get(body.preview_id)
-        if preview is None or preview[0] != account.account_id:
+        result = self.store.get_preview(body.preview_id, account.account_id)
+        if result is None:
             raise PlanNotFoundError
-        result = preview[1]
         option = next((p for p in result.plans if p.plan_id == body.option_id), None)
         budget = result.goal.budget_limit
         if not option or not option.validation_passed or result.status != "planned" or not budget:
@@ -495,7 +771,7 @@ class PurchasePlans:
         ]
 
     def create(self, account: Account, body: CreatePlan) -> Plan:
-        with self.store.transaction():
+        with self._transaction():
             saved = self.store.existing(account.account_id, body.idempotency_key, body.preview_id)
             if saved:
                 if (
@@ -551,7 +827,7 @@ class PurchasePlans:
 
     def withdraw(self, account: Account, plan_id: str, body: Withdrawal) -> Plan:
         """Recall only unexecuted submissions, serialized against PO creation."""
-        with self.store.transaction():
+        with self._transaction():
             record = self.store.read(plan_id)
             plan = record.document
             if (
@@ -570,7 +846,7 @@ class PurchasePlans:
             return plan
 
     def update(self, account: Account, plan_id: str, body: Version | EditPlan) -> Plan:
-        with self.store.transaction():
+        with self._transaction():
             record = self.store.read(plan_id)
             plan = record.document
             if plan.status not in ("draft", "withdrawn") or body.version != plan.version:
@@ -609,16 +885,51 @@ class PurchasePlans:
             self.store.save(record)
             return plan
 
+    def _snapshot(self, run: WorkflowCheckpoint) -> Execution:
+        if not run.approval_id or not run.approval_policy:
+            raise PlanConflictError
+        order = self.service.po_repo.get(run.po_id) if run.po_id else None
+        draft = self.service.draft_repo.get_by_idempotency_key(run.idempotency_key)
+        if (run.po_id and not order) or (not order and not draft):
+            raise PlanConflictError
+        plane = self.service.control_plane
+
+        def record(ticket: str, ref: str) -> ActionLedgerRecord:
+            rows = [r for r in plane.ledger.query(object_ref=ref) if r.approval_id == ticket]
+            if len(rows) != 1:
+                raise PlanConflictError
+            return rows[0]
+
+        policy = draft.control_plane_decision if draft else None
+        prior = policy.approval_id if order and policy else None
+        approval = plane.get_approval(run.approval_id)
+        closed = plane.get_approval(prior) if prior else None
+        draft_ticket = closed if order else approval
+        return Execution(
+            run=run,
+            order=order,
+            draft=draft,
+            approval=approval,
+            draft_intent_id=draft_ticket.intent_id if draft_ticket else None,
+            ledger=record(run.approval_id, order.po_id if order else run.sku_key),
+            draft_approval=closed,
+            draft_ledger=record(prior, run.sku_key) if prior else None,
+        )
+
+    def _save_standalone(self, run: WorkflowCheckpoint | None) -> None:
+        if run and run.approval_id and self._restore_receipt:
+            if self.service.erp_port is not self._erp:
+                raise PermissionDenied("ERP changed since plan initialization")
+            self.store.save_standalone_execution(self._snapshot(run))
+
     def _capture(self, record: SavedPlan, line: PlanLine) -> None:
         assert line.run_id
         run = self.service.get_checkpoint(line.run_id)
-        if not run or not run.po_id or not run.approval_id or not run.approval_policy:
+        if not run or not run.approval_policy:
             raise PlanConflictError
-        order = self.service.po_repo.get(run.po_id)
-        if not order:
-            raise PlanConflictError
-        approval = self.service.control_plane.get_approval(run.approval_id)
-        policy = run.approval_policy
+        execution = self._snapshot(run)
+        record.executions[line.line_no] = execution
+        approval, policy = execution.approval, run.approval_policy
         line.approval_id, line.po_id, line.erp_po_no = run.approval_id, run.po_id, run.erp_po_no
         line.required_approvers, line.approved_by = (
             approval.required_approvers,
@@ -636,14 +947,6 @@ class PurchasePlans:
             line.status = "approved"
         else:
             line.status = "pending_approval"
-        ledger = next(
-            row
-            for row in self.service.control_plane.ledger.query(object_ref=order.po_id)
-            if row.approval_id == run.approval_id
-        )
-        record.executions[line.line_no] = Execution(
-            run=run, order=order, approval=approval, ledger=ledger
-        )
         states = {row.status for row in record.document.lines}
         record.document.status = next(iter(states)) if len(states) == 1 else "partial"
 
@@ -651,7 +954,7 @@ class PurchasePlans:
         role = derive_supply_chain_role(account)
         if not self._restore_receipt or self.service.erp_port is not self._erp:
             raise PermissionDenied("Sample plans cannot be submitted to a real ERP")
-        with self.store.transaction(), self.service.purchase_policy_lock:
+        with self._transaction(), self.service.purchase_policy_lock:
             record = self.store.read(plan_id)
             plan = record.document
             if record.executions:
@@ -664,7 +967,6 @@ class PurchasePlans:
             if self.service.control_plane.autonomy_level is AutonomyLevel.ASSISTED:
                 raise PermissionDenied("Execution disabled")
             self._check_coverage(plan)
-            self.service.sync_approval_sequence(self.store.last_approval_sequence())
             for line in plan.lines:
                 assert line.purchase_review
                 checkpoint = self.service.submit_plan_line(
@@ -698,7 +1000,7 @@ class PurchasePlans:
         detail: str = "",
     ) -> Iterator[None]:
         """Bind plan actions to their document and recheck standalone draft conversions."""
-        with self.store.transaction():
+        with self._transaction():
             record = self.store.linked(run_id, approval_id)
             if record:
                 if not account:
@@ -760,8 +1062,17 @@ class PurchasePlans:
                         limit = self._additional_limit(run.sku_key, active)
                         if limit is None or run.suggested_qty > limit:
                             raise OpenPurchaseConflictError
-                    self.service.sync_approval_sequence(self.store.last_approval_sequence())
-                # Hold the same transaction through the draft-to-PO transition.
-                yield
-                return
-        yield
+            if approval_id:
+                run = next(
+                    (r for r in self.service.list_checkpoints() if r.approval_id == approval_id),
+                    None,
+                )
+            yield
+            if run:
+                self._save_standalone(self.service.get_checkpoint(run.run_id))
+            elif approval_id:
+                for entry in self.store.standalone_executions():
+                    if entry.draft_only and entry.approval.approval_id == approval_id:
+                        entry.approval = self.service.control_plane.get_approval(approval_id)
+                        self.store.save_standalone_execution(entry)
+                        break

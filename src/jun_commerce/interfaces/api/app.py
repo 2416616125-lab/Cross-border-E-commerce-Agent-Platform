@@ -3,8 +3,8 @@ import html
 import json
 import logging
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from copy import copy
 from dataclasses import fields, is_dataclass, replace
 from datetime import date
@@ -17,12 +17,14 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import Field
 
 from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
 from jun_commerce.application.procurement_v2_service import UnknownProcurementScenarioError
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.application.profit_reconciliation_service import ReconciliationReport
+from jun_commerce.application.research_history import RecordPage, SessionOnlyError, Snapshot
 from jun_commerce.application.service_cases import (
     Case,
     CaseAction,
@@ -111,7 +113,13 @@ from jun_commerce.domain.supply_chain import (
 from jun_commerce.domain.supply_chain.models import ApprovalRoute
 from jun_commerce.infrastructure.knowledge import LocalHybridKnowledgeStore
 from jun_commerce.infrastructure.llm import OpenAICompatibleLLMAdapter
-from jun_commerce.infrastructure.repositories.service_cases import ServiceJournal
+from jun_commerce.infrastructure.repositories.research_history import (
+    InMemoryResearchHistoryStore,
+    ResearchHistoryConflictError,
+    ResearchHistoryStore,
+    build_research_history_store,
+)
+from jun_commerce.infrastructure.repositories.service_cases import service_journal
 from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
     load_service_p2_cases,
@@ -198,6 +206,9 @@ _ROUTE_POLICIES = {
     ("GET", "/api/v1/maintainer/overview"): "maintainer",
     ("GET", "/health"): "public",
     ("GET", "/api/v1/tools"): "public",
+    ("POST", "/api/v1/product-research/history"): "research_history",
+    ("POST", "/api/v1/product-research/history/search"): "research_history",
+    ("GET", "/api/v1/product-research/history/{record_id}"): "research_history",
     ("POST", "/api/v1/product-research/chat"): "product-research",
     ("POST", "/api/v1/product-research/profit"): "product-research",
     ("POST", "/api/v1/product-research/pipeline/stream"): "product-research",
@@ -274,9 +285,13 @@ def _authorize_legacy(role: Role, policy: str) -> None:
 
 
 def _authorize_business(
-    account: Account, policy: str, request: Request, c: AppContainer
+    account: Account,
+    policy: str,
+    request: Request,
+    c: AppContainer,
+    sync_purchases: Callable[[], None],
 ) -> str | None:
-    if policy == "product-research":
+    if policy in {"product-research", "research_history"}:
         require_feature(account, FeatureCode.RESEARCH_USE)
     elif policy == "operations":
         require_account_type(account, AccountType.BUSINESS)
@@ -313,6 +328,7 @@ def _authorize_business(
         derive_supply_chain_role(account, for_approval=True)
     elif policy == "approve":
         derive_supply_chain_role(account, for_approval=True)
+        sync_purchases()
         try:
             c.control_plane.get_approval(request.path_params["approval_id"])
         except KeyError as exc:
@@ -530,6 +546,20 @@ async def _stream(
         task.cancel()
 
 
+class _SaveHistory(s.RequestModel):
+    snapshot: Snapshot
+    kind: str
+    status: str
+
+
+class _SearchHistory(s.RequestModel):
+    keyword: str = ""
+    kind: str = ""
+    market: str = ""
+    number: int = 1
+    page_size: int | None = Field(default=10, ge=1)
+
+
 def create_app(
     container: AppContainer | None = None,
     *,
@@ -556,38 +586,49 @@ def create_app(
     inquiry_cache: tuple[ServiceComplianceService, ServiceComplianceGraphRunner] | None = None
     inquiry_lock = Lock()
     # The standalone app opens its workbench database only inside the lifespan.
+    history_store: ResearchHistoryStore = (
+        InMemoryResearchHistoryStore() if research_from_env else build_research_history_store()
+    )
     purchases = plan_service(c, use_environment=not research_from_env)
-    operations_db = journal(configured=not research_from_env)
+    try:
+        operations_db = journal(configured=not research_from_env)
+    except BaseException:
+        purchases.store.close()
+        raise
 
     @asynccontextmanager
     async def lifespan(server: FastAPI) -> AsyncIterator[None]:
-        nonlocal c, demo_store, inquiry_cache, purchases, operations_db
+        nonlocal c, demo_store, inquiry_cache, purchases, operations_db, history_store
         if not research_from_env:
             yield
             return
         # Only the standalone workbench reads the environment. Never mutate the
         # offline container, including the graph's cached service and model.
         previous, previous_store = c, demo_store
+        offline_history = history_store
         offline_purchases = purchases
         offline_operations_db = operations_db
-        accounts = runtime_accounts("workbench")
-        c = build_workbench_container(
-            get_settings(),
-            knowledge_max_concurrent=knowledge_max_concurrent,
-            knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
-        )
-        c.bind_accounts(accounts)
-        server.state.container = c
-        purchases = plan_service(c, workbench=True)
-        operations_db = journal(workbench=True)
-        demo_store = c.service_compliance_service.knowledge_store
         try:
-            yield
+            with ExitStack() as resources:
+                accounts = runtime_accounts("workbench")
+                history_store = build_research_history_store()
+                c = build_workbench_container(
+                    get_settings(),
+                    knowledge_max_concurrent=knowledge_max_concurrent,
+                    knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
+                )
+                c.bind_accounts(accounts)
+                server.state.container = c
+                purchases = plan_service(c, workbench=True)
+                resources.callback(purchases.store.close)
+                operations_db = journal(workbench=True)
+                resources.callback(operations_db.close)
+                demo_store = c.service_compliance_service.knowledge_store
+                yield
         finally:
             inquiry_cache = None
-            purchases.store.close()
+            history_store = offline_history
             purchases = offline_purchases
-            operations_db.close()
             operations_db = offline_operations_db
             c, demo_store = previous, previous_store
             server.state.container = c
@@ -642,6 +683,11 @@ def create_app(
                 raise AuthenticationError
             if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
                 raise PermissionDenied("Local workbench only")
+        if policy == "research_history":
+            if "x-api-key" in request.headers or "authorization" not in request.headers:
+                raise AuthenticationError
+            if request.query_params:
+                raise HTTPException(422, "Invalid request")
         if policy in {"service_cases", "operations"} and "authorization" not in request.headers:
             raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
@@ -681,7 +727,9 @@ def create_app(
         elif policy == "maintainer":
             require_account_type(account, AccountType.MAINTAINER)
         elif not protected:
-            request.state.credential = _authorize_business(account, policy, request, c)
+            request.state.credential = _authorize_business(
+                account, policy, request, c, purchases.sync
+            )
 
     api = FastAPI(
         dependencies=[Depends(authorize)], swagger_ui_oauth2_redirect_url=None, lifespan=lifespan
@@ -843,6 +891,34 @@ def create_app(
         return s.ToolListResponse(
             tools=registry.list_all() if module is None else registry.list_by_module(module)
         )
+
+    @api.post("/api/v1/product-research/history")
+    def save_history(request: Request, body: _SaveHistory) -> dict[str, bool]:
+        try:
+            history_store.save(_actor(request).account_id, body.snapshot, body.kind, body.status)
+        except SessionOnlyError:
+            raise HTTPException(422, "Invalid research snapshot") from None
+        except ResearchHistoryConflictError:
+            raise HTTPException(409, "Research history conflict") from None
+        return {"saved": True}
+
+    @api.post("/api/v1/product-research/history/search")
+    def search_history(request: Request, body: _SearchHistory) -> RecordPage:
+        return history_store.search(
+            _actor(request).account_id,
+            body.keyword,
+            body.kind,
+            body.market,
+            body.number,
+            body.page_size,
+        )
+
+    @api.get("/api/v1/product-research/history/{record_id}")
+    def read_history(request: Request, record_id: str) -> Snapshot:
+        item = history_store.read(_actor(request).account_id, record_id)
+        if item is None:
+            raise HTTPException(404, "Research history not found")
+        return item
 
     @api.post("/api/v1/product-research/profit")
     def estimate_profit(body: s.ResearchProfitRequest) -> dict[str, object]:
@@ -1034,7 +1110,7 @@ def create_app(
         role = authenticated_role(key)
         case = supply_scenario(body)
         request_key = body.idempotency_key or uuid4().hex
-        with purchases.replenishing(case.sku, request_key) as orders:
+        with purchases.replenishing(case.sku, request_key, actor_role=role) as orders:
             checkpoint = case.service.run_end_to_end(
                 case.sku,
                 body.as_of or case.as_of,
@@ -1097,37 +1173,36 @@ def create_app(
             RBACGuard.require(role, body.decision)
         service = c.supply_chain_service
         try:
-            approval = c.control_plane.get_approval(approval_id)
-        except KeyError as exc:
-            raise HTTPException(404, "Unknown approval") from exc
-        if account is not None:
-            role = derive_supply_chain_role(
-                account, for_approval=True, approval=approval, decision=body.decision
-            )
-            RBACGuard.require(role, body.decision)
-        po_id = approval.intent_id
-        po = service.po_repo.get(po_id)
-        if po is not None and po.approval_id != approval_id:
-            raise HTTPException(404, "Unknown purchase order approval")
-        try:
-            if po is None:
-                if body.decision == "approve":
-                    c.control_plane.approve_request(approval_id, role)
-                else:
-                    c.control_plane.reject_request(approval_id, role, body.reason)
-                snapshot = c.control_plane.get_approval(approval_id)
-            else:
-                with purchases.tracking(
-                    account,
-                    approval_id=approval_id,
-                    detail=body.reason,
-                    action="批准" if body.decision == "approve" else "驳回",
-                ):
+            with purchases.tracking(
+                account,
+                approval_id=approval_id,
+                detail=body.reason,
+                action="批准" if body.decision == "approve" else "驳回",
+            ):
+                try:
+                    approval = c.control_plane.get_approval(approval_id)
+                except KeyError as exc:
+                    raise HTTPException(404, "Unknown approval") from exc
+                if account is not None:
+                    role = derive_supply_chain_role(
+                        account, for_approval=True, approval=approval, decision=body.decision
+                    )
+                    RBACGuard.require(role, body.decision)
+                po_id = approval.intent_id
+                po = service.po_repo.get(po_id)
+                if po is not None and po.approval_id != approval_id:
+                    raise HTTPException(404, "Unknown purchase order approval")
+                if po is None:
                     if body.decision == "approve":
-                        snapshot = service.approve_purchase_order(po_id, role)
+                        c.control_plane.approve_request(approval_id, role)
                     else:
-                        service.reject_purchase_order(po_id, role, body.reason)
-                        snapshot = c.control_plane.get_approval(approval_id)
+                        c.control_plane.reject_request(approval_id, role, body.reason)
+                    snapshot = c.control_plane.get_approval(approval_id)
+                elif body.decision == "approve":
+                    snapshot = service.approve_purchase_order(po_id, role)
+                else:
+                    service.reject_purchase_order(po_id, role, body.reason)
+                    snapshot = c.control_plane.get_approval(approval_id)
         except UnauthorizedApproverError as exc:
             raise PermissionDenied("Not a required approver") from exc
         except (InvalidStateTransitionError, PurchaseOrderStateError) as exc:
@@ -1148,7 +1223,9 @@ def create_app(
         service = (
             c.supply_chain_service if case is next(iter(c.supply_cases.values())) else case.service
         )
-        with purchases.replenishing(case.sku, body.idempotency_key) as orders:
+        with purchases.replenishing(
+            case.sku, body.idempotency_key, actor_role=actor_role
+        ) as orders:
             # Implicit retries are scoped to the current demand. Explicit keys
             # still conflict if the caller changes quantities under the same key.
             default_key = case.key
@@ -1588,28 +1665,28 @@ def create_app(
 
     @api.get("/api/v1/service/cases")
     def list_cases(request: Request) -> list[CaseSummary]:
-        return ServiceJournal.for_account(_actor(request).account_id).summaries()
+        return service_journal(_actor(request).account_id).summaries()
 
     # Keep search terms (including order references) out of URL and access logs.
     @api.post("/api/v1/service/cases/search")
     def search_cases(request: Request, body: CaseQuery) -> CasePage:
-        return ServiceJournal.for_account(_actor(request).account_id).search(body)
+        return service_journal(_actor(request).account_id).search(body)
 
     @api.get("/api/v1/service/cases/{case_id}/links")
     def case_links(request: Request, case_id: str) -> list[CaseLink]:
-        return ServiceJournal.for_account(_actor(request).account_id).links(case_id)
+        return service_journal(_actor(request).account_id).links(case_id)
 
     @api.get("/api/v1/service/cases/{case_id}")
     def read_case(request: Request, case_id: str) -> Case:
-        return ServiceJournal.for_account(_actor(request).account_id).read(case_id)
+        return service_journal(_actor(request).account_id).read(case_id)
 
     @api.post("/api/v1/service/cases")
     def record_case(request: Request, body: CaseAction) -> Case:
-        return ServiceJournal.for_account(_actor(request).account_id).record(body)
+        return service_journal(_actor(request).account_id).record(body)
 
     @api.post("/api/v1/service/conversations/turn")
     def reply_to_buyer(request: Request, body: ChatTurn, key: KeyHeader = None) -> Case:
-        journal = ServiceJournal.for_account(_actor(request).account_id)
+        journal = service_journal(_actor(request).account_id)
         with c.knowledge_limiter.acquire_slot():
             return journal.respond(
                 body,

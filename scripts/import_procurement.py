@@ -10,11 +10,16 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import psycopg
+
 from jun_commerce.config import get_settings
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.erp import ERPAdapterError, JunCommerceERPAdapter
 from jun_commerce.infrastructure.erp.procurement_snapshot import normalize, read_erp
-from jun_commerce.infrastructure.repositories.purchase_plans import SQLitePlanStore
+from jun_commerce.infrastructure.repositories.purchase_plans import (
+    PostgresPlanStore,
+    SQLitePlanStore,
+)
 
 
 class _TokenReader(JunCommerceERPAdapter):
@@ -31,7 +36,7 @@ def main() -> None:
     group.add_argument("--file", type=Path, help="从四张表的 JSON 导出文件导入")
     parser.add_argument(
         "--database",
-        default=os.environ.get("JUN_COMMERCE_PROCUREMENT_DB") or "output/procurement/plans.sqlite3",
+        default=os.environ.get("JUN_COMMERCE_PROCUREMENT_DB"),
     )
     parser.add_argument("--dry-run", action="store_true", help="仅检查，不入库")
     args = parser.parse_args()
@@ -89,7 +94,12 @@ def main() -> None:
         for reason, count in exclusions.most_common():
             print(f"未参与评分 {count} 条（按商品和供应商统计）　{reason}")
         if not args.dry_run:
-            store = SQLitePlanStore(args.database)
+            if args.database:
+                store: SQLitePlanStore | PostgresPlanStore = SQLitePlanStore(args.database)
+            elif settings.database_url:
+                store = PostgresPlanStore(settings.required_database().get_secret_value())
+            else:
+                parser.error("请配置 DATABASE_URL 或指定 --database。")
             try:
                 store.import_stock(stock)
             finally:
@@ -97,7 +107,16 @@ def main() -> None:
             print("已更新库存快照。重启 API 后生效，原采购计划与审批记录保留。")
     except ERPAdapterError as exc:
         parser.error(f"ERP 请求未完成（{exc}），请核对证书、地址和授权。")
-    except (ValueError, TypeError, KeyError, ArithmeticError, OSError, sqlite3.Error):
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        ArithmeticError,
+        OSError,
+        sqlite3.Error,
+        psycopg.Error,
+        RuntimeError,
+    ):
         parser.error("导入失败。请检查导出格式、商品与补货建议的关联、报价和数据库权限。")
 
 

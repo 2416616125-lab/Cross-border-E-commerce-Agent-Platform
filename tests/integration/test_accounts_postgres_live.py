@@ -71,7 +71,27 @@ def test_parallel_bootstrap_restart_replay_and_reset():
         left.authenticate_token(token)
     assert service().login("buyer_demo", "new-password2")[1].is_active
     with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-        assert db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (2,)
+        assert db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (3,)
+        assert db.execute(
+            "SELECT 1 FROM schema_migrations WHERE filename='003_unified_persistence.sql'"
+        ).fetchone() == (1,)
+        assert {
+            "procurement_stock",
+            "purchase_plans",
+            "purchase_runs",
+            "standalone_purchase_executions",
+            "procurement_previews",
+            "operations_events",
+            "support_cases",
+            "support_events",
+            "support_orders",
+            "research_history",
+        } <= {
+            row[0]
+            for row in db.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname=current_schema()"
+            )
+        }
         assert db.execute("SELECT count(*) FROM accounts WHERE username='admin'").fetchone() == (1,)
         rows = db.execute("SELECT token_hash FROM account_sessions").fetchall()
         assert rows and all(len(digest) == 64 and digest != token for (digest,) in rows)

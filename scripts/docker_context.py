@@ -25,6 +25,7 @@ REQUIRED = {
         "uv.lock",
         "migrations/001_init_schema.sql",
         "migrations/002_accounts_persistence.sql",
+        "migrations/003_unified_persistence.sql",
         "scripts/docker_context.py",
         "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
         "src/jun_commerce/interfaces/web/cargo.jpg",

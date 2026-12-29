@@ -2,10 +2,13 @@
 
 import json
 import os
+from collections import OrderedDict
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
@@ -20,6 +23,7 @@ from jun_commerce.application.operations.reporting import (
     Traffic,
     allocate,
 )
+from jun_commerce.application.operations.statements import identity
 from jun_commerce.domain.ads_operations import AdTrafficFact, BusinessModel, SearchTermReviewPolicy
 from jun_commerce.domain.profit_reconciliation import (
     ReconciliationLine,
@@ -218,7 +222,7 @@ class StoreInput(s.RequestModel):
             SearchTermReviewPolicy(**policy.model_dump(exclude={"incompatible_attributes_by_sku"}))
             if policy
             else None,
-            by_sku,
+            by_sku.copy(),
         )
 
     @model_validator(mode="after")
@@ -286,7 +290,7 @@ class StoreInput(s.RequestModel):
             self.as_of,
             Period(self.start, self.end),
             Period(self.coverage_from, self.coverage_to),
-            self.products,
+            self.products.copy(),
             allocate(
                 rows,
                 [
@@ -295,7 +299,7 @@ class StoreInput(s.RequestModel):
                         f.field,
                         Money.from_str(f.amount, self.currency),
                         f.basis,
-                        f.weights,
+                        f.weights.copy(),
                     )
                     for f in self.shared_fees
                 ],
@@ -402,14 +406,38 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def dataset_namespace(source_path: str | None) -> str:
+    if source_path is None:
+        return "example"
+    ns = os.getenv("JUN_COMMERCE_OPERATIONS_NAMESPACE", "").strip()
+    return "ns-" + identity(ns) if ns else "source-" + identity(str(Path(source_path).resolve()))
+
+
+_cache: OrderedDict[tuple[Path, int, int, int, int, str], Export] = OrderedDict()
+_cache_lock = Lock()
+
+
 def read_stores() -> tuple[bool, list[Shop]]:
     path = os.environ.get("JUN_COMMERCE_OPERATIONS_FILE")
     sample = path is None
-    data = (SAMPLE if sample else Path(str(path))).read_text(encoding="utf-8")
-    source = Export.model_validate(json.loads(data, object_pairs_hook=_unique))
+    target = (SAMPLE if path is None else Path(path)).resolve(strict=True)
+    with target.open("rb") as stream:
+        st = os.fstat(stream.fileno())
+        raw = stream.read()
+    key = (target, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, sha256(raw).hexdigest())
+    with _cache_lock:
+        source = _cache.get(key)
+        if source is not None:
+            _cache.move_to_end(key)
+    if source is None:
+        source = Export.model_validate(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique))
     shops = [item.shop() for item in source.stores]
     if sample:
         shops.extend(_examples())
     if len({shop.store_id for shop in shops}) != len(shops):
         raise ValueError("duplicate store")
+    with _cache_lock:
+        _cache[key] = source
+        if len(_cache) > 16:
+            _cache.popitem(last=False)
     return sample, shops

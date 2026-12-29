@@ -68,6 +68,13 @@ def test_acc_008_009_unavailable_single_query_preserves_intent_and_fallback() ->
 
 @pytest.fixture
 def offline_workbench(monkeypatch):
+    from jun_commerce.infrastructure.repositories.research_history import (
+        InMemoryResearchHistoryStore,
+    )
+
+    monkeypatch.setattr(
+        "jun_commerce.interfaces.api.app.build_research_history_store", InMemoryResearchHistoryStore
+    )
     monkeypatch.delenv("JUN_COMMERCE_WEB_API_URL", raising=False)
     monkeypatch.setenv("JUN_COMMERCE_WEB_MODE", "offline")
 

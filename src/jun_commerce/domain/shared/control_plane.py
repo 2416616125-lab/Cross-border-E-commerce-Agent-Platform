@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -481,6 +482,15 @@ def approver_name(role: Role) -> str:
     return _APPROVERS[role]
 
 
+def _approval_chain(outcome: PolicyOutcome) -> tuple[str, ...]:
+    chain: tuple[str, ...] = ()
+    if outcome == PolicyOutcome.APPROVAL:
+        chain = ("采购经理",)
+    elif outcome == PolicyOutcome.MULTI_APPROVAL:
+        chain = ("采购经理", "财务", "负责人")
+    return chain
+
+
 def _assess(
     intent: ActionIntent,
     policy: PolicyVersion,
@@ -490,11 +500,7 @@ def _assess(
 ) -> PolicyReplayResult:
     RBACGuard.require(intent.actor_role, "read" if intent.action_type == ActionType.READ else "run")
     outcome = _decide(intent, risk, mode or policy.autonomy_level)
-    chain: tuple[str, ...] = ()
-    if outcome == PolicyOutcome.APPROVAL:
-        chain = ("采购经理",)
-    elif outcome == PolicyOutcome.MULTI_APPROVAL:
-        chain = ("采购经理", "财务", "负责人")
+    chain = _approval_chain(outcome)
     return PolicyReplayResult(policy.version, risk, outcome, chain)
 
 
@@ -587,34 +593,99 @@ class ControlPlane:
                 request.execution_locked,
             )
 
+    def _purchase_rollback(self) -> Callable[[], None]:
+        with self._state_lock:
+            requests = deepcopy(
+                self._approvals,
+                {
+                    id(r._recovery_key): r._recovery_key
+                    for r in self._approvals.values()
+                    if r._recovery_key is not None
+                },
+            )
+            records = self.ledger._records.copy()
+            sequence = self.ledger.next_sequence
+
+        def rollback() -> None:
+            with self._state_lock:
+                # Denied attempts are audit evidence even when the business action aborts.
+                retained = [
+                    r
+                    for r in self.ledger._records[len(records) :]
+                    if r.outcome is PolicyOutcome.DENY
+                    or r.action_type not in (ActionType.DRAFT, ActionType.PURCHASE_ORDER)
+                ]
+                for row in retained:
+                    if row.approval_id and row.approval_id in self._approvals:
+                        requests[row.approval_id] = self._approvals[row.approval_id]
+                self._approvals = requests
+                self.ledger._records = records
+                self.ledger.next_sequence = sequence
+                for record in retained:
+                    self.ledger.append(record)
+
+        return rollback
+
     def restore_purchase_approval(
         self, approval: ApprovalSnapshot, record: ActionLedgerRecord
     ) -> None:
         """Replay a persisted purchase decision through the same approval state machine."""
         if (
-            record.action_type is not ActionType.PURCHASE_ORDER
+            record.action_type not in (ActionType.PURCHASE_ORDER, ActionType.DRAFT)
+            or not approval.intent_id
+            or approval.required_approvers != _approval_chain(record.outcome)
             or record.approval_id != approval.approval_id
-            or record.object_ref != approval.intent_id
+            or (
+                record.action_type is ActionType.PURCHASE_ORDER
+                and record.object_ref != approval.intent_id
+            )
             or approval.execution_locked
         ):
             raise InvalidStateTransitionError("Invalid purchase approval snapshot")
-        restored = ApprovalRequest(
-            approval.approval_id, approval.intent_id, approval.required_approvers
-        )
-        restored.submit()
-        for actor in approval.approved_by:
-            restored.approve(actor)
-        if approval.state is ApprovalState.REJECTED:
-            restored.reject(approval.rejected_by or "", approval.reason or "")
-        elif approval.state is ApprovalState.EXECUTED:
-            restored.mark_executed()
-        if restored.state is not approval.state:
+        try:
+            restored = ApprovalRequest(
+                approval.approval_id, approval.intent_id, approval.required_approvers
+            )
+            restored.submit()
+            for actor in approval.approved_by:
+                restored.approve(actor)
+            if approval.state is ApprovalState.REJECTED:
+                restored.reject(approval.rejected_by or "", approval.reason or "")
+            elif approval.state is ApprovalState.EXECUTED:
+                restored.mark_executed()
+        except (ValueError, UnauthorizedApproverError) as exc:
+            raise InvalidStateTransitionError("Invalid purchase approver") from exc
+        if (
+            restored.state is not approval.state
+            or restored.required_approvers != approval.required_approvers
+            or restored.rejected_by != approval.rejected_by
+            or restored.reason != approval.reason
+        ):
             raise InvalidStateTransitionError("Incomplete purchase approval snapshot")
         with self._state_lock:
-            if approval.approval_id in self._approvals:
-                raise InvalidStateTransitionError("Duplicate approval")
+            previous = self._approvals.get(approval.approval_id)
+            if previous is None:
+                self.ledger.append(record)
+            else:
+                if (
+                    previous.intent_id != approval.intent_id
+                    or previous.required_approvers != approval.required_approvers
+                    or approval.approved_by[: len(previous.approved_by)] != previous.approved_by
+                    or previous.execution_locked
+                    or approval.approval_id in self._active
+                    or record not in self.ledger.query(object_ref=record.object_ref)
+                ):
+                    raise InvalidStateTransitionError("Conflicting purchase approval")
+                if previous.state in (ApprovalState.EXECUTED, ApprovalState.REJECTED):
+                    if (
+                        previous.state is not approval.state
+                        or previous.approved_by != approval.approved_by
+                        or previous.rejected_by != approval.rejected_by
+                        or previous.reason != approval.reason
+                    ):
+                        raise InvalidStateTransitionError("Closed purchase approval")
+                    return
             self._approvals[approval.approval_id] = restored
-            self.ledger.append(record)
 
     def approve_request(self, approval_id: str, actor_role: Role) -> None:
         with self._state_lock:

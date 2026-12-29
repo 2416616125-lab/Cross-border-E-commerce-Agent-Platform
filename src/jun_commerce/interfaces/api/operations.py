@@ -4,7 +4,6 @@ import os
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
-from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
@@ -27,12 +26,12 @@ from jun_commerce.application.operations.reporting import (
     profit_report,
 )
 from jun_commerce.application.operations.statements import (
-    identity,
     month_snapshot,
     monthly_basis,
     statement_report,
     update_issue,
 )
+from jun_commerce.config import AccountSettings
 from jun_commerce.domain.profit_reconciliation import (
     FeeDisputeInput,
     RefundCostReversalInput,
@@ -50,11 +49,16 @@ from jun_commerce.domain.profit_reconciliation.p1_analysis import (
 from jun_commerce.domain.shared import Money
 from jun_commerce.domain.shared.accounts import Account, FeatureCode, has_feature, require_feature
 from jun_commerce.domain.shared.control_plane import PermissionDenied
-from jun_commerce.infrastructure.repositories.operations import ChangedError, OperationsJournal
+from jun_commerce.infrastructure.repositories.operations import (
+    ChangedError,
+    OperationsJournal,
+    OperationsStore,
+    PostgresOperationsJournal,
+)
 
 from . import schemas as s
 from .deps import AppContainer
-from .operations_source import read_stores
+from .operations_source import dataset_namespace, read_stores
 
 BASE = "/api/v1/operations/"
 POLICIES = {
@@ -205,13 +209,15 @@ def _today() -> date:
     return date.today()
 
 
-def journal(*, workbench: bool = False, configured: bool = True) -> OperationsJournal:
+def journal(*, workbench: bool = False, configured: bool = True) -> OperationsStore:
     path = os.environ.get("JUN_COMMERCE_OPERATIONS_DB") if configured else None
     source = os.environ.get("JUN_COMMERCE_OPERATIONS_FILE") if configured else None
-    namespace = "example" if source is None else "source-" + identity(str(Path(source).absolute()))
-    return OperationsJournal(
-        path or ("output/operations/work.sqlite3" if workbench else ":memory:"), namespace
-    )
+    namespace = dataset_namespace(source)
+    if path:
+        return OperationsJournal(path, namespace)
+    if configured and (url := AccountSettings().database_url):
+        return PostgresOperationsJournal(url.get_secret_value(), namespace)
+    return OperationsJournal(":memory:", namespace)
 
 
 def _scope(account: Account) -> tuple[bool, list[Shop]]:
@@ -239,7 +245,7 @@ def _owners(c: AppContainer, account: Account, shop: Shop, grant: FeatureCode) -
     ]
 
 
-def _bill(db: OperationsJournal, shop: Shop, month: str) -> Row:
+def _bill(db: OperationsStore, shop: Shop, month: str) -> Row:
     if not any(b.month == month for b in shop.batches):
         raise ValueError("no such statement")
     report = statement_report(
@@ -302,7 +308,7 @@ def _line(row: ComputedLine) -> Row:
 
 
 def bind_operations(
-    api: FastAPI, current: Callable[[], AppContainer], database: Callable[[], OperationsJournal]
+    api: FastAPI, current: Callable[[], AppContainer], database: Callable[[], OperationsStore]
 ) -> None:
     @api.exception_handler(ChangedError)
     @api.exception_handler(EvidenceChangedError)

@@ -1,4 +1,4 @@
-"""Transactional local storage for plan documents and their resumable PO checkpoints."""
+"""Transactional storage for plan documents and their resumable PO checkpoints."""
 
 from __future__ import annotations
 
@@ -6,16 +6,56 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from threading import Lock
+from threading import RLock
+from typing import TYPE_CHECKING
 
-from jun_commerce.application.purchase_plans import PlanLine, PlanNotFoundError, SavedPlan
+from pydantic import TypeAdapter
+
+from jun_commerce.application.purchase_plans import (
+    Execution,
+    PlanLine,
+    PlanNotFoundError,
+    SavedPlan,
+)
+from jun_commerce.domain.procurement_v2.models import ProcurementV2Result
 from jun_commerce.infrastructure.erp.procurement_snapshot import Product, Snapshot
+
+from .postgres_store import Row, open_postgres_connection
+
+if TYPE_CHECKING:
+    import psycopg
+
+_PREVIEW: TypeAdapter[ProcurementV2Result] = TypeAdapter(ProcurementV2Result)
 
 
 def _sample_stock() -> Snapshot:
     path = Path(__file__).resolve().parents[4] / "data/golden/supply_chain/erp_stock.json"
     return Snapshot.model_validate_json(path.read_bytes())
+
+
+def _snapshot(rows: list[tuple[str, str]]) -> Snapshot:
+    products = [Product.model_validate_json(payload) for _, payload in rows]
+    # Only restore omitted evidence on exact matches to the bundled demo.
+    # An operator's data and explicit non-approval must survive a reload.
+    if all(source == "模拟 ERP" for source, _ in rows):
+        legacy = [
+            (p.sku, q) for p in products for q in p.offers if "compliance" not in q.model_fields_set
+        ]
+        if legacy:
+            reference = {
+                (p.sku, q.supplier_code): q for p in _sample_stock().products for q in p.offers
+            }
+            for sku, offer in legacy:
+                saved = reference.get((sku, offer.supplier_code))
+                if saved and offer == saved.model_copy(update={"compliance": None}):
+                    offer.compliance = saved.compliance
+    match rows[0][0]:
+        case ("模拟 ERP" | "ERP 接口" | "ERP 导出") as source:
+            return Snapshot(source=source, products=products)
+        case _:
+            raise ValueError("Invalid stock source")
 
 
 class SQLitePlanStore:
@@ -25,14 +65,25 @@ class SQLitePlanStore:
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(target, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
-        self._lock = Lock()
+        self._lock = RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=10)
+        try:
+            self._initialize()
+        except BaseException:
+            self._db.close()
+            raise
+
+    def _initialize(self) -> None:
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS procurement_stock (
               sku TEXT PRIMARY KEY,
               source TEXT NOT NULL,
               payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS procurement_previews (
+              preview_id TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS procurement_previews_owner ON procurement_previews(owner);
             CREATE TABLE IF NOT EXISTS purchase_plans (
               id TEXT PRIMARY KEY,
               owner TEXT NOT NULL,
@@ -41,12 +92,32 @@ class SQLitePlanStore:
               payload TEXT NOT NULL,
               UNIQUE(owner, request_key)
             );
+            CREATE TABLE IF NOT EXISTS standalone_purchase_executions (
+              run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
+              po_id TEXT UNIQUE, payload TEXT NOT NULL,
+              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE TABLE IF NOT EXISTS purchase_runs (
               run_id TEXT PRIMARY KEY,
               approval_id TEXT UNIQUE NOT NULL,
               plan_id TEXT NOT NULL REFERENCES purchase_plans(id)
             );
         """)
+
+        with self.transaction():
+            columns = self._db.execute("PRAGMA table_info(standalone_purchase_executions)")
+            if any(row[1] == "po_id" and row[3] for row in columns):
+                # SQLite cannot relax NOT NULL in place. Keep the original rows for rollback.
+                self._db.execute(
+                    "ALTER TABLE standalone_purchase_executions RENAME TO standalone_po_legacy"
+                )
+                self._db.execute("""CREATE TABLE standalone_purchase_executions (
+                    run_id TEXT PRIMARY KEY, approval_id TEXT UNIQUE NOT NULL,
+                    po_id TEXT UNIQUE, payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+                self._db.execute(
+                    "INSERT INTO standalone_purchase_executions SELECT * FROM standalone_po_legacy"
+                )
 
     def import_stock(self, snapshot: Snapshot) -> None:
         """A refresh replaces only the inventory snapshot, never plans, approvals or receipts."""
@@ -69,36 +140,20 @@ class SQLitePlanStore:
                 sample = _sample_stock()
                 self._write_stock(sample)
                 return sample
-            products = [Product.model_validate_json(payload) for _, payload in rows]
-            # Only restore omitted evidence on exact matches to the bundled demo.
-            # An operator's data and explicit non-approval must survive a reload.
-            if all(source == "模拟 ERP" for source, _ in rows):
-                legacy = [
-                    (p.sku, q)
-                    for p in products
-                    for q in p.offers
-                    if "compliance" not in q.model_fields_set
-                ]
-                if legacy:
-                    reference = {
-                        (p.sku, q.supplier_code): q
-                        for p in _sample_stock().products
-                        for q in p.offers
-                    }
-                    for sku, offer in legacy:
-                        saved = reference.get((sku, offer.supplier_code))
-                        if saved and offer == saved.model_copy(update={"compliance": None}):
-                            offer.compliance = saved.compliance
-            return Snapshot(source=rows[0][0], products=products)
+            return _snapshot(rows)
 
     def close(self) -> None:
         self._db.close()
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        with self._lock, self._db:
-            self._db.execute("BEGIN IMMEDIATE")
-            yield
+        with self._lock:
+            if self._db.in_transaction:
+                yield
+                return
+            with self._db:
+                self._db.execute("BEGIN IMMEDIATE")
+                yield
 
     def all(self) -> list[SavedPlan]:
         rows = self._db.execute("SELECT payload FROM purchase_plans ORDER BY rowid DESC")
@@ -120,12 +175,55 @@ class SQLitePlanStore:
     def linked_runs(self) -> set[str]:
         return {row[0] for row in self._db.execute("SELECT run_id FROM purchase_runs")}
 
+    def save_standalone_execution(self, execution: Execution) -> None:
+        with self.transaction():
+            if execution.order is None and not execution.draft_only:
+                # Attach an existing replenishment ticket to its first actual workflow.
+                self._db.execute(
+                    """UPDATE standalone_purchase_executions SET run_id=?
+                       WHERE run_id=? AND approval_id=? AND po_id IS NULL""",
+                    (
+                        execution.run.run_id,
+                        f"draft:{execution.approval.approval_id}",
+                        execution.approval.approval_id,
+                    ),
+                )
+            cursor = self._db.execute(
+                """INSERT INTO standalone_purchase_executions(run_id, approval_id, po_id, payload)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload,
+                       approval_id=excluded.approval_id, po_id=excluded.po_id,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE (standalone_purchase_executions.approval_id=excluded.approval_id
+                     AND (standalone_purchase_executions.po_id=excluded.po_id OR
+                          (standalone_purchase_executions.po_id IS NULL
+                           AND excluded.po_id IS NULL)))
+                     OR (standalone_purchase_executions.po_id IS NULL AND excluded.po_id IS NOT NULL
+                         AND standalone_purchase_executions.approval_id=?
+                         AND standalone_purchase_executions.approval_id<>excluded.approval_id)""",
+                (
+                    execution.run.run_id,
+                    execution.approval.approval_id,
+                    execution.order.po_id if execution.order else None,
+                    execution.model_dump_json(),
+                    execution.draft_approval.approval_id if execution.draft_approval else None,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Standalone purchase identity changed")
+
+    def standalone_executions(self) -> list[Execution]:
+        with self.transaction():
+            rows = self._db.execute("SELECT payload FROM standalone_purchase_executions")
+            return [Execution.model_validate_json(row[0]) for row in rows]
+
     def last_approval_sequence(self) -> int:
         # The local control plane issues approval-N and record-N together. Another
         # instance may have issued more approvals since the startup replay.
         row = self._db.execute(
             "SELECT MAX(CAST(substr(approval_id, length('approval-') + 1) AS INTEGER))"
-            " FROM purchase_runs"
+            " FROM (SELECT approval_id FROM purchase_runs UNION ALL"
+            " SELECT approval_id FROM standalone_purchase_executions) AS tickets"
         ).fetchone()
         return int(row[0] or 0)
 
@@ -172,3 +270,240 @@ class SQLitePlanStore:
                    VALUES (?, ?, ?) ON CONFLICT(run_id) DO NOTHING""",
                 (state.run.run_id, state.approval.approval_id, plan_id),
             )
+
+    def save_preview(self, preview_id: str, owner: str, preview: ProcurementV2Result) -> None:
+        with self.transaction():
+            self._db.execute(
+                "INSERT INTO procurement_previews VALUES (?,?,?)",
+                (preview_id, owner, _PREVIEW.dump_json(preview).decode()),
+            )
+            self._db.execute(
+                """DELETE FROM procurement_previews WHERE rowid IN (
+                SELECT rowid FROM procurement_previews WHERE owner=?
+                ORDER BY rowid DESC LIMIT -1 OFFSET 128)""",
+                (owner,),
+            )
+
+    def get_preview(self, preview_id: str, owner: str) -> ProcurementV2Result | None:
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT payload FROM procurement_previews WHERE preview_id=? AND owner=?",
+                (preview_id, owner),
+            ).fetchone()
+            return _PREVIEW.validate_json(row[0]) if row else None
+
+
+class PostgresPlanStore:
+    def __init__(self, database_url: str) -> None:
+        self._url = database_url
+        self._active: ContextVar[psycopg.Connection[Row] | None] = ContextVar(
+            "plan_connection", default=None
+        )
+
+    @property
+    def _db(self) -> psycopg.Connection[Row]:
+        db = self._active.get()
+        if db is None:
+            raise RuntimeError("Missing purchase transaction")
+        return db
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        if self._active.get() is not None:
+            yield
+            return
+        db = open_postgres_connection(self._url)
+        token = self._active.set(db)
+        try:
+            db.execute("SELECT pg_advisory_xact_lock(63782301, 10)")
+            yield
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            self._active.reset(token)
+            db.close()
+
+    def close(self) -> None:
+        """Connections are owned by the outer transaction."""
+
+    def import_stock(self, snapshot: Snapshot) -> None:
+        with self.transaction():
+            self._db.execute("DELETE FROM procurement_stock")
+            self._write_stock(snapshot)
+
+    def _write_stock(self, snapshot: Snapshot) -> None:
+        for index, item in enumerate(snapshot.products):
+            self._db.execute(
+                """INSERT INTO procurement_stock(sku,source,payload,sort_order)
+                VALUES (%s,%s,%s::jsonb,%s)""",
+                (item.sku, snapshot.source, item.model_dump_json(), index),
+            )
+
+    def stock(self) -> Snapshot:
+        with self.transaction():
+            rows = self._db.execute(
+                "SELECT source,payload::text FROM procurement_stock ORDER BY sort_order,sku"
+            ).fetchall()
+            if rows:
+                return _snapshot([(source, payload) for source, payload in rows])
+            sample = _sample_stock()
+            self._write_stock(sample)
+            return sample
+
+    def save_preview(self, preview_id: str, owner: str, preview: ProcurementV2Result) -> None:
+        with self.transaction():
+            self._db.execute(
+                """INSERT INTO procurement_previews(preview_id,owner,payload,created_at)
+                VALUES (%s,%s,%s::jsonb,clock_timestamp())""",
+                (preview_id, owner, _PREVIEW.dump_json(preview).decode()),
+            )
+            self._db.execute(
+                """DELETE FROM procurement_previews WHERE preview_id IN (
+                SELECT preview_id FROM procurement_previews WHERE owner=%s
+                ORDER BY created_at DESC,preview_id DESC OFFSET 128)""",
+                (owner,),
+            )
+
+    def get_preview(self, preview_id: str, owner: str) -> ProcurementV2Result | None:
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT payload::text FROM procurement_previews WHERE preview_id=%s AND owner=%s",
+                (preview_id, owner),
+            ).fetchone()
+            return _PREVIEW.validate_json(row[0]) if row else None
+
+    def all(self) -> list[SavedPlan]:
+        with self.transaction():
+            rows = self._db.execute(
+                "SELECT payload::text FROM purchase_plans ORDER BY created_at DESC, id DESC"
+            )
+            return [SavedPlan.model_validate_json(row[0]) for row in rows]
+
+    def open_lines(self) -> Iterator[PlanLine]:
+        with self.transaction():
+            rows = self._db.execute("""
+                SELECT line.value::text
+                FROM purchase_plans AS p,
+                     jsonb_array_elements(p.payload->'document'->'lines') AS line
+                WHERE p.payload->'document'->>'status'
+                    IN ('pending_approval', 'approved', 'scheduled', 'partial')
+                  AND line.value->>'status'
+                    IN ('pending_approval', 'approved', 'scheduled')
+            """)
+            for row in rows:
+                yield PlanLine.model_validate_json(row[0])
+
+    def linked_runs(self) -> set[str]:
+        with self.transaction():
+            return {row[0] for row in self._db.execute("SELECT run_id FROM purchase_runs")}
+
+    def save_standalone_execution(self, execution: Execution) -> None:
+        with self.transaction():
+            if execution.order is None and not execution.draft_only:
+                # Attach an existing replenishment ticket to its first actual workflow.
+                self._db.execute(
+                    """UPDATE standalone_purchase_executions SET run_id=%s
+                       WHERE run_id=%s AND approval_id=%s AND po_id IS NULL""",
+                    (
+                        execution.run.run_id,
+                        f"draft:{execution.approval.approval_id}",
+                        execution.approval.approval_id,
+                    ),
+                )
+            cursor = self._db.execute(
+                """INSERT INTO standalone_purchase_executions(run_id, approval_id, po_id, payload)
+                   VALUES (%s,%s,%s,%s::jsonb)
+                   ON CONFLICT(run_id) DO UPDATE SET payload=excluded.payload,
+                       approval_id=excluded.approval_id, po_id=excluded.po_id,
+                       updated_at=CURRENT_TIMESTAMP
+                   WHERE (standalone_purchase_executions.approval_id=excluded.approval_id
+                     AND (standalone_purchase_executions.po_id=excluded.po_id OR
+                          (standalone_purchase_executions.po_id IS NULL
+                           AND excluded.po_id IS NULL)))
+                     OR (standalone_purchase_executions.po_id IS NULL AND excluded.po_id IS NOT NULL
+                         AND standalone_purchase_executions.approval_id=%s
+                         AND standalone_purchase_executions.approval_id<>excluded.approval_id)""",
+                (
+                    execution.run.run_id,
+                    execution.approval.approval_id,
+                    execution.order.po_id if execution.order else None,
+                    execution.model_dump_json(),
+                    execution.draft_approval.approval_id if execution.draft_approval else None,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Standalone purchase identity changed")
+
+    def standalone_executions(self) -> list[Execution]:
+        with self.transaction():
+            rows = self._db.execute("SELECT payload::text FROM standalone_purchase_executions")
+            return [Execution.model_validate_json(row[0]) for row in rows]
+
+    def last_approval_sequence(self) -> int:
+        with self.transaction():
+            # The local control plane issues approval-N and record-N together. Another
+            # instance may have issued more approvals since the startup replay.
+            row = self._db.execute(
+                "SELECT MAX(CAST(substr(approval_id, length('approval-') + 1) AS INTEGER))"
+                " FROM (SELECT approval_id FROM purchase_runs UNION ALL"
+                " SELECT approval_id FROM standalone_purchase_executions) AS tickets"
+            ).fetchone()
+            assert row is not None
+            return int(row[0] or 0)
+
+    def read(self, plan_id: str) -> SavedPlan:
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT payload::text FROM purchase_plans WHERE id=%s", (plan_id,)
+            ).fetchone()
+            if not row:
+                raise PlanNotFoundError
+            return SavedPlan.model_validate_json(row[0])
+
+    def existing(self, owner: str, key: str, preview: str | None) -> SavedPlan | None:
+        with self.transaction():
+            row = self._db.execute(
+                """SELECT payload::text FROM purchase_plans
+                   WHERE owner=%s AND (request_key=%s OR preview=%s)
+                   ORDER BY (request_key=%s) DESC LIMIT 1""",
+                (owner, key, preview, key),
+            ).fetchone()
+            return SavedPlan.model_validate_json(row[0]) if row else None
+
+    def linked(self, run_id: str | None, approval_id: str | None) -> SavedPlan | None:
+        with self.transaction():
+            row = self._db.execute(
+                "SELECT plan_id FROM purchase_runs WHERE run_id=%s OR approval_id=%s",
+                (run_id, approval_id),
+            ).fetchone()
+            return self.read(row[0]) if row else None
+
+    def save(self, record: SavedPlan) -> None:
+        with self.transaction():
+            plan_id = record.document.plan_id
+            self._db.execute(
+                """INSERT INTO purchase_plans (id, owner, request_key, preview, payload)
+                   VALUES (%s, %s, %s, %s, %s::jsonb)
+                   ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, updated_at=now()""",
+                (
+                    plan_id,
+                    record.owner,
+                    record.request.idempotency_key,
+                    record.request.preview_id,
+                    record.model_dump_json(),
+                ),
+            )
+            for state in record.executions.values():
+                linked = self._db.execute(
+                    """INSERT INTO purchase_runs (run_id, approval_id, plan_id)
+                       VALUES (%s, %s, %s)
+                       ON CONFLICT(run_id) DO UPDATE SET plan_id=excluded.plan_id
+                       WHERE purchase_runs.plan_id=excluded.plan_id
+                         AND purchase_runs.approval_id=excluded.approval_id
+                       RETURNING run_id""",
+                    (state.run.run_id, state.approval.approval_id, plan_id),
+                ).fetchone()
+                if not linked:
+                    raise ValueError("Purchase run conflict")
