@@ -61,6 +61,25 @@ def _server(transport, mode="http", limit=4):
         yield api
 
 
+def test_supplier_table_keeps_original_and_pending_prices():
+    from jun_commerce.interfaces.web.view_research import _show_research_data
+
+    ui = MagicMock()
+    raw = {"unit_price": {"currency": "CNY", "cents": 5883}}
+    _show_research_data(
+        ui,
+        {
+            "offers": [dict(raw, converted_unit_price={"currency": "USD", "cents": 817})],
+            "unconverted_offers": [{"unit_price": {"currency": "EUR", "cents": 500}}],
+            "fx_note": "1 USD = 7.20 CNY · fixture · 2026-01-15",
+        },
+    )
+    first, pending = ui.dataframe.call_args.args[0]
+    assert first["报价"] == "CNY 58.83" and first["折算参考价"] == "USD 8.17"
+    assert pending["报价"] == "EUR 5.00" and pending["折算参考价"] == "未折算"
+    assert "fixture" in ui.caption.call_args.args[0] and "缺少" in ui.info.call_args.args[0]
+
+
 def test_acc_002_005_006_007_010_023_configured_web_pipeline() -> None:
     calls = []
 

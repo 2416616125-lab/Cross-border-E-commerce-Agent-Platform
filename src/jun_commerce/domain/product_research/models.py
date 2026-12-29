@@ -499,6 +499,26 @@ class FulfillmentTierFee:
             check_count(fee.cents)
 
 
+class AmbiguousReferralCategoryError(ValueError):
+    def __init__(self) -> None:
+        super().__init__("Missing or ambiguous referral fee category")
+
+
+@dataclass(frozen=True)
+class ReferralRate:
+    rate: Decimal
+    match_kind: Literal["exact", "normalized", "parent", "default", "default_fallback"]
+    parent: str | None = None
+
+    @property
+    def estimated(self) -> bool:
+        return self.match_kind in ("parent", "default_fallback")
+
+
+def _category_key(name: str) -> str:
+    return "_".join(name.lower().replace("&", " ").replace("-", " ").split())
+
+
 @dataclass(frozen=True)
 class FeeSchedule:
     version: str
@@ -529,10 +549,43 @@ class FeeSchedule:
             check_money(tier.base_fee, self.currency)
         object.__setattr__(self, "tier_fees", tiers)
 
+    def resolve_referral_rate(
+        self, category: str | None, category_nodes: Sequence[CategoryNode] = ()
+    ) -> ReferralRate:
+        if category is None:
+            return ReferralRate(self.default_referral_rate, "default")
+        name = category.strip()
+        if not name:
+            raise AmbiguousReferralCategoryError
+        rates = dict(self.category_referral_rates)
+        if name in rates:
+            return ReferralRate(rates[name], "exact")
+        key = _category_key(name)
+        normalized = {_category_key(k): v for k, v in rates.items()}
+        if len(normalized) != len(rates):
+            raise AmbiguousReferralCategoryError
+        if key in normalized:
+            return ReferralRate(normalized[key], "normalized")
+
+        matches: list[str | None] = []
+
+        def visit(nodes: Sequence[CategoryNode], parent: str | None) -> None:
+            for node in nodes:
+                current = _category_key(node.name)
+                if current == key:
+                    matches.append(parent)
+                visit(node.children, current if current in normalized else parent)
+
+        visit(category_nodes, None)
+        if len(matches) > 1:
+            raise AmbiguousReferralCategoryError
+        parent = matches[0] if matches else None
+        if parent is not None:
+            return ReferralRate(normalized[parent], "parent", parent)
+        return ReferralRate(self.default_referral_rate, "default_fallback")
+
     def referral_rate_for(self, category: str | None) -> Decimal:
-        return dict(self.category_referral_rates).get(
-            (category or "").strip(), self.default_referral_rate
-        )
+        return self.resolve_referral_rate(category).rate
 
     def tier_fee_for(self, size_tier: SizeTier) -> FulfillmentTierFee:
         for tier in self.tier_fees:
@@ -579,6 +632,21 @@ class ProfitBreakdown:
     profit_margin_pct: Decimal | None
     fee_schedule_version: str
     note: str | None = None
+    referral_rate_applied: Decimal | None = None
+    referral_rate_basis: str | None = None
+    referral_rate_estimated: bool = False
+
+    def referral_estimate_note(self, en: bool = False) -> str:
+        if not self.referral_rate_estimated or self.referral_rate_applied is None:
+            return ""
+        rate = f"{(self.referral_rate_applied * 100).normalize():f}%"
+        if self.referral_rate_basis == "default_fallback":
+            if en:
+                return f"No category match. Estimated using the site default referral rate {rate}"
+            return f"未精确命中类目，已采用站点默认佣金率 {rate} 估算"
+        if en:
+            return f"Estimated using parent category {self.referral_rate_basis} at {rate}"
+        return f"按父类 {self.referral_rate_basis} 佣金率 {rate} 估算"
 
     def __post_init__(self) -> None:
         check_money(self.selling_price)
@@ -761,6 +829,7 @@ class ReviewAnalysis:
     praise_points: tuple[str, ...]
     pain_points: tuple[str, ...]
     improvement_suggestions: tuple[str, ...]
+    insight_source: Literal["rules", "llm_assisted"] = "rules"
 
     def __post_init__(self) -> None:
         for values in (
@@ -807,6 +876,7 @@ class KeywordTemplate:
     text: str
     search_volume: int
     suggested_cpc: Money
+    is_estimated: bool = False
 
     def __post_init__(self) -> None:
         _required(self.text)
@@ -822,6 +892,7 @@ class KeywordMetric:
     competition: KeywordCompetition
     suggested_cpc: Money
     is_long_tail: bool
+    metrics_estimated: bool = False
 
     def __post_init__(self) -> None:
         _required(self.keyword)
@@ -845,6 +916,8 @@ class KeywordResearchAnalysis:
     long_tail_keywords: tuple[str, ...]
     low_competition_keywords: tuple[str, ...]
     used_fallback: bool = False
+    metrics_estimated: bool = False
+    estimation_note: str = ""
 
     def __post_init__(self) -> None:
         _required(self.seed_keyword)
@@ -865,6 +938,10 @@ class SupplierOffer:
     revenue_estimate: Money
     contact_info: str
     url: str
+    converted_unit_price: Money | None = None
+    fx_rate: Decimal | None = None
+    fx_source: str | None = None
+    fx_date: str | None = None
 
     def __post_init__(self) -> None:
         _required(self.supplier_name, self.platform, self.contact_info, self.url)
@@ -881,16 +958,28 @@ class SupplierSourcingAnalysis:
     offers: tuple[SupplierOffer, ...]
     min_price: Money | None
     max_price: Money | None
+    target_currency: str | None = None
+    fx_rate: Decimal | None = None
+    fx_source: str | None = None
+    fx_date: str | None = None
+    fx_note: str | None = None
+    unconverted_offers: tuple[SupplierOffer, ...] = ()
 
     def __post_init__(self) -> None:
         _required(self.product_name)
         _items_of(self.platforms, str)
         _items_of(self.offers, SupplierOffer)
+        _items_of(self.unconverted_offers, SupplierOffer)
+        currency = self.target_currency
+        for offer in self.offers:
+            price = offer.converted_unit_price or offer.unit_price
+            _price(price, currency)
+            currency = price.currency
         for bound in (self.min_price, self.max_price):
             if (bound is None) != (not self.offers):
                 raise ValueError("inconsistent price bounds")
             if bound is not None:
-                _price(bound, self.offers[0].unit_price.currency)
+                _price(bound, currency)
         if (
             self.min_price is not None
             and self.max_price is not None

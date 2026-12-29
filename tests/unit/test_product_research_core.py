@@ -536,10 +536,10 @@ class ProfitTests(TestCase):
             replace(result, profit_margin=Decimal(".275"))
 
     def test_calculator_uses_default_rate_outside_listed_categories(self) -> None:
-        # 未列示类目由服务层阻断，直接计算沿用费率表的默认费率。
         for category, cents in (("special", 200), ("unlisted", 300), (None, 300)):
             result = compute_profit_breakdown(replace(self.order, category=category), schedule())
             self.assertEqual(result.referral_fee, usd(cents))
+            self.assertEqual(result.referral_rate_estimated, category == "unlisted")
 
     def test_explicit_free_shipping(self) -> None:
         result = compute_profit_breakdown(self.order, schedule())
@@ -692,6 +692,49 @@ class ProductResearchP1Tests(TestCase):
         )
         self.assertEqual((missing.data.nodes, missing.confidence), ((), Confidence.LOW))
 
+    def test_review_evidence_only(self) -> None:
+        from jun_commerce.domain.product_research.calculators import merge_review_insights
+
+        sample = "Quiet clicks [email] broken hinge 123 !!! user@example.com " + "x" * 81
+        rows = [ReviewSample("x", None, sample, US, "mixed")]
+        rules = compute_review_analysis(["x"], rows, source="reviews", updated_at=self.stamp).data
+        samples = [("mixed", sample)]
+        for quote in ("Quiet clicks broken", "[email]", "123", "!!!", "user@example.com", "x" * 81):
+            result = merge_review_insights(
+                rules, samples, {"praise_themes": [dict(review_index=0, quote=quote)]}
+            )
+            self.assertIs(result, rules)
+            self.assertEqual(result.insight_source, "rules")
+        result = merge_review_insights(
+            rules,
+            samples,
+            {
+                "praise_themes": [dict(review_index=0, quote="Quiet clicks", theme="Five stars")],
+                "pain_themes": [
+                    dict(review_index=0, quote="broken hinge", suggestion="Waterproof housing")
+                ],
+            },
+        )
+        self.assertIs(result, rules)
+        samples = [
+            ("positive", "Quiet clicks and smooth scrolling"),
+            ("negative", "broken hinge"),
+            ("mixed", "Great fit"),
+            ("positive", "Great fit but not waterproof"),
+            ("positive", "Private user@example.com"),
+            ("positive", "Private [email]"),
+        ]
+        for invalid in (False, True, -1, 6, 0.0, "0", 1, 2, 3, 4, 5):
+            result = merge_review_insights(rules, samples, {"praise_indices": [invalid]})
+            self.assertIs(result, rules)
+        result = merge_review_insights(
+            rules, samples, {"praise_indices": [0, 0], "pain_indices": [0, 1, 2]}
+        )
+        self.assertEqual(result.praise_points, ("quiet", samples[0][1]))
+        self.assertEqual(result.pain_points, ("broken", "broken hinge"))
+        self.assertEqual(result.improvement_suggestions, rules.improvement_suggestions)
+        self.assertEqual(result.insight_source, "llm_assisted")
+
     def test_unrated_review_validation(self) -> None:
         sample = ReviewSample("x", None, "durable", US, sentiment="positive", aspect="Build")
         for sentiment in (None, "neutral", "Positive"):
@@ -792,10 +835,21 @@ class ProductResearchP1Tests(TestCase):
         self.assertEqual(data.long_tail_keywords, (self.seed, self.seed + " for laptop"))
         self.assertEqual(data.low_competition_keywords, (self.seed + " for laptop",))
         self.assertFalse(data.used_fallback)
+        self.assertFalse(data.metrics_estimated)
+        self.assertTrue(all(not m.metrics_estimated for m in data.keywords))
+        self.assertTrue(all(m.is_estimated for m in suffixes))
+        live = compute_keyword_research(
+            self.seed, US, suffixes, (), source=source, updated_at=stamp
+        )
+        self.assertEqual(live.confidence, Confidence.MEDIUM)
+        self.assertTrue(live.data.metrics_estimated)
+        self.assertIn("非实采量价", live.evidence)
         result = compute_keyword_research(
             "desk", US, (), suffixes, max_keywords=1, source=source, updated_at=stamp
         )
         self.assertTrue(result.data.used_fallback)
+        self.assertTrue(result.data.metrics_estimated)
+        self.assertIn("非实采流量信号", result.evidence)
         self.assertEqual(result.confidence, Confidence.LOW)
         self.assertEqual(result.data.long_tail_keywords, ("desk for office",))
         self.assertEqual(result.data.keywords[0].suggested_cpc, usd(65))
@@ -811,11 +865,57 @@ class ProductResearchP1Tests(TestCase):
             source="text",
             updated_at=self.stamp,
         ).data
+        self.assertTrue(data.keywords[0].metrics_estimated)
+        self.assertIn("非实采量价", data.estimation_note)
         self.assertEqual(data.core_keywords, ("desk fan",))
         self.assertEqual(data.keywords[0].suggested_cpc, Money(8000, "JPY"))
         missing = compute_keyword_research("desk", US, (), (), source="text", updated_at=self.stamp)
         self.assertEqual(missing.confidence, Confidence.LOW)
         self.assertEqual(missing.data.keywords, ())
+
+    def test_supplier_fx(self) -> None:
+        from jun_commerce.domain.shared.fx import ExchangeRate
+
+        rows, source, stamp = self.provider.fetch_suppliers(self.seed)
+        cny = replace(rows[0], unit_price=Money(5883, "CNY"))
+        usd_offer = replace(rows[-1], unit_price=usd(820))
+        fx = ExchangeRate.create("7.20", stamp.date(), "fixture")
+        mixed = (usd_offer, cny)
+        result = compute_supplier_sourcing(
+            self.seed, mixed, source=source, updated_at=stamp, fx=fx
+        ).data
+        self.assertEqual((result.min_price, result.max_price), (usd(817), usd(820)))
+        first = result.offers[0]
+        self.assertEqual(first.unit_price, cny.unit_price)
+        self.assertEqual(first.converted_unit_price, usd(817))
+        self.assertEqual(first.fx_rate, Decimal("7.20"))
+        self.assertEqual(first.fx_date, stamp.date().isoformat())
+        self.assertIn("1 USD = 7.20 CNY", result.fx_note or "")
+        filtered = compute_supplier_sourcing(
+            self.seed,
+            mixed,
+            source=source,
+            updated_at=stamp,
+            fx=fx,
+            min_price=Money(5904, "CNY"),
+            max_price=Money(5904, "CNY"),
+        ).data
+        self.assertEqual(len(filtered.offers), 1)
+        self.assertEqual(filtered.min_price, Money(5904, "CNY"))
+        for rate in (None, ExchangeRate.create("0.91", stamp.date(), "other", "USD", "EUR")):
+            with self.assertRaises(CurrencyMismatchError):
+                compute_supplier_sourcing(
+                    self.seed, mixed, source=source, updated_at=stamp, fx=rate
+                )
+            partial = compute_supplier_sourcing(
+                self.seed, mixed, source=source, updated_at=stamp, fx=rate, allow_partial_fx=True
+            )
+            self.assertTrue(partial.partial_failure)
+            self.assertEqual(partial.confidence, Confidence.LOW)
+            self.assertEqual(partial.data.offers, (usd_offer,))
+            self.assertEqual(partial.data.unconverted_offers, (cny,))
+            self.assertIn("缺失汇率", partial.evidence)
+            self.assertIn("CNY", partial.data.fx_note or "")
 
     def test_supplier_filters(self) -> None:
         rows, source, stamp = self.provider.fetch_suppliers(self.seed)

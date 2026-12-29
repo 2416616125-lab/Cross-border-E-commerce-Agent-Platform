@@ -1,6 +1,6 @@
 """Typed JSON contracts shared by the local and HTTP workbenches."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from types import TracebackType
 from typing import Any, Literal, NotRequired, Self, TypeVar
@@ -299,6 +299,9 @@ class WorkbenchApiClient:
 
     def list_tools(self, module: str | None = None) -> Catalog:
         return self._request("/api/v1/tools", Catalog, module=module)
+
+    def research_handoff(self, payload: Mapping[str, object]) -> dict[str, Any]:
+        return self._request("/api/v1/product-research/handoff", Row, dict(payload))
 
     def save_research_history(self, item: Snapshot, kind: str, status: str) -> None:
         self._request(

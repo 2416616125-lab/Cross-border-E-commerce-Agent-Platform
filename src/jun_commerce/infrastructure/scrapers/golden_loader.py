@@ -327,7 +327,8 @@ def load_p1_data(
         cpc = _money(row["cpc"], marketplace_currency(site))
         volume = int(_text(row["search_volume"]))
         provider.fallbacks[site] = tuple(
-            KeywordTemplate(_text(v), volume, cpc) for v in _items(row["suffixes"])
+            KeywordTemplate(_text(v), volume, cpc, is_estimated=True)
+            for v in _items(row["suffixes"])
         )
     for raw in _items(_read(directory / "p1_scenarios.json")):
         row = _row(raw, "keyword marketplace reviews suggestions offers")

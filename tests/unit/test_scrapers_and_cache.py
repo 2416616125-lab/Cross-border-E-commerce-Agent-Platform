@@ -119,6 +119,105 @@ def test_http_sources():
     assert provider.fetch_category_tree()[0] and provider.get_keyword_fallbacks(US)
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "Amazon Bot Check",
+        "validateCaptcha",
+        "opfcaptcha",
+        "automated access to amazon data",
+        "Sorry, we just need to make sure you're not a robot",
+        "Just a moment",
+        "cf-browser-verification",
+        "Attention Required",
+        "punish",
+        "baxia",
+        "rgv587_flag",
+        "滑动验证",
+        "安全验证",
+        "访问验证",
+    ],
+)
+def test_verification_pages_stop_immediately(marker):
+    from jun_commerce.infrastructure.scrapers.http_scrapers import _CollectionError
+    from jun_commerce.infrastructure.scrapers.parsers import is_anti_bot_html
+
+    assert not is_anti_bot_html(json.dumps({"title": marker}, ensure_ascii=False))
+    assert not is_anti_bot_html("<title>Robot vacuum cleaner</title>")
+    transport = Mock(return_value=(503, f"<html>{marker}</html>"))
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    with pytest.raises(_CollectionError, match="反爬"):
+        provider._get("https://example.org")
+    assert transport.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "status,challenge,calls", [(400, True, 1), (503, True, 1), (400, False, 2)]
+)
+def test_competitor_http_error_stops_only_on_challenge(status, challenge, calls):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    url = "https://www.amazon.com/dp/B0TEST0001"
+    page = b'<title>Robot Check</title><form action="/errors/validateCaptcha"></form>'
+    stream = BytesIO(page if challenge else b"bad request")
+    transport = Mock(side_effect=[HTTPError(url, status, "", {}, stream), (200, PRODUCT)])
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, sleep_fn=Mock(), searchapi_api_key=None
+    )
+    provider.fetch_competitors("lamp", US, ["B0TEST0001", "B0TEST0002"])
+    assert stream.closed
+    assert transport.call_count == calls
+    if not challenge:
+        assert transport.call_args.args[0].endswith("/B0TEST0002")
+
+
+def test_http_error_read_failure_is_bounded_and_closed():
+    from urllib.error import HTTPError
+
+    stream = Mock()
+    stream.read.side_effect = OSError("incomplete response")
+    error = HTTPError("https://www.amazon.com", 400, "", {}, stream)
+    transport = Mock(side_effect=[error, (200, PRODUCT)])
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    provider.fetch_competitors("lamp", US, ["B0TEST0001", "B0TEST0002"])
+    stream.read.assert_called_once_with(65536)
+    stream.close.assert_called_once()
+    assert transport.call_count == 2
+
+
+def test_retry_after_and_single_attempt():
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    from jun_commerce.infrastructure.scrapers.http_scrapers import _CollectionError
+
+    url = "https://example.org"
+    transport = Mock(
+        side_effect=[
+            HTTPError(url, 429, "", {"Retry-After": value}, None) for value in ("999", "-1", "0")
+        ]
+        + [(200, SEARCH)]
+    )
+    sleeps = []
+    provider = HttpResearchDataProvider(
+        transport=transport, delay_seconds=0, sleep_fn=sleeps.append
+    )
+    assert provider._get(url) == SEARCH
+    assert sleeps == [10, 2, 0]
+    transport.side_effect = [HTTPError(url, 503, "", {}, BytesIO(b"validateCaptcha"))]
+    with pytest.raises(_CollectionError, match="503.*反爬"):
+        provider._get(url)
+    assert sleeps == [10, 2, 0]
+    for option in ("paid", "once"):
+        transport.reset_mock()
+        transport.side_effect = None
+        transport.return_value = (429, "")
+        with pytest.raises(_CollectionError):
+            provider._get(url, **{option: True})
+        assert transport.call_count == 1
+
+
 def test_retry_backoff():
     transport = Mock(side_effect=[(429, ""), (500, ""), (200, SEARCH)])
     sleeps = []
@@ -964,6 +1063,11 @@ def test_searchapi_suppliers():
         parse_qs(urlsplit(c.args[0]).query)["engine"][0] for c in transport.call_args_list[2:]
     ] == ["search_1688", "alibaba_search"]
     assert provider.fetch_suppliers("lamp", max_price=Money(500, "USD"))[0] == offers[1:2]
+    from jun_commerce.domain.shared.fx import ExchangeRate
+
+    provider.fx_resolver = lambda day: ExchangeRate.create("7.20", day, "fixture")
+    converted = provider.fetch_suppliers("lamp", max_price=Money(100, "USD"))[0]
+    assert len(converted) == 1 and converted[0].converted_unit_price == Money(46, "USD")
     transport.side_effect = None
     transport.return_value = (
         200,
@@ -1248,3 +1352,38 @@ def test_alibaba_explicit_dollar_currency(currency):
     provider = _alibaba_price_provider("4.11 $", "4.11", currency)
     rows = provider.fetch_suppliers("lamp", ["Alibaba"])[0]
     assert rows[0].unit_price == Money(411, currency)
+
+
+@pytest.mark.parametrize("warm", [True, False])
+@pytest.mark.parametrize("status", [200, 403, 503])
+def test_trends_stops_on_first_challenge(warm, status):
+    challenge = '<title>Robot Check</title><form action="/errors/validateCaptcha"></form>'
+    session = Mock(
+        side_effect=([] if warm else [(200, "<style>.captcha{}</style>")])
+        + [(status, challenge if status != 403 else "")]
+    )
+    module = "jun_commerce.infrastructure.scrapers.http_scrapers"
+    with patch(f"{module}._trends_session", return_value=session):
+        provider = HttpResearchDataProvider(delay_seconds=0)
+        assert not provider.fetch_trend_series("lamp", US)[0]
+    root = "https://trends.google.com/trends/"
+    assert [c.args[0].split("?")[0] for c in session.call_args_list] == (
+        [root] if warm else [root, root + "api/explore"]
+    )
+
+
+@pytest.mark.parametrize("response", [(200, "<title>Robot Check</title>"), (403, "")])
+def test_challenge_stops_only_affected_supplier_until_next_session(response):
+    from jun_commerce.infrastructure.scrapers.http_scrapers import research_request
+
+    transport = Mock(return_value=response)
+    provider = HttpResearchDataProvider(transport=transport, delay_seconds=0)
+    for _ in range(2):
+        transport.reset_mock()
+        with research_request():
+            assert not provider.fetch_suppliers("lamp")[0]
+            assert not provider.fetch_suppliers("lamp")[0]
+        assert [urlsplit(c.args[0]).hostname for c in transport.call_args_list] == [
+            "s.1688.com",
+            "www.alibaba.com",
+        ]

@@ -1,19 +1,330 @@
 [
   {
-    "node_id": "172282", "name": "Electronics", "level": 1,
-    "bsr_baseline": 12000, "estimated_size": 900000,
+    "node_id": "172282",
+    "name": "Electronics",
+    "level": 1,
+    "bsr_baseline": 12000,
+    "estimated_size": 900000,
     "children": [
       {
-        "node_id": "541966", "name": "Computers & Accessories", "level": 2,
-        "bsr_baseline": 5000, "estimated_size": 230000,
+        "node_id": "541966",
+        "name": "Computers & Accessories",
+        "level": 2,
+        "bsr_baseline": 5000,
+        "estimated_size": 230000,
         "children": [
-          {"node_id": "11036491", "name": "Mice", "level": 3, "bsr_baseline": 500, "estimated_size": 25000, "children": []},
-          {"node_id": "12879431", "name": "Keyboards", "level": 3, "bsr_baseline": 700, "estimated_size": 38000, "children": []}
+          {
+            "node_id": "11036491",
+            "name": "Mice",
+            "level": 3,
+            "bsr_baseline": 500,
+            "estimated_size": 25000,
+            "children": []
+          },
+          {
+            "node_id": "12879431",
+            "name": "Keyboards",
+            "level": 3,
+            "bsr_baseline": 700,
+            "estimated_size": 38000,
+            "children": []
+          }
         ]
       },
-      {"node_id": "172541", "name": "Headphones", "level": 2, "bsr_baseline": 1500, "estimated_size": 63000, "children": []}
+      {
+        "node_id": "172541",
+        "name": "Headphones",
+        "level": 2,
+        "bsr_baseline": 1500,
+        "estimated_size": 63000,
+        "children": []
+      }
     ]
   },
-  {"node_id": "1055398", "name": "Home & Kitchen", "level": 1, "bsr_baseline": 15000, "estimated_size": 850000, "children": []},
-  {"node_id": "165793011", "name": "Toys & Games", "level": 1, "bsr_baseline": 9000, "estimated_size": 420000, "children": []}
+  {
+    "node_id": "1055398",
+    "name": "Home & Kitchen",
+    "level": 1,
+    "bsr_baseline": 15000,
+    "estimated_size": 850000,
+    "children": [
+      {
+        "node_id": "810002",
+        "name": "Kitchen & Dining",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810003",
+            "name": "Coffee Makers",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "165793011",
+    "name": "Toys & Games",
+    "level": 1,
+    "bsr_baseline": 9000,
+    "estimated_size": 420000,
+    "children": [
+      {
+        "node_id": "810102",
+        "name": "Building Toys",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810103",
+            "name": "Building Sets",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810201",
+    "name": "Sports & Outdoors",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810202",
+        "name": "Exercise & Fitness",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810203",
+            "name": "Yoga Mats",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810301",
+    "name": "Beauty & Personal Care",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810302",
+        "name": "Skin Care",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810303",
+            "name": "Moisturizers",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810401",
+    "name": "Pet Supplies",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810402",
+        "name": "Dogs",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810403",
+            "name": "Dog Beds",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810501",
+    "name": "Office Products",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810502",
+        "name": "Office Supplies",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810503",
+            "name": "Pens",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810601",
+    "name": "Baby Products",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810602",
+        "name": "Nursery",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810603",
+            "name": "Cribs",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810701",
+    "name": "Tools & Home Improvement",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810702",
+        "name": "Power Tools",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810703",
+            "name": "Drills",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810801",
+    "name": "Automotive",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810802",
+        "name": "Car Care",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810803",
+            "name": "Car Wash",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "810901",
+    "name": "Health & Household",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "810902",
+        "name": "Household Supplies",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "810903",
+            "name": "Cleaning Cloths",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "node_id": "811001",
+    "name": "Patio, Lawn & Garden",
+    "level": 1,
+    "bsr_baseline": 8000,
+    "estimated_size": 410000,
+    "children": [
+      {
+        "node_id": "811002",
+        "name": "Garden Outdoor",
+        "level": 2,
+        "bsr_baseline": 2000,
+        "estimated_size": 75000,
+        "children": [
+          {
+            "node_id": "811003",
+            "name": "Garden Hoses",
+            "level": 3,
+            "bsr_baseline": 400,
+            "estimated_size": 12000,
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
 ]

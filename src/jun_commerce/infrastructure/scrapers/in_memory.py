@@ -234,9 +234,23 @@ class InMemoryResearchDataProvider(
         max_moq: int | None = None,
     ) -> Sample[SupplierOffer]:
         self._check("supplier")
+        offers = self.offers.get(product_name.strip().casefold(), ())
+        currencies = {o.unit_price.currency for o in offers}
+        currencies.update(b.currency for b in (min_price, max_price) if b is not None)
+        if len(currencies) > 1:
+            if max_moq is not None:
+                check_count(max_moq)
+            rows = tuple(
+                o
+                for o in offers
+                if o.platform in platforms
+                and o.platform in ("1688", "Alibaba")
+                and (max_moq is None or o.moq <= max_moq)
+            )
+            return rows, "memory.suppliers", self.updated_at
         result = compute_supplier_sourcing(
             product_name,
-            self.offers.get(product_name.strip().casefold(), ()),
+            offers,
             platforms=platforms,
             min_price=min_price,
             max_price=max_price,

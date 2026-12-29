@@ -28,6 +28,7 @@ from jun_commerce.domain.product_research.models import (
     ProfitBreakdown,
     ResearchIntent,
     ReviewAnalysis,
+    ReviewSample,
     SupplierSourcingAnalysis,
     ToolResult,
     TrendAnalysis,
@@ -87,6 +88,21 @@ def test_acc_001_offline() -> None:
     parsed = _service(None).classify_intent("趋势 mouse marketplace=UK timeframe=6m")
     assert parsed.intent is ResearchIntent.TREND and parsed.marketplace is Marketplace.UK
     assert parsed.keyword == "mouse" and parsed.additional_params["timeframe"] == "6m"
+
+
+def _assert_english_system_fields(payload):
+    fields = [payload["early_stop"], payload["error"]]
+    for stage in payload["stage_results"].values():
+        fields.extend(stage[key] for key in ("source", "evidence", "error"))
+        data = stage["data"]
+        if isinstance(data, dict):
+            fields.extend(
+                data.get(key)
+                for key in ("note", "fx_note", "estimation_note", "referral_rate_basis", "advice")
+            )
+    system_text = json.dumps(fields, ensure_ascii=False)
+    assert not re.search("[㐀-鿿]", system_text)
+    assert "[untranslated]" not in system_text
 
 
 def test_acc_002_006_pipeline() -> None:
@@ -163,6 +179,7 @@ def test_acc_002_007_stop(scenario: GoldenScenario, count: int, reason: str) -> 
         fallback.report_markdown, parse_float=pytest.fail, parse_constant=pytest.fail
     )
     assert not re.search("[㐀-鿿]", fallback.report_markdown)
+    _assert_english_system_fields(payload)
     stop = payload["early_stop"]
     assert stop["reason_code"] == reason
     assert stop["message"] and stop["message"] in run.report_markdown
@@ -208,9 +225,44 @@ def test_acc_002_unlisted_category() -> None:
     assert MOUSE.profit
     inputs = replace(MOUSE.profit.inputs, category="unlisted")
     run = _run(replace(MOUSE, profit=replace(MOUSE.profit, inputs=inputs)))
-    assert run.executed_stages == PIPELINE_STAGE_ORDER[:7]
-    assert run.early_stop and run.early_stop.reason_code == "profit_indeterminate"
-    assert run.stage_results[Stage.PROFIT].error == "unlisted_referral_category"
+    result = run.stage_results[Stage.PROFIT]
+    assert result.error is None and result.confidence == Confidence.MEDIUM
+    assert isinstance(result.data, ProfitBreakdown)
+    assert result.data.referral_rate_applied == Decimal("0.15")
+    assert result.data.referral_rate_estimated and result.data.note is None
+    assert "默认佣金率 15%" in result.evidence
+    assert "default referral rate 15%" in run.report_markdown
+    assert not re.search("[一-鿿]", run.report_markdown)
+
+
+def test_parent_rate_evidence() -> None:
+    assert MOUSE.profit
+    inputs = replace(MOUSE.profit.inputs, category="Mice")
+    run = _run(replace(MOUSE, profit=replace(MOUSE.profit, inputs=inputs)))
+    result = run.stage_results[Stage.PROFIT]
+    assert result.confidence == Confidence.MEDIUM and not result.error
+    assert "computers_accessories" in result.evidence
+    assert "parent category computers_accessories" in run.report_markdown
+    assert isinstance(result.data, ProfitBreakdown)
+    assert result.data.referral_fee == Money(300, "USD")
+
+
+def test_site_catalog_rates_and_fallbacks() -> None:
+    provider = load_golden_research_provider()
+    nodes, _, _ = provider.fetch_category_tree()
+    assert len(nodes) >= 12 and all(node.children for node in nodes)
+    schedules = load_golden_fee_schedules()
+    assert {f.marketplace for f in schedules} == set(Marketplace)
+    for fees in schedules:
+        assert 6 <= len(provider.get_keyword_fallbacks(fees.marketplace)) <= 8
+        assert len(fees.category_referral_rates) >= 16
+        assert fees.resolve_referral_rate("electronics").match_kind == "exact"
+        assert fees.resolve_referral_rate("Home & Kitchen").match_kind == "normalized"
+        assert fees.resolve_referral_rate(None).match_kind == "default"
+        parent = fees.resolve_referral_rate("Mice", nodes)
+        assert parent.match_kind == "parent" and parent.estimated
+        assert parent.parent == "computers_accessories"
+        assert parent.rate == dict(fees.category_referral_rates)["computers_accessories"]
 
 
 def test_acc_003_market() -> None:
@@ -352,11 +404,82 @@ def test_acc_007_markdown(lang: str, headings: str, header: str) -> None:
     """ACC-007 FR-013 双语章节和证据表。"""
     run = _run(MOUSE, lang)
     assert not run.report_fallback_used
+    if lang == "en":
+        assert not re.search("[㐀-鿿]", run.report_markdown)
     sections = run.report_markdown.split("\n## ")[1:]
     for section, title in zip(sections, headings.split("|"), strict=True):
         assert section.startswith(title + "\n")
         assert f"| {header} |\n| --- | --- | --- | --- |\n| " in section
         assert "2026-03-01T00:00:00+00:00" in section
+
+
+def test_english_partial_score_evidence():
+    from jun_commerce.domain.product_research.report import render_research_report
+
+    score = _run(MOUSE).stage_results[Stage.SCORE]
+    degraded = replace(
+        score,
+        partial_failure=True,
+        confidence=Confidence.LOW,
+        evidence="上游部分采集失败或降级（趋势、竞品），评分证据不完整。",
+    )
+    report = render_research_report(
+        MOUSE.keyword, MOUSE.marketplace, {Stage.SCORE: degraded}, language="en"
+    )
+    assert "degraded upstream inputs" in report
+    assert not re.search("[㐀-鿿]", report)
+
+
+def test_english_fallback_translates_score_and_preserves_external_text():
+    from jun_commerce.domain.product_research.report import build_report_fallback_payload
+
+    results = _run(MOUSE).stage_results
+    external = "外部说明：采集或参数处理失败"
+    payload = build_report_fallback_payload(
+        MOUSE.keyword,
+        MOUSE.marketplace,
+        {
+            Stage.SCORE: results[Stage.SCORE],
+            Stage.CATEGORY: replace(results[Stage.CATEGORY], evidence=external, error=external),
+        },
+        language="en",
+    )
+    stages = json.loads(json.dumps(payload))["stage_results"]
+    assert stages["score"]["source"] == "Market, trends, competitors, profit and suppliers"
+    assert stages["score"]["data"]["advice"] == "Proceed with caution"
+    assert stages["category"]["evidence"] == stages["category"]["error"] == external
+
+
+def test_english_review_feedback_on_renderer_failure() -> None:
+    from jun_commerce.domain.product_research.report import (
+        build_report_fallback_payload,
+        render_research_report,
+    )
+
+    p = load_golden_research_provider()
+    asin = MOUSE.competitors[0].asin
+    p.reviews[:] = [ReviewSample(asin, Decimal(1), "转轴松动", Marketplace.US)]
+    stub = StubLLMAdapter(json.dumps({"pain_indices": [0]}))
+    renderer = Mock(side_effect=RuntimeError)
+    service = ProductResearchService(
+        p, p, p, p, stub, report_renderer=renderer, clock=lambda: p.updated_at
+    )
+    expected = ["Investigate review feedback: 转轴松动"]
+    run = service.run_full_pipeline(
+        MOUSE.keyword, additional_params={"timeframe": MOUSE.timeframe}, report_language="en"
+    )
+    assert run.report_fallback_used
+    rendered = renderer.call_args.args[2][Stage.REVIEW].data
+    assert rendered.improvement_suggestions == tuple(expected)
+    review = json.loads(run.report_markdown)["stage_results"]["review"]["data"]
+    assert review["insight_source"] == "llm_assisted"
+    assert review["improvement_suggestions"] == expected
+    result = service.run_single_tool(Stage.REVIEW, asin, Marketplace.US, {}).tool_result
+    stages = {Stage.REVIEW: result}
+    payload = build_report_fallback_payload("mouse", Marketplace.US, stages, language="en")
+    assert payload["stage_results"]["review"]["data"]["improvement_suggestions"] == expected
+    report = render_research_report("mouse", Marketplace.US, stages, language="en")
+    assert expected[0] in report
 
 
 def test_acc_007_degradation() -> None:
@@ -385,6 +508,14 @@ def test_acc_007_degradation() -> None:
     assert isinstance(result.data, MarketOverview) and result.data.total_product_count == 0
     payload = json.loads(run.report_markdown, parse_float=pytest.fail, parse_constant=pytest.fail)
     assert not re.search("[㐀-鿿]", run.report_markdown)
+    _assert_english_system_fields(payload)
+    stages = payload["stage_results"]
+    assert "TimeoutError" in stages["market_overview"]["error"]
+    assert [row["supplier_name"] for row in stages["supplier"]["data"]["offers"]] == [
+        "南湾外设",
+        "东岭电子",
+        "Delta Input",
+    ]
     assert payload["error"] == "RuntimeError"
     assert payload["stage_results"]["profit"]["data"]["net_profit"] == "12.90 USD"
 
@@ -563,10 +694,9 @@ def test_acc_004_invalid_spinner_window(fields: str, reported: dict[str, str] | 
             fallback = _service(stub).handle_query(query, report_language="en").pipeline_result
         assert fallback and fallback.report_fallback_used
         assert not re.search("[㐀-鿿]", fallback.report_markdown)
-        assert (
-            json.loads(fallback.report_markdown)["early_stop"]["reason_code"]
-            == "trend_indeterminate"
-        )
+        payload = json.loads(fallback.report_markdown)
+        _assert_english_system_fields(payload)
+        assert payload["early_stop"]["reason_code"] == "trend_indeterminate"
 
 
 @pytest.mark.parametrize("offline", [True, False])
@@ -579,6 +709,89 @@ def test_acc_008_competitor_filter(offline: bool) -> None:
     assert response.route == "single_tool" and response.tool_result
     data = response.tool_result.data
     assert isinstance(data, CompetitorAnalysis) and data.asins == ("B0GOLD0000",)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_supplier_fx_report_and_archive(available):
+    from uuid import uuid4
+
+    from jun_commerce.application.research_history import Snapshot, validate_archivable
+    from jun_commerce.domain.product_research.report import (
+        _plain,
+        build_report_fallback_payload,
+        render_research_report,
+    )
+    from jun_commerce.domain.shared.fx import ExchangeRate
+    from jun_commerce.interfaces.api.deps import build_default_container
+
+    container = build_default_container()
+    service = container.product_research_service
+    provider = service.supplier_data
+    assert isinstance(provider, InMemoryResearchDataProvider)
+    key = MOUSE.keyword.casefold()
+    rows, _, _ = provider.fetch_suppliers(key)
+    cny = replace(rows[0], unit_price=Money(5883, "CNY"), supplier_name="工厂")
+    provider.offers[key] = (cny, rows[-1])
+    rates = Mock()
+    container.procurement_v2_service.fx_port = rates
+    if available:
+        rates.get_rate.return_value = ExchangeRate.create(
+            "7.20", provider.updated_at.date(), "fixture"
+        )
+    else:
+        rates.get_rate.side_effect = TimeoutError
+    result = service.run_single_tool(
+        Stage.SUPPLIER, key, Marketplace.US, {"max_price": "9.00"}
+    ).tool_result
+    assert result and isinstance(result.data, SupplierSourcingAnalysis)
+    rates.get_rate.assert_called_once_with("USD", "CNY", provider.updated_at.date())
+    en = render_research_report(key, Marketplace.US, {Stage.SUPPLIER: result}, language="en")
+    zh = render_research_report(key, Marketplace.US, {Stage.SUPPLIER: result})
+    assert not re.search("[㐀-鿿]", en)
+    source = (
+        "本地报价表 / ERP 供应商库（缺失平台按 CNY→1688、USD→Alibaba 分组，缺失评分以 0 占位）"
+        "（缺失营收以 0 占位）（采集失败）"
+    )
+    payload = build_report_fallback_payload(
+        key, Marketplace.US, {Stage.SUPPLIER: replace(result, source=source)}, language="en"
+    )
+    _assert_english_system_fields(payload)
+    supplier = json.loads(json.dumps(payload))["stage_results"]["supplier"]
+    assert "local catalog / ERP catalog" in supplier["source"]
+    assert "missing revenue shown as 0" in supplier["source"]
+    assert "collection failed" in supplier["source"]
+    offers = supplier["data"]["offers" if available else "unconverted_offers"]
+    assert any(row["supplier_name"] == "工厂" for row in offers)
+    assert "58.83 CNY" in en and "58.83 CNY" in zh
+    if not available:
+        assert "Missing exchange rate" in supplier["data"]["fx_note"]
+        assert result.partial_failure and result.data.unconverted_offers == (cny,)
+        assert "unconverted" in en and "未折算" in zh
+        return
+    assert "8.17 USD" in en and "折算参考价" in zh
+    assert "fixture" in en and result.data.fx_date in en
+    snapshot = Snapshot(
+        record_id=uuid4().hex,
+        query=key,
+        created=result.updated_at,
+        stream=True,
+        market="US",
+        timeframe="",
+        inputs={},
+        elapsed=1,
+        events=(
+            {
+                "event": "stage",
+                "data": {"stage": "supplier", "status": "completed", "data": _plain(result.data)},
+            },
+            {"event": "complete", "data": {"report_markdown": zh}},
+        ),
+    )
+    saved = validate_archivable(snapshot, "完整调研", "调研完成")
+    archived = saved.events[0]["data"]["data"]
+    assert archived["fx_date"] == result.data.fx_date
+    assert archived["offers"][0]["converted_unit_price"] == {"currency": "USD", "cents": 817}
+    assert "contact_info" not in archived["offers"][0]
 
 
 def test_acc_006_020_023_supplier_score_recovery() -> None:

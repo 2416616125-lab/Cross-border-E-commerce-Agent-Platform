@@ -81,6 +81,7 @@ from jun_commerce.infrastructure.scrapers import (
     build_research_data_provider,
     load_golden_fee_schedules,
 )
+from jun_commerce.infrastructure.scrapers.http_scrapers import resolve_research_paid_limit
 
 
 class ConcurrencyLimitExceeded(Exception):  # noqa: N818
@@ -177,6 +178,7 @@ class AppContainer:
     knowledge_date: date
     region: str
     category: str
+    research_paid_limit: int | None = field(init=False, default=None)
     erp_client: JunCommerceERPAdapter | None = None
 
     @property
@@ -250,7 +252,11 @@ def _research_settings(settings: Settings) -> Settings:
     )
 
 
-def build_research_service(settings: Settings, llm: LLMPort | None) -> StreamingResearchService:
+def build_research_service(
+    settings: Settings,
+    llm: LLMPort | None,
+    fx_resolver: Callable[[date | None], ExchangeRate | None] | None = None,
+) -> StreamingResearchService:
     provider = build_research_data_provider(settings)
     if isinstance(provider, InMemoryResearchDataProvider):
         fees = provider
@@ -264,6 +270,7 @@ def build_research_service(settings: Settings, llm: LLMPort | None) -> Streaming
         provider,
         fees,
         llm,
+        fx_resolver=fx_resolver,
         cache=ResearchTTLCache(ttl_seconds=settings.cache_ttl_hours * 3600),
         target_profit_margin=settings.default_target_profit_margin,
     )
@@ -295,7 +302,13 @@ def build_default_container(
             if settings.llm_provider == "stub"
             else build_llm_adapter(settings)
         )
-    research = build_research_service(_research_settings(settings), llm)
+    procurement = build_procurement_v2_service_from_golden(llm)
+
+    # ERP refresh can replace the procurement service after the container is built.
+    def resolve_fx(day: date | None) -> ExchangeRate | None:
+        return container.procurement_v2_service.resolve_fx(day)
+
+    research = build_research_service(_research_settings(settings), llm, resolve_fx)
     main_scenarios = load_main_scenarios()
     main = main_scenarios[0]
     supply = build_service_from_golden(main)
@@ -372,7 +385,7 @@ def build_default_container(
         scenario.service.erp_port = erp
         if not offline:
             scenario.service.llm = llm
-    return AppContainer(
+    container = AppContainer(
         erp_client=erp if isinstance(erp, JunCommerceERPAdapter) else None,
         settings=settings,
         api_key_resolver=InMemoryApiKeyRoleResolver(
@@ -392,7 +405,7 @@ def build_default_container(
         tool_registry=build_default_tool_registry(),
         control_plane=plane,
         product_research_service=research,
-        procurement_v2_service=build_procurement_v2_service_from_golden(llm),
+        procurement_v2_service=procurement,
         supply_chain_service=supply,
         profit_service=replace(build_profit_service_from_golden(), llm=None if offline else llm),
         ads_service=ads[DEFAULT_ADS_CASE].service,
@@ -406,6 +419,7 @@ def build_default_container(
         region=knowledge.region,
         category=knowledge.category,
     )
+    return container
 
 
 def validate_workbench_erp_settings(configured: Settings) -> None:
@@ -436,6 +450,7 @@ def build_workbench_container(
     Keep ERP and knowledge repositories isolated from the configured service. In particular
     never attach production ERP credentials to the workbench's demo accounts.
     """
+    paid_limit = resolve_research_paid_limit(configured)
     validate_workbench_erp_settings(configured)
     provider = configured.llm_provider
     if (
@@ -518,8 +533,9 @@ def build_workbench_container(
             )
         )
         runtime.product_research_service = build_research_service(
-            _research_settings(runtime.settings), llm
+            _research_settings(runtime.settings), llm, runtime.product_research_service.fx_resolver
         )
+    runtime.research_paid_limit = paid_limit
     return runtime
 
 

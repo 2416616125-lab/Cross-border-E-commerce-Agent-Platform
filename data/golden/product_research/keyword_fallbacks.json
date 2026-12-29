@@ -1,7 +1,63 @@
 {
-  "US": {"suffixes": ["for office", "for home use", "rechargeable"], "search_volume": "1200", "cpc": "0.65"},
-  "UK": {"suffixes": ["for office", "for home use"], "search_volume": "950", "cpc": "0.55"},
-  "DE": {"suffixes": ["für Büro", "für zu Hause"], "search_volume": "800", "cpc": "0.60"},
-  "JP": {"suffixes": ["静音", "持ち運び"], "search_volume": "700", "cpc": "80"},
-  "CA": {"suffixes": ["for office", "for travel"], "search_volume": "600", "cpc": "0.72"}
+  "US": {
+    "suffixes": [
+      "for office",
+      "for home use",
+      "rechargeable",
+      "for travel",
+      "for students",
+      "compact",
+      "for small spaces"
+    ],
+    "search_volume": "1200",
+    "cpc": "0.65"
+  },
+  "UK": {
+    "suffixes": [
+      "for office",
+      "for home use",
+      "for travel",
+      "for university",
+      "compact",
+      "for small flats"
+    ],
+    "search_volume": "950",
+    "cpc": "0.55"
+  },
+  "DE": {
+    "suffixes": [
+      "für Büro",
+      "für zu Hause",
+      "für unterwegs",
+      "für Studenten",
+      "kompakt",
+      "für kleine Räume"
+    ],
+    "search_volume": "800",
+    "cpc": "0.60"
+  },
+  "JP": {
+    "suffixes": [
+      "静音",
+      "持ち運び",
+      "在宅勤務",
+      "省スペース",
+      "旅行用",
+      "初心者向け"
+    ],
+    "search_volume": "700",
+    "cpc": "80"
+  },
+  "CA": {
+    "suffixes": [
+      "for office",
+      "for travel",
+      "for home use",
+      "for students",
+      "compact",
+      "pour le bureau"
+    ],
+    "search_volume": "600",
+    "cpc": "0.72"
+  }
 }

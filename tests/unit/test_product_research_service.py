@@ -735,7 +735,15 @@ class ServiceTests(TestCase):
     def test_quoted_category_uses_special_rate(self):
         run = self.category_query('category="Home & Kitchen"')
         self.assertEqual(run.early_stop.reason_code, "profit_below_target")
-        self.assert_unlisted_category(self.category_query("category=Unknown"))
+        self.assert_estimated_category(self.category_query("category=Unknown"))
+
+    def assert_estimated_category(self, run):
+        result = run.stage_results[PipelineStage.PROFIT]
+        self.assertIsNone(result.error)
+        self.assertIsNone(result.data.note)
+        self.assertTrue(result.data.referral_rate_estimated)
+        self.assertIn("默认佣金率", result.evidence)
+        self.assertEqual(result.confidence, Confidence.MEDIUM)
 
     def assert_unlisted_category(self, run):
         self.assertEqual(run.executed_stages, PIPELINE_STAGE_ORDER[:7])
@@ -744,9 +752,9 @@ class ServiceTests(TestCase):
         self.assertEqual(result.error, "unlisted_referral_category")
         self.assertIsNone(result.data)
 
-    def test_unlisted_structured_category_stops_profit(self):
+    def test_blank_structured_category_stops_profit(self):
         self.add_category_fees()
-        for category in ("Unknown", "  "):
+        for category in ("", "  "):
             profit = replace(INPUT, category=category)
             response = self.service.handle_query("完整调研 lamp", profit_input=profit)
             self.assert_unlisted_category(response.pipeline_result)
@@ -760,12 +768,12 @@ class ServiceTests(TestCase):
         run = self.service.run_full_pipeline(
             "lamp", profit_input=replace(INPUT, category="Unknown")
         )
-        self.assert_unlisted_category(run)
+        self.assert_estimated_category(run)
 
     def test_structured_category_without_special_rates_uses_default(self):
         schedule = self.provider.get_fee_schedule(US)
         self.provider.set_fee_schedule(replace(schedule, default_referral_rate=Decimal(".10")))
-        for category in ("Unknown", None, " "):
+        for category in ("Unknown", None):
             profit = replace(INPUT, category=category, cost_price=Money(60000, "USD"))
             run = self.service.run_full_pipeline("lamp", profit_input=profit)
             self.assertEqual(
