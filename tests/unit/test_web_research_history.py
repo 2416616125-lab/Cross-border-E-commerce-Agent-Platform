@@ -11,7 +11,13 @@ from streamlit.testing.v1 import AppTest
 
 from jun_commerce.interfaces.web import app, view_research
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
-from jun_commerce.interfaces.web.research_history import Record, ResearchHistory, Snapshot, _stage
+from jun_commerce.interfaces.web.research_history import (
+    Record,
+    ResearchHistory,
+    SessionOnlyError,
+    Snapshot,
+    _stage,
+)
 
 
 def _page(monkeypatch):
@@ -925,3 +931,220 @@ def test_same_session_history_exports_only_archived_metrics(monkeypatch):
         assert not page.exception and not page.error
     assert task.report == marker
     app.st.cache_resource.clear()
+
+
+def _replay(archive, item):
+    def stream(*args, on_event, **kwargs):
+        for event in item.events:
+            on_event(event)
+
+    task = view_research._Task(item.query, True)
+    with (
+        patch.object(WorkbenchApiClient, "research_pipeline_stream", side_effect=stream) as run,
+        WorkbenchApiClient() as client,
+    ):
+        task.run(client, archive, 0, False)
+    run.assert_called_once()
+    assert not task.error and not task.storage_error
+    return task
+
+
+@pytest.mark.parametrize("path", ["direct", "stream", "fallback"])
+@pytest.mark.parametrize(
+    "rating", ["4155550123", 4155550123, "4.4155550123", "4.155550123e+9", "5.5", "-1", 4.5]
+)
+def test_numeric_privacy_across_archive_paths(tmp_path, path, rating):
+    archive = ResearchHistory(tmp_path, "owner")
+    ratio = "0.3333333333333333333333333333"
+    stages = {
+        "competitor": {
+            "stage": "competitor",
+            "status": "completed",
+            "data": {"avg_rating": rating, "competitors": [{"asin": "B000000001"}]},
+        },
+        "profit": {"stage": "profit", "status": "completed", "data": {"profit_margin": ratio}},
+        "category": {
+            "stage": "category",
+            "status": "completed",
+            "source": "memory.categories",
+            "data": {
+                "nodes": [{"node_id": "165793011", "name": "Toys & Games", "bsr_baseline": 9000}]
+            },
+        },
+    }
+    events = [{"event": "stage", "data": row} for row in stages.values()]
+    terminal = {"report_markdown": f"raw {rating}"}
+    if path == "fallback":
+        events = []
+        terminal = {
+            "report_fallback_used": True,
+            "report_markdown": json.dumps({"stage_results": stages}),
+        }
+    events.append({"event": "complete", "data": terminal})
+    item = _snapshot(1).model_copy(update={"events": tuple(events)})
+    if path == "direct":
+        archive.save(item, "完整调研", "调研完成")
+    else:
+        assert _replay(archive, item).status == "调研完成"
+    with archive._connect() as db:
+        [(body,)] = db.execute("SELECT snapshot FROM research_v1").fetchall()
+    saved = Snapshot.model_validate_json(body)
+    restored = view_research._Task.restore(saved)
+    metrics = {row["stage"]: row["data"] for row in restored.stages}
+    for text in (json.dumps(saved.events, ensure_ascii=False), restored.report):
+        for control in (ratio, "B000000001", "165793011"):
+            assert control in text
+        if rating == 4.5:
+            assert metrics["competitor"]["avg_rating"] == rating and "4.5" in text
+        else:
+            assert "avg_rating" not in metrics["competitor"]
+            assert str(rating) not in text and "4155550123" not in text
+
+
+def test_archive_numeric_context_and_money_bounds(tmp_path):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    item.elapsed = 1.23456
+    item.events[0]["data"]["data"] = {
+        "competitors": [{"asin": "B000000001", "bsr": 4155550123, "listing_quality_score": 101}],
+        "selling_price": {"cents": 4155550123, "currency": "USD"},
+        "cost_price": "41555501.23 USD",
+        "shipping_fee": "-1.00 USD",
+        "net_profit": "-1.00 USD",
+        "price_stats": {
+            "mean": 4155550123,
+            "minimum": 12,
+            "maximum": "12.34 USD",
+            "median": "41555501.23 USD",
+        },
+        "rating_stats": {"mean": "0.13800138000", "minimum": -1, "maximum": 5},
+        "review_stats": {"mean": "6.5", "median": "0.4155550123"},
+        "weights": {"demand": "1.1", "profit": "1e-1"},
+        "dimension_scores": {"profit": 101, "demand": 100},
+        "review_count": 1.5,
+        "avg_rating": True,
+        "profit_margin": "NaN",
+        "total_score": "Inf",
+    }
+    archive.save(item, "完整调研", "调研完成")
+    with archive._connect() as db:
+        [(body,)] = db.execute("SELECT snapshot FROM research_v1").fetchall()
+    for marker in ("4155550123", "41555501.23", "13800138000"):
+        assert marker not in body
+    saved = Snapshot.model_validate_json(body)
+    assert saved.elapsed == 1.235
+    assert saved.events[0]["data"]["data"] == {
+        "competitors": [{"asin": "B000000001"}],
+        "net_profit": {"currency": "USD", "cents": -100},
+        "price_stats": {"maximum": {"currency": "USD", "cents": 1234}},
+        "rating_stats": {"maximum": 5},
+        "review_stats": {"mean": "6.5"},
+        "weights": {"profit": "0.1"},
+        "dimension_scores": {"demand": 100},
+    }
+
+
+@pytest.mark.parametrize("elapsed", [4155550123, -0.0001, 86400.0001, float("inf"), float("nan")])
+def test_elapsed_rejected_before_storage(tmp_path, elapsed):
+    archive = ResearchHistory(tmp_path, "owner")
+    with pytest.raises(SessionOnlyError):
+        archive.save(_snapshot(1).model_copy(update={"elapsed": elapsed}), "完整调研", "调研完成")
+    assert not (tmp_path / "history.sqlite3").exists()
+
+
+@pytest.mark.parametrize("path", ["direct", "stream"])
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize("state", ["running", None, "completed"])
+def test_archive_requires_terminal_stream_stages(tmp_path, path, early, state):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    stage, terminal = (event["data"] for event in item.events)
+    if state is None:
+        stage.pop("status")
+    else:
+        stage["status"] = state
+    if early:
+        terminal["early_stop_reason"] = "trend_down"
+    status = "提前停止" if early else "调研完成"
+    valid = state == "completed"
+    if path == "stream":
+        task = _replay(archive, item)
+        assert task.status == (status if valid else "未完成")
+    elif valid:
+        archive.save(item, "完整调研", status)
+    else:
+        with pytest.raises(SessionOnlyError, match="存在未完成"):
+            archive.save(item, "完整调研", status)
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (int(valid),)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "extra"),
+    [
+        ("提前停止", "", {"status": "stopped"}),
+        ("调研完成", "trend_down", {"status": "completed"}),
+        ("调研完成", "", {"status": "stopped"}),
+        ("调研完成", "", {"status": "running"}),
+        ("调研完成", "", {}),
+        ("调研完成", "", {"status": "failed"}),
+        ("提前停止", "trend_down", {"status": "failed"}),
+        ("提前停止", "trend_down", {"status": "completed", "partial_failure": True}),
+        ("调研完成", "", {"status": "completed", "partial_failure": True}),
+    ],
+)
+def test_fallback_stages_cannot_override_archive_status(tmp_path, status, reason, extra):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    item.events[-1]["data"].update(
+        early_stop_reason=reason,
+        report_markdown=json.dumps({"stage_results": {"trend": extra}}),
+    )
+    with pytest.raises(SessionOnlyError):
+        archive.save(item, "完整调研", status)
+    assert not (tmp_path / "history.sqlite3").exists()
+
+
+@pytest.mark.parametrize("state", ["skipped", "stopped", "completed"])
+def test_archive_requires_progress_and_allows_skipped_steps(tmp_path, state):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    first, terminal = item.events
+    first["data"]["status"] = state
+    item.events = (
+        first,
+        {"event": "stage", "data": {"stage": "trend", "status": "skipped"}},
+        terminal,
+    )
+    if state == "skipped":
+        with pytest.raises(SessionOnlyError, match="缺少已完成"):
+            archive.save(item, "完整调研", "调研完成")
+    elif state == "stopped":
+        terminal["data"]["early_stop_reason"] = "trend_down"
+        archive.save(item, "完整调研", "提前停止")
+    else:
+        archive.save(item, "完整调研", "调研完成")
+    with archive._connect() as db:
+        assert db.execute("SELECT count(*) FROM research_v1").fetchone() == (
+            int(state != "skipped"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("live", "reported"),
+    [
+        ("running", {"status": "completed"}),
+        ("completed", {"status": "running"}),
+        ("completed", {"partial_failure": True}),
+    ],
+)
+def test_fallback_cannot_replace_streamed_state(tmp_path, live, reported):
+    archive = ResearchHistory(tmp_path, "owner")
+    item = _snapshot(1)
+    item.events[0]["data"].update(status=live, data={})
+    item.events[-1]["data"]["report_markdown"] = json.dumps(
+        {"stage_results": {"market_overview": {**reported, "data": {"brand_count": 2}}}}
+    )
+    with pytest.raises(SessionOnlyError):
+        archive.save(item, "完整调研", "调研完成")
+    assert not (tmp_path / "history.sqlite3").exists()

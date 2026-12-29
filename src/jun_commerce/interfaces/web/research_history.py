@@ -27,7 +27,6 @@ from jun_commerce.domain.product_research.models import (
     SizeTier,
 )
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
-from jun_commerce.domain.shared.money import Money
 from jun_commerce.domain.shared.numeric_spans import isolated_identifier
 from jun_commerce.interfaces.api.schemas import ProductResearchChatResponse
 
@@ -47,6 +46,7 @@ class Snapshot(BaseModel):
     error: str = ""
 
 
+_TERMINAL_STAGE_STATUSES = {"completed", "stopped", "skipped", "failed"}
 _STAGES = {stage.value for stage in PipelineStage}
 _PARAMS = RESEARCH_PARAM_KEYS | {"target", "tool"}
 _CATEGORY_TREE = (
@@ -101,7 +101,7 @@ _ENUMS = {
     "currency": {"USD", "GBP", "JPY", "CAD", "EUR", "CNY"},
     "stage": _STAGES,
     "tool_name": _STAGES,
-    "status": {"completed", "failed", "stopped", "skipped", "running"},
+    "status": _TERMINAL_STAGE_STATUSES | {"running"},
     "confidence": {"low", "medium", "high", "Low", "Medium", "High"},
     "direction": {"up", "down", "stable"},
     "grade": set("ABCD"),
@@ -202,6 +202,7 @@ _COMPETITOR = {
     "rating",
     "review_count",
     "bsr",
+    "listing_quality_score",
     "monthly_sales",
     "estimated_monthly_sales",
     "is_prime",
@@ -220,28 +221,61 @@ _FLAGS = {
     "is_estimated",
     "used_fallback",
 }
+_RATINGS = {"rating", "store_rating", "avg_rating", "average_rating"}
+_RATIOS = {
+    "positive_ratio",
+    "neutral_ratio",
+    "negative_ratio",
+    "brand_concentration",
+    "new_product_ratio",
+}
+_SCORES = {"total_score", "competition_score", "opportunity_score", "listing_quality_score"}
+_VALUES = {"value", "earlier_avg", "recent_avg", "cpc", "estimated_revenue"}
+_GROWTH = {"growth_rate", "yoy_growth"}
 _DECIMALS = {
     *_STATS,
     *SCORE_DIMENSIONS,
-    *_REVIEW,
-    "rating",
-    "store_rating",
-    "avg_rating",
-    "value",
-    "brand_concentration",
-    "new_product_ratio",
-    "growth_rate",
-    "yoy_growth",
-    "earlier_avg",
-    "recent_avg",
+    *_RATINGS,
+    *_RATIOS,
+    *_SCORES,
+    *_VALUES,
+    *_GROWTH,
     "profit_margin",
     "profit_margin_pct",
-    "total_score",
-    "cpc",
-    "competition_score",
-    "opportunity_score",
-    "estimated_revenue",
-} - {"review_count", "total_reviews"}
+}
+_COUNTS = {
+    "total_product_count",
+    "brand_count",
+    "new_product_count",
+    "competitor_count",
+    "review_count",
+    "total_reviews",
+    "sample_count",
+    "search_volume",
+    "monthly_sales",
+    "estimated_monthly_sales",
+    "estimated_size",
+}
+_ATTEMPTS = {"direct_attempts", "cache_hits", "paid_attempts", "paid_limit", "llm_attempts"}
+_BOUNDS: dict[str, tuple[int, int]] = {
+    **dict.fromkeys(_RATINGS, (0, 5)),
+    **dict.fromkeys(_RATIOS, (0, 1)),
+    **dict.fromkeys(_SCORES, (0, 100)),
+    **dict.fromkeys(_VALUES | _COUNTS, (0, 100_000_000)),
+    **dict.fromkeys(_GROWTH, (-100, 1000)),
+    **dict.fromkeys(_ATTEMPTS, (0, 10_000)),
+    "profit_margin": (-100, 100),
+    "profit_margin_pct": (-10_000, 10_000),
+    "index": (0, 20),
+    "level": (0, 10),
+    "max_depth": (1, 10),
+    "month": (1, 12),
+    "year": (1900, 2100),
+    "rank": (1, 1000),
+    "lead_time_days": (0, 3650),
+    "moq": (1, 10_000_000),
+    "bsr": (1, 100_000_000),
+}
 
 
 def _valid_date(value: str) -> bool:
@@ -359,7 +393,39 @@ def _parameters(values: dict[str, str]) -> dict[str, str]:
     return {k: _parameter(k, v) for k, v in values.items() if k in _PARAMS and v}
 
 
-def _fields(raw: dict[str, Any], keys: set[str]) -> dict[str, Any]:
+def _number(key: str, value: object, bounds: tuple[int, int]) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    if isinstance(value, str) and not re.fullmatch(
+        r"[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[Ee][+-]?[0-9]+)?", value
+    ):
+        return None
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite() or not bounds[0] <= d <= bounds[1]:
+        return None
+    if key not in _DECIMALS and key != "elapsed" and d != d.to_integral_value():
+        return None
+    # Bound fixed-point expansion before formatting scientific notation.
+    if d.adjusted() < -4096:
+        return None
+    plain = format(d, "f")
+    privacy = analyze_privacy(plain)
+    if privacy.original_export_allowed or (
+        key in _DECIMALS
+        and privacy.detected_types == ("private_number",)
+        and "." in plain
+        and analyze_privacy(plain.split(".", 1)[0].lstrip("-")).original_export_allowed
+    ):
+        return d
+    return None
+
+
+def _fields(
+    raw: dict[str, Any], keys: set[str], bounds: tuple[int, int] | None = None
+) -> dict[str, Any]:
     """Select scalar values by field type. Containers require their own schema."""
     out: dict[str, Any] = {}
     for key in sorted(keys & raw.keys()):
@@ -376,7 +442,7 @@ def _fields(raw: dict[str, Any], keys: set[str]) -> dict[str, Any]:
                     out[key] = canonical
                 elif key != "seed_keyword" and is_safe_asin(value):
                     out[key] = value.upper()
-        elif key in {"updated_at", "created_at", "month", "label"}:
+        elif key in {"updated_at", "created_at", "label"}:
             if isinstance(value, str) and _valid_date(value):
                 out[key] = value
         elif key == "timeframe":
@@ -385,18 +451,13 @@ def _fields(raw: dict[str, Any], keys: set[str]) -> dict[str, Any]:
         elif key == "fee_schedule_version":
             if isinstance(value, str) and value in _fee_options()[key]:
                 out[key] = value
-        elif type(value) is int or (type(value) is float and math.isfinite(value)):
-            out[key] = value
-        elif (
-            key in _DECIMALS
-            and isinstance(value, str)
-            and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[Ee][+-]?[0-9]+)?", value)
-        ):
-            # Re-serialize API decimals without rounding monetary ratios through float.
-            try:
-                out[key] = str(Decimal(value))
-            except InvalidOperation:
-                continue
+        elif (limits := bounds or _BOUNDS.get(key)) and (
+            number := _number(key, value, limits)
+        ) is not None:
+            if key in _DECIMALS:
+                out[key] = format(number, "f") if isinstance(value, str) else value
+            else:
+                out[key] = int(number)
     return out
 
 
@@ -406,20 +467,21 @@ def _amounts(raw: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
         if key not in raw:
             continue
         amount = raw[key]
-        # The domain JSON fallback serializes Money as its exact display value.
+        if amount is None:
+            result[key] = None
+            continue
         if isinstance(amount, str):
             number, _, currency = amount.partition(" ")
-            if currency in _ENUMS["currency"] and re.fullmatch(r"-?[0-9]+\.[0-9]{2}", number):
-                result[key] = {
-                    "cents": Money.from_str(number, currency).cents,
-                    "currency": currency,
-                }
-        elif amount is None:
-            result[key] = None
-        elif isinstance(amount, dict) and type(amount.get("cents")) is int:
-            money = _fields(amount, {"currency", "cents"})
-            if "currency" in money:
-                result[key] = money
+            if not re.fullmatch(r"-?[0-9]+[.][0-9]{2}", number):
+                continue
+            # Convert exact display money to cents without Decimal context rounding.
+            amount = {"currency": currency, "cents": number.replace(".", "")}
+        if isinstance(amount, dict):
+            code = amount.get("currency")
+            minimum = -100_000_000 if key == "net_profit" else 0
+            cents = _number("cents", amount.get("cents"), (minimum, 100_000_000))
+            if isinstance(code, str) and code in _ENUMS["currency"] and cents is not None:
+                result[key] = {"cents": int(cents), "currency": code}
     return result
 
 
@@ -480,14 +542,17 @@ def _metrics(raw: dict[str, Any], stage: str, source: object) -> dict[str, Any]:
     result = _fields(raw, _METRICS) | _amounts(
         raw, (*_FEES, "price_min", "price_max", "min_price", "max_price")
     )
-    for key in ("weights", "dimension_scores"):
+    for key, upper in (("weights", 1), ("dimension_scores", 100)):
         if isinstance(scores := raw.get(key), dict):
-            result[key] = _fields(scores, set(SCORE_DIMENSIONS))
+            result[key] = _fields(scores, set(SCORE_DIMENSIONS), (0, upper))
     for key in ("price_stats", "rating_stats", "review_stats"):
         if isinstance(stats := raw.get(key), dict):
-            result[key] = _fields(stats, {"sample_count", "currency", *_STATS})
+            result[key] = _fields(stats, {"sample_count", "currency"})
             if key == "price_stats":
                 result[key].update(_amounts(stats, sorted(_STATS)))
+            else:
+                upper = 5 if key == "rating_stats" else 100_000_000
+                result[key].update(_fields(stats, _STATS, (0, upper)))
     for key in ("trend_data", "peak_months"):
         if key in raw:
             points = (_fields(point, _POINT) for point in _rows(raw[key]))
@@ -616,16 +681,26 @@ def _completion(
                 _fields({"early_stop_reason": stop.get("reason_code")}, {"early_stop_reason"})
             )
         if isinstance(details := report.get("stage_results"), dict):
-            seen = {row["stage"] for row in rows if row.get("data")}
+            seen = {row["stage"]: row for row in rows}
             for stage in PipelineStage:
                 name = stage.value
-                if name not in seen and isinstance(detail := details.get(name), dict):
-                    row = _stage({**detail, "stage": name})
-                    row.setdefault("status", "failed" if row.get("error") else "completed")
-                    rows[:] = [existing for existing in rows if existing["stage"] != name]
-                    rows.append(row)
-    if not rows:
-        raise SessionOnlyError("缺少可供归档的报告明细。")
+                if not isinstance(detail := details.get(name), dict):
+                    continue
+                existing = seen.get(name)
+                if existing is None:
+                    rows.append(_stage({**detail, "stage": name}))
+                else:
+                    # Report metrics may supplement a streamed row, never replace its state.
+                    if "status" in detail and detail["status"] != existing.get("status"):
+                        raise SessionOnlyError("调研阶段状态不一致。")
+                    if detail.get("partial_failure") is True:
+                        existing["partial_failure"] = True
+                    if not existing.get("data") and isinstance(detail.get("data"), dict):
+                        existing["data"] = _stage({**detail, "stage": name})["data"]
+    if any(row.get("status") not in _TERMINAL_STAGE_STATUSES for row in rows):
+        raise SessionOnlyError("存在未完成的调研阶段。")
+    if not any(row.get("status") in {"completed", "stopped"} for row in rows):
+        raise SessionOnlyError("缺少已完成的调研阶段。")
     result["report_markdown"] = _build_archived_markdown(
         title, market, rows, result.get("early_stop_reason")
     )
@@ -688,6 +763,15 @@ def _project_record(item: Snapshot, record_id: str) -> Snapshot:
     """Build a fresh record. Only the full research form supplies a keyword as its query."""
     if item.error:
         raise SessionOnlyError("调研未完成。")
+    if (
+        isinstance(item.elapsed, bool)
+        or not 0 <= item.elapsed <= 86400
+        or not math.isfinite(item.elapsed)
+    ):
+        raise SessionOnlyError("调研耗时无效。")
+    elapsed = round(float(item.elapsed), 3)
+    if _number("elapsed", elapsed, (0, 86400)) is None:
+        raise SessionOnlyError("调研耗时无效。")
     inputs = _parameters(item.inputs)
     chat = None
     estimate = None
@@ -740,7 +824,7 @@ def _project_record(item: Snapshot, record_id: str) -> Snapshot:
         market=Marketplace(item.market).value,
         timeframe=_parameter("timeframe", item.timeframe) if item.timeframe else "",
         inputs=inputs,
-        elapsed=item.elapsed,
+        elapsed=elapsed,
         chat=chat,
         estimate=estimate,
         events=tuple(events),
@@ -799,6 +883,23 @@ class ResearchHistory:
             completed = kind == "完整调研" and status in {"调研完成", "提前停止"}
         try:
             item = project_safe_record(item)
+            if completed and kind == "完整调研":
+                rows = [
+                    data for event in item.events[:-1] if isinstance(data := event["data"], dict)
+                ]
+                terminal = item.events[-1]["data"]
+                stopped = isinstance(terminal, dict) and bool(terminal.get("early_stop_reason"))
+                # _completion guarantees terminal rows and at least one completed or stopped step.
+                if any(
+                    row["status"] == "failed" or row.get("partial_failure") is True for row in rows
+                ):
+                    raise SessionOnlyError("存在失败或部分失败的调研阶段。")
+                if status == "调研完成":
+                    completed = not stopped and all(
+                        row["status"] in {"completed", "skipped"} for row in rows
+                    )
+                else:
+                    completed = stopped
             if not completed:
                 raise SessionOnlyError("仅归档已完成的调研。")
         except SessionOnlyError:

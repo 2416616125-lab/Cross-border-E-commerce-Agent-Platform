@@ -51,6 +51,7 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
+    _TERMINAL_STAGE_STATUSES,
     CustomTargetError,
     Record,
     RecordPage,
@@ -650,6 +651,11 @@ class _Task:
             return "未完成"
         if self.estimate is not None:
             return "需补充信息" if self.estimate.get("error") else "已测算"
+        if self.pipeline and any(
+            not isinstance(state := row.get("status"), str) or state not in _TERMINAL_STAGE_STATUSES
+            for row in self.stages
+        ):
+            return "未完成"
         if self.stop:
             return "提前停止"
         if self.chat and not self.pipeline:
