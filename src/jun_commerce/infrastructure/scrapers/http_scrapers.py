@@ -25,7 +25,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener, urlopen
 
-from jun_commerce.config import MAX_PAID_RESEARCH_REQUESTS, validate_trends_proxy
+from jun_commerce.config import (
+    MAX_PAID_RESEARCH_REQUESTS,
+    RESEARCH_MAX_PAID_REQUESTS_CEILING,
+    validate_trends_proxy,
+)
 from jun_commerce.domain.product_research.calculators import compute_supplier_sourcing
 from jun_commerce.domain.product_research.models import (
     CategoryNode,
@@ -151,7 +155,7 @@ class _PaidResponse:
 _BUDGET: ContextVar[ResearchBudget | None] = ContextVar("research_budget", default=None)
 
 
-ELASTIC_MAX_PAID_RESEARCH_REQUESTS = 12
+ELASTIC_MAX_PAID_RESEARCH_REQUESTS = RESEARCH_MAX_PAID_REQUESTS_CEILING
 
 
 def resolve_research_paid_limit(settings: Settings, *, env: Mapping[str, str] | None = None) -> int:

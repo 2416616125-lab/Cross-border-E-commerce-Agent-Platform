@@ -647,7 +647,9 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
-    c.research_paid_limit = resolve_research_paid_limit(c.settings)
+    c.settings = c.settings.model_copy(
+        update={"research_max_paid_requests": resolve_research_paid_limit(c.settings)}
+    )
     c.control_plane._bind_shared_lock(RLock())
     configured_service = bool(c.settings.service_api_key) or (
         container is not None

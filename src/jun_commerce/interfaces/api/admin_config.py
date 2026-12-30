@@ -144,7 +144,11 @@ def _prepare_runtime_bundle(container: AppContainer, values: Mapping[str, Any]) 
     )
     research: ProductResearchService
     if settings.research_data_mode == "http" and (scraper_changed or llm_changed):
-        research = build_research_service(_research_settings(settings), llm)
+        research = build_research_service(
+            _research_settings(settings),
+            llm,
+            fx_resolver=container.product_research_service.fx_resolver,
+        )
     else:
         research = copy(container.product_research_service)
         research.llm = llm

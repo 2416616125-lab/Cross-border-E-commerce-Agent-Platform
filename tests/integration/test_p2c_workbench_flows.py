@@ -156,6 +156,27 @@ def test_admin_persistence_and_health(client):
     assert health["research_max_paid_requests"] == 2 and health["cache_ttl_hours"] == 8
 
 
+def test_admin_research_limit_and_fx_on_http_rebuild(client):
+    client.login("admin", "admin-demo")
+    container = client._client.app.state.container
+    container.settings = container.settings.model_copy(update={"research_data_mode": "http"})
+    previous = container.product_research_service
+    assert previous.fx_resolver is not None
+    initial = client.admin_get_runtime_config()
+    payload = {k: initial[k] for k in ALLOWED_RUNTIME_CONFIG_FIELDS}
+    payload.update(
+        research_max_paid_requests=8,
+        scraper_max_retries=1 if initial["scraper_max_retries"] != 1 else 2,
+        expected_version=initial["version"],
+    )
+    client.admin_update_runtime_config(**payload)
+    health = client.health()["settings"]
+    assert health["research_max_paid_requests"] == 8
+    assert health["research_paid_request_ceiling"] == 12
+    assert container.product_research_service is not previous
+    assert container.product_research_service.fx_resolver is previous.fx_resolver
+
+
 @pytest.mark.parametrize(("key", "role"), [("key-cs-agent", "cs_agent"), ("key-admin", "admin")])
 def test_data_lab_client(client, key, role):
     status = client.data_lab_knowledge_status(api_key=key)

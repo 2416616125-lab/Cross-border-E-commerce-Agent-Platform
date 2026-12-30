@@ -16,7 +16,7 @@ from jun_commerce.application.product_research_service import ProductResearchSer
 from jun_commerce.application.profit_reconciliation_service import ProfitReconciliationService
 from jun_commerce.application.service_compliance_service import ServiceComplianceService
 from jun_commerce.application.supply_chain_service import SupplyChainService
-from jun_commerce.config import AccountSettings, Settings
+from jun_commerce.config import RESEARCH_MAX_PAID_REQUESTS_CEILING, AccountSettings, Settings
 from jun_commerce.domain.product_research.models import (
     ParsedIntent,
     PipelineStage,
@@ -178,8 +178,13 @@ class AppContainer:
     knowledge_date: date
     region: str
     category: str
-    research_paid_limit: int | None = field(init=False, default=None)
     erp_client: JunCommerceERPAdapter | None = None
+
+    @property
+    def research_paid_limit(self) -> int:
+        return max(
+            0, min(self.settings.research_max_paid_requests, RESEARCH_MAX_PAID_REQUESTS_CEILING)
+        )
 
     @property
     def account_service(self) -> AccountService:
@@ -475,6 +480,7 @@ def build_workbench_container(
     runtime.settings = runtime.settings.model_copy(
         update={
             "llm_provider": provider,
+            "research_max_paid_requests": paid_limit,
             "deepseek_model": configured.deepseek_model,
             "openai_model": configured.openai_model,
         }
@@ -519,7 +525,6 @@ def build_workbench_container(
             update=configured.model_dump(
                 include={
                     "research_data_mode",
-                    "research_max_paid_requests",
                     "searchapi_api_key",
                     "serpapi_api_key",
                     "trends_proxy",
@@ -535,7 +540,6 @@ def build_workbench_container(
         runtime.product_research_service = build_research_service(
             _research_settings(runtime.settings), llm, runtime.product_research_service.fx_resolver
         )
-    runtime.research_paid_limit = paid_limit
     return runtime
 
 
