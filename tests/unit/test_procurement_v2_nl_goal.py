@@ -416,38 +416,62 @@ def test_unconsumed_numeric_spans_revoke_agreement():
 
 
 def test_numeric_runs_are_indivisible_before_clause_splitting():
-    for separator in ".,，。、'’_;；":
-        for space in ("", " ", "　"):
-            gap = separator + space
-            # A bare decimal point is valid, so use a fractional cent in that case.
-            tail = "００１" if gap == "." else "０００"
-            for prefix, amount in (
-                (f"未来30天，采购预算￥５{gap}{tail}元", 5),
-                (f"未来１{gap}０３０天，采购预算￥5000", 5000),
-                (f"未来30天，采购预算￥5{gap}万元", 5),
-            ):
-                query = prefix + "，高利润，按单位贡献利润"
-                fields = dict(FIELDS, budget_limit=amount)
-                for llm in (None, StubLLMAdapter(default_response=json.dumps(fields))):
-                    goal = parse_procurement_goal(query, llm=llm)
-                    assert goal.clarification_needed and goal.budget_limit is None, query
-                    if amount == 5000:
-                        assert goal.horizon_days is None, query
+    gaps = [
+        lead + separator + trail
+        for separator in ".,，。、'’_;；"
+        for lead, trail in (
+            ("", ""),
+            ("", " "),
+            ("", "　"),
+            (" ", ""),
+            ("　", ""),
+            (" ", " "),
+            (" ", "\n"),
+            ("\n", ""),
+            ("\r\n", "\r\n"),
+        )
+    ] + ["\n", " \n "]
+    for gap in gaps:
+        # A bare decimal point is valid, so use a fractional cent in that case.
+        tail = "００１" if gap == "." else "０００"
+        for prefix, amount in (
+            (f"未来30天，采购预算￥５{gap}{tail}元", 5),
+            (f"未来１{gap}０３０天，采购预算￥5000", 5000),
+            (f"未来30天，采购预算￥5{gap}万元", 5),
+            (f"未来30天，采购预算￥五{gap}万元", 5),
+            (f"未来30天，采购预算￥五{gap}零零零元", 5),
+        ):
+            query = prefix + "，高利润，按单位贡献利润"
+            fields = dict(FIELDS, budget_limit=amount)
+            for llm in (None, StubLLMAdapter(default_response=json.dumps(fields))):
+                goal = parse_procurement_goal(query, llm=llm)
+                assert goal.clarification_needed and goal.budget_limit is None, repr(query)
+                if amount == 5000:
+                    assert goal.horizon_days is None, repr(query)
 
 
 def test_independent_numeric_fields_keep_original_offsets():
-    for prefix in (
-        "未来30天，采购预算￥5000，",
-        "未来30天，采购预算￥5000。",
-        "采购预算￥5000，30天，",
-        "SKU-001，30天，采购预算5000元，",
-        "US-01， 30天，采购预算5000元，",
-        "30天.30天，采购预算0．5万元，",
-        "30 days。30天，采购预算￥　5000，",
+    for prefix, expected_cents in (
+        ("未来30天，采购预算￥5000，", 500000),
+        ("未来30天，采购预算￥5000。", 500000),
+        ("采购预算￥5000，30天，", 500000),
+        ("采购预算￥5000 ，30天，", 500000),
+        ("采购预算￥5000　， 30天，", 500000),
+        ("采购预算￥5000，\n30天，", 500000),
+        ("采购预算￥5000\n30天，", 500000),
+        ("采购预算￥50.5，30天，", 5050),
+        ("采购预算￥50.5 ，30天，", 5050),
+        ("采购预算￥50.5 ，\n30天，", 5050),
+        ("采购预算￥50.5\n30天，", 5050),
+        ("SKU-001，30天，采购预算5000元，", 500000),
+        ("US-01， 30天，采购预算5000元，", 500000),
+        ("30天.30天，采购预算0．5万元，", 500000),
+        ("30 days。30天，采购预算￥　5000，", 500000),
     ):
         query = prefix + "高利润，按单位贡献利润"
-        spy = StubLLMAdapter(default_response=json.dumps(dict(FIELDS, budget_limit=5000)))
+        budget_value = expected_cents / 100
+        spy = StubLLMAdapter(default_response=json.dumps(dict(FIELDS, budget_limit=budget_value)))
         goal = parse_procurement_goal(query, llm=spy)
-        assert len(spy.calls) == 1 and goal == parse_procurement_goal(query), query
+        assert len(spy.calls) == 1 and goal == parse_procurement_goal(query), repr(query)
         assert goal.raw_request == query and not goal.clarification_needed
-        assert goal.horizon_days == 30 and goal.budget_limit == Money(500000, "CNY")
+        assert goal.horizon_days == 30 and goal.budget_limit == Money(expected_cents, "CNY")
