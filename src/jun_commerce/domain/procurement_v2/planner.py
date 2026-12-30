@@ -150,8 +150,9 @@ _NEGATION = (
     r"(?:不要|别|不|非|无需|不用|排除|拒绝|勿|\b(?:not|no|don't|do\s+not|without|exclude|avoid)\b)"
 )
 _NEGATED = re.compile(_NEGATION, re.I)
+_DAY_STOP = r"(?:(?<=天)|(?<=(?<![a-z])days))[.。](?=\d)"
 _CLAUSE_BREAK = re.compile(
-    r"[\n，。;；!！]|(?<=[?？])|(?:(?<=天)|(?<=(?<![a-z])days))\.(?=\d)"
+    rf"[\n，。;；!！]|(?<=[?？])|{_DAY_STOP}"
     r"|(?<![\d.,])(?<!approx)[.,](?![\d.,])",
     re.I,
 )
@@ -171,16 +172,11 @@ _NUMERIC_WIDTH = str.maketrans(
 
 
 def _normalize_numeric_width(text: str) -> str:
-    # Keep Chinese commas as clause boundaries and preserve the original request.
+    # One character per source position, including normalized whitespace.
     return "".join(
         " " if c not in "\r\n" and (c.isspace() or not c.isprintable()) else c
         for c in text.translate(_NUMERIC_WIDTH)
     )
-
-
-def _clauses(text: str) -> tuple[str, ...]:
-    parts = _CLAUSE_BREAK.split(_normalize_numeric_width(text))
-    return tuple(part.strip() for part in parts if part.strip())
 
 
 def _has_residual_contact(text: str) -> bool:
@@ -316,13 +312,74 @@ def _number(token: str) -> Decimal | None:
     return Decimal(f"{whole}.{decimals}")
 
 
-def _span_authorized(match: re.Match[str], previous_end: int) -> bool:
-    # A search may restart inside a token. Check the entire unconsumed gap.
-    return not _RESIDUE.search(match.string, previous_end, match.start())
+_SEPARATOR = r"[.,，。、'’_;；]"
+# Clause punctuation belongs to a number only when it links digits or a multiplier.
+_EDGE = r"[.,、'’_]"
+_NUMERIC_RUN = re.compile(
+    rf"(?P<skip>(?<![a-z0-9])(?!{_CURRENCY}-)[a-z][a-z0-9]*-\d+|{_DAY_STOP})"
+    rf"|[{_CHINESE}]+|(?:{_EDGE} *)*\d+(?:(?:{_SEPARATOR} *)+\d+)*"
+    rf"(?:(?:{_SEPARATOR} *)+(?=[万千百亿兆]|k(?={_CURRENCY}|[^a-z]|$))|{_EDGE}*)",
+    re.I,
+)
+_BUDGET_PREFIX = re.compile(rf"(?:{_LABEL.pattern}) *[:：=]? *{_CURRENCY} *$", re.I)
+_FIELD_PAIR = re.compile(r"(?P<amount>\d+)[，。;；] *(?P<days>[1-9]\d*)")
+_DAY_UNIT = re.compile(r" *(?:天|days?\b)", re.I)
 
 
-def _day_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], int]]:
-    for clause in clauses:
+def _numeric_spans(normalized: str) -> frozenset[tuple[int, int]]:
+    spans: set[tuple[int, int]] = set()
+    for run in _NUMERIC_RUN.finditer(normalized):
+        if run["skip"]:
+            continue
+        # Only an explicit field boundary can divide a numeric run.
+        pair = _FIELD_PAIR.fullmatch(normalized, run.start(), run.end())
+        if (
+            pair
+            and len(pair["days"]) != 3
+            and _DAY_UNIT.match(normalized, run.end())
+            and _BUDGET_PREFIX.search(normalized, 0, run.start())
+        ):
+            spans.update((pair.span("amount"), pair.span("days")))
+        else:
+            spans.add(run.span())
+    return frozenset(spans)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ClauseSlice:
+    text: str
+    start: int
+    end: int
+    spans: frozenset[tuple[int, int]]
+
+
+def _clauses(text: str) -> Iterator[_ClauseSlice]:
+    normalized = _normalize_numeric_width(text)
+    spans = _numeric_spans(normalized)
+    interior = {i for left, right in spans for i in range(left + 1, right)}
+    start = 0
+    for boundary in _CLAUSE_BREAK.finditer(normalized):
+        if boundary.start() in interior:
+            continue
+        if normalized[start : boundary.start()].strip():
+            yield _ClauseSlice(normalized[start : boundary.start()], start, boundary.start(), spans)
+        start = boundary.end()
+    if normalized[start:].strip():
+        yield _ClauseSlice(normalized[start:], start, len(normalized), spans)
+
+
+def _span_authorized(part: _ClauseSlice, match: re.Match[str], previous_end: int) -> bool:
+    left, right = match.span("number")
+    return (part.start + left, part.start + right) in part.spans and not _RESIDUE.search(
+        part.text, previous_end, match.start()
+    )
+
+
+def _day_candidates(
+    clauses: Sequence[_ClauseSlice],
+) -> Iterator[tuple[_ClauseSlice, re.Match[str], int]]:
+    for part in clauses:
+        clause = part.text
         previous_end = 0
         for match in _DAYS.finditer(clause):
             # A preceding labeled budget has its own independent authorization.
@@ -331,15 +388,15 @@ def _day_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], int
                 for amount in _AMOUNT.finditer(clause, label.end(), match.start()):
                     if amount["units"] or amount["prefix"] or amount["scale"]:
                         previous_end = amount.end()
-            yield match, previous_end
+            yield part, match, previous_end
             previous_end = match.end()
 
 
-def _horizon(clauses: Sequence[str]) -> int | None:
+def _horizon(clauses: Sequence[_ClauseSlice]) -> int | None:
     days = set()
-    for match, previous_end in _day_candidates(clauses):
+    for part, match, previous_end in _day_candidates(clauses):
         if (
-            not _span_authorized(match, previous_end)
+            not _span_authorized(part, match, previous_end)
             or match["neg"]
             or not re.fullmatch(_NUMBER, match["number"])
         ):
@@ -351,26 +408,36 @@ def _horizon(clauses: Sequence[str]) -> int | None:
     return _unique(days)
 
 
-def _amount_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], int]]:
-    for clause in clauses:
+def _amount_candidates(
+    clauses: Sequence[_ClauseSlice],
+) -> Iterator[tuple[_ClauseSlice, re.Match[str], int]]:
+    for part in clauses:
+        clause = part.text
         label = _LABEL.search(clause)
         if not label:
             continue
         previous_end = label.end()
         for match in _AMOUNT.finditer(clause, previous_end):
-            yield match, previous_end
+            yield part, match, previous_end
             previous_end = match.end()
 
 
 def _budget_evidence(
     text: str | Sequence[str], explicit: str | None = None
 ) -> tuple[Decimal | None, set[str], bool]:
-    clauses = _clauses(text) if isinstance(text, str) else text
+    return _budget_from_slices(
+        tuple(_clauses(text if isinstance(text, str) else "\n".join(text))), explicit
+    )
+
+
+def _budget_from_slices(
+    clauses: Sequence[_ClauseSlice], explicit: str | None
+) -> tuple[Decimal | None, set[str], bool]:
     amounts: set[Decimal] = set()
     currencies: set[str] = set()
     missing = invalid = unsupported = False
-    for match, previous_end in _amount_candidates(clauses):
-        if not _span_authorized(match, previous_end):
+    for part, match, previous_end in _amount_candidates(clauses):
+        if not _span_authorized(part, match, previous_end):
             unsupported = True
         clause = match.string
         start = match.start("number")
@@ -466,9 +533,9 @@ class _Evidence:
 
 
 def _local_evidence(
-    clauses: Sequence[str], scoped: Sequence[_ScopedMatch], currency: str | None
+    clauses: Sequence[_ClauseSlice], scoped: Sequence[_ScopedMatch], currency: str | None
 ) -> _Evidence:
-    amount, currencies, unsupported = _budget_evidence(clauses, currency)
+    amount, currencies, unsupported = _budget_from_slices(clauses, currency)
     return _Evidence(
         _horizon(clauses),
         amount,
@@ -507,10 +574,11 @@ def parse_procurement_goal(
 ) -> ProcurementGoal:
     privacy = analyze_privacy(query)
     text = privacy.redacted_text
-    clauses = _clauses(text)
+    slices = tuple(_clauses(text))
+    clauses = tuple(part.text.strip() for part in slices)
     scoped = tuple(_scoped_matches(clauses))
     directive = bool(_CLOSING_TAG.search(text)) or _has_disallowed_directive(clauses, scoped)
-    evidence = _local_evidence(clauses, scoped, explicit_budget_currency)
+    evidence = _local_evidence(slices, scoped, explicit_budget_currency)
     export_allowed = privacy.sanitized_export_allowed and not (
         directive
         or _has_residual_contact(text)

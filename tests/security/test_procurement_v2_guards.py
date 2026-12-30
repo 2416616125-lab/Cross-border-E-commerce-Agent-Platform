@@ -581,9 +581,37 @@ def test_numeric_grounding_read_only_across_fallbacks(days, amount, claimed, cur
     ],
 )
 def test_partial_numeric_spans_never_reach_preview(client, days, amount, export_allowed):
-    headers = _login(client, "ops_demo")
     query = f"未来{days}，采购预算{amount}，高利润，按单位贡献利润"
-    for reply in (None, "", RuntimeError(), json.dumps(dict(GOAL, budget_limit=5000))):
+    _assert_partial_span_blocked(client, query, export_allowed, 5000)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "claimed", "days", "export_allowed"),
+    [
+        ("未来30天，采购预算￥５，０００元", 5, 30, False),
+        ("未来１，０３０天，采购预算￥5000", 5000, 30, True),
+        ("未来30天，采购预算￥5， 000元", 5, 30, False),
+        ("未来１， ０３０天，采购预算￥5000", 5000, 30, True),
+        ("未来30天，采购预算￥5。000元", 5, 30, False),
+        ("未来１。０３０天，采购预算￥5000", 5000, 30, True),
+        ("未来30天，采购预算￥5'000元", 5, 30, False),
+        ("未来30天，采购预算￥5_000元", 5, 30, False),
+        ("未来30天，采购预算￥5；000元", 5, 30, False),
+        ("未来30天，采购预算￥5，万元", 5, 30, False),
+        ("未来30天，采购预算￥5。万元", 5, 30, False),
+        ("采购预算￥1，300天", 1, 300, False),
+        ("采购预算￥5，030天", 5, 30, False),
+    ],
+)
+def test_split_numeric_runs_never_reach_preview(client, prefix, claimed, days, export_allowed):
+    query = prefix + "，高利润，按单位贡献利润"
+    _assert_partial_span_blocked(client, query, export_allowed, claimed, days)
+
+
+def _assert_partial_span_blocked(client, query, export_allowed, claimed, days=30):
+    headers = _login(client, "ops_demo")
+    fields = dict(GOAL, budget_limit=claimed, horizon_days=days)
+    for reply in (None, "", RuntimeError(), json.dumps(fields)):
         spy = Mock(spec=StubLLMAdapter)
         if isinstance(reply, Exception):
             spy.complete.side_effect = reply
@@ -592,10 +620,12 @@ def test_partial_numeric_spans_never_reach_preview(client, days, amount, export_
         service = build_procurement_v2_service_from_golden(None if reply is None else spy)
         client.app.state.container.procurement_v2_service = service
         with (
+            patch.object(type(service._port), "list_sku_facts") as facts,
             patch.object(PurchasePlans, "remember") as remember,
             patch.object(service, "_proposal", wraps=service._proposal) as proposal,
         ):
             response = _post(client, headers, query=query)
+        facts.assert_not_called()
         remember.assert_not_called()
         proposal.assert_not_called()
         assert spy.complete.call_count == int(export_allowed and reply is not None)
