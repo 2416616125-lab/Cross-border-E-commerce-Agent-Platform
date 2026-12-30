@@ -386,3 +386,30 @@ def test_invalid_numeric_evidence_cannot_be_skipped():
     for days in ("．5天", "－30天", "—３０天"):
         goal = parse_procurement_goal(QUERY.replace("三十天", days))
         assert goal.horizon_days is None and goal.clarification_needed and goal.budget_limit is None
+
+
+def test_unicode_numeric_separators_and_signs():
+    for space in "\t\u00a0\u1680\u2007\u202f\u205f\u3000\u200b\u200c\u200d\u2060\ufeff\u00ad":
+        query = QUERY.replace("十万元", f"￥{space}５０００")
+        goal = parse_procurement_goal(query)
+        assert goal.raw_request == query and goal.budget_limit == Money(500000, "CNY")
+        for sign in "-负‐‑‒–—―−﹣－":
+            for invalid in (
+                query.replace("￥", f"{sign}{space}￥"),
+                query.replace("三十天", f"{sign}{space}３０天"),
+            ):
+                goal = parse_procurement_goal(invalid)
+                assert goal.clarification_needed and goal.budget_limit is None, repr(invalid)
+
+
+def test_unconsumed_numeric_spans_revoke_agreement():
+    for residue in ("- +", "- ：", "负：", "ＣＮＹ：", "¥：", "＋　", "−\u2060＋"):
+        for query in (
+            QUERY.replace("十万元", f"5000元或{residue}￥5000"),
+            QUERY.replace("三十天", f"30天或{residue}30天"),
+        ):
+            goal = parse_procurement_goal(query)
+            assert goal.clarification_needed and goal.budget_limit is None, query
+    for residue in ("1 ", ". ", ", "):
+        goal = parse_procurement_goal(QUERY.replace("三十天", f"30天或1{residue}30天"))
+        assert goal.horizon_days is None and goal.budget_limit is None

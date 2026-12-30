@@ -157,12 +157,25 @@ _CLAUSE_BREAK = re.compile(
 )
 
 
-_NUMERIC_WIDTH = str.maketrans("０１２３４５６７８９．－￥＄", "0123456789.-¥$")
+_NUMERIC_WIDTH = str.maketrans(
+    {
+        **{
+            chr(ord(c) + 0xFEE0): c
+            for c in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.+"
+        },
+        **dict.fromkeys("‐‑‒–—―−﹣－", "-"),
+        "￥": "¥",
+        "＄": "$",
+    }
+)
 
 
 def _normalize_numeric_width(text: str) -> str:
     # Keep Chinese commas as clause boundaries and preserve the original request.
-    return text.translate(_NUMERIC_WIDTH)
+    return "".join(
+        " " if c not in "\r\n" and (c.isspace() or not c.isprintable()) else c
+        for c in text.translate(_NUMERIC_WIDTH)
+    )
 
 
 def _clauses(text: str) -> tuple[str, ...]:
@@ -223,7 +236,7 @@ _CHINESE = _DIGITS + "两十百千万点"
 _NUMBER = rf"(?:\d{{1,18}}(?:\.\d{{1,6}})?|[{_CHINESE}]{{1,18}})"
 # Capture malformed numeric runs intact so _NUMBER can reject the entire candidate.
 _NUMERIC_TOKEN = rf"(?<![\d.,])(?P<number>[.,]*\d[\d.,]*|[{_CHINESE}]+)(?![\d.,])"
-_NEGATIVE = r"[-−负—]"
+_NEGATIVE = r"[-负]"
 _DAYS = re.compile(
     rf"(?<!{_NEGATIVE})(?<![\d{_CHINESE}])(?P<neg>{_NEGATIVE}\s*)?"
     rf"{_NUMERIC_TOKEN}\s*(?:天|days?\b)",
@@ -233,7 +246,7 @@ _CURRENCY = r"(?:人民币|美元|美金|元|CNY|RMB|USD|¥|\$)"
 _FOREIGN = r"(?:欧元|英镑|港元|港币|新加坡元|新元|日元|台币|新台币|澳元|加元|韩元|泰铢|瑞郎|卢布)"
 _FOREIGN_CODE = r"(?:EUR|GBP|SGD|HKD|JPY|AUD|CAD|CHF|KRW|(?-i:[A-Z]{3}))"
 _PREFIX = rf"(?:{_CURRENCY}|{_FOREIGN}|{_FOREIGN_CODE})"
-_PREFIX_TAIL = re.compile(rf"(?:{_NEGATIVE}|{_PREFIX})[ \t]*\Z", re.I)
+_RESIDUE = re.compile(rf"[-负+\d.,]|{_PREFIX}", re.I)
 _AMOUNT = re.compile(
     rf"(?P<lead_neg>{_NEGATIVE}[ \t]*)?(?:(?P<prefix>{_PREFIX})[ \t]*)?"
     rf"(?P<neg>{_NEGATIVE}[ \t]*)?{_NUMERIC_TOKEN}"
@@ -303,11 +316,33 @@ def _number(token: str) -> Decimal | None:
     return Decimal(f"{whole}.{decimals}")
 
 
+def _span_authorized(match: re.Match[str], previous_end: int) -> bool:
+    # A search may restart inside a token. Check the entire unconsumed gap.
+    return not _RESIDUE.search(match.string, previous_end, match.start())
+
+
+def _day_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], int]]:
+    for clause in clauses:
+        previous_end = 0
+        for match in _DAYS.finditer(clause):
+            # A preceding labeled budget has its own independent authorization.
+            label = _LABEL.search(clause, previous_end, match.start())
+            if label:
+                for amount in _AMOUNT.finditer(clause, label.end(), match.start()):
+                    if amount["units"] or amount["prefix"] or amount["scale"]:
+                        previous_end = amount.end()
+            yield match, previous_end
+            previous_end = match.end()
+
+
 def _horizon(clauses: Sequence[str]) -> int | None:
     days = set()
-    matches = (match for clause in clauses for match in _DAYS.finditer(clause))
-    for match in matches:
-        if match["neg"] or not re.fullmatch(_NUMBER, match["number"]):
+    for match, previous_end in _day_candidates(clauses):
+        if (
+            not _span_authorized(match, previous_end)
+            or match["neg"]
+            or not re.fullmatch(_NUMBER, match["number"])
+        ):
             return None
         value = _number(match["number"])
         if value is None or not 0 < value <= 9999999 or value != int(value):
@@ -316,28 +351,15 @@ def _horizon(clauses: Sequence[str]) -> int | None:
     return _unique(days)
 
 
-def _amount_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], bool]]:
+def _amount_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], int]]:
     for clause in clauses:
         label = _LABEL.search(clause)
         if not label:
             continue
         previous_end = label.end()
         for match in _AMOUNT.finditer(clause, previous_end):
-            # Reject a suffix match that skipped part of a sign/currency sequence.
-            partial = _PREFIX_TAIL.search(clause, previous_end, match.start())
+            yield match, previous_end
             previous_end = match.end()
-            if partial:
-                yield match, True
-                continue
-            start = match.start("number")
-            if not match["prefix"] and not match["units"]:
-                # A scaled amount followed by a day unit is not a separate horizon.
-                scaled = match["scale"] or "万" in match["number"]
-                if not scaled and _DAYS.match(clause, start):
-                    continue
-                if _SALES.search(clause, label.end(), start):
-                    continue
-            yield match, bool(_UNSUPPORTED.match(clause, match.end()))
 
 
 def _budget_evidence(
@@ -347,9 +369,21 @@ def _budget_evidence(
     amounts: set[Decimal] = set()
     currencies: set[str] = set()
     missing = invalid = unsupported = False
-    for match, bad_suffix in _amount_candidates(clauses):
+    for match, previous_end in _amount_candidates(clauses):
+        if not _span_authorized(match, previous_end):
+            unsupported = True
+        clause = match.string
+        start = match.start("number")
         prefix = match["prefix"] or ""
-        if bad_suffix or (prefix and not re.fullmatch(_CURRENCY, prefix, re.I)):
+        if not prefix and not match["units"]:
+            scaled = match["scale"] or "万" in match["number"]
+            if not scaled and _DAYS.match(clause, start):
+                continue
+            if _SALES.search(clause, match.pos, start):
+                continue
+        if _UNSUPPORTED.match(clause, match.end()) or (
+            prefix and not re.fullmatch(_CURRENCY, prefix, re.I)
+        ):
             unsupported = True
         units = re.findall(_CURRENCY, prefix + match["units"], re.I)
         if not units and not explicit:

@@ -7,6 +7,7 @@ import pytest
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 
+from jun_commerce.application.purchase_plans import PurchasePlans
 from jun_commerce.domain.shared.control_plane import Role
 from jun_commerce.infrastructure.knowledge import InMemoryApiKeyRoleResolver
 from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
@@ -531,6 +532,11 @@ def test_verified_context_reaches_read_only_planning():
         ("30天", "0.5万元", 5000, "CNY", True),
         ("30天", "０．５万元", 5000, "CNY", True),
         ("30天", "¥5000", 5000, "CNY", True),
+        ("30天", "¥　5000", 5000, "CNY", True),
+        ("30天", "¥\u00a05000", 5000, "CNY", True),
+        ("30天", "￥５０００", 5000, "CNY", True),
+        ("30天", "：5000元", 5000, "CNY", True),
+        ("30天", "ＣＮＹ　5000", 5000, "CNY", True),
         ("30天", "￥5000", 5000, "CNY", True),
         ("30天", "$5000", 5000, "USD", True),
         ("30天", "＄５０００", 5000, "USD", True),
@@ -559,3 +565,44 @@ def test_numeric_grounding_read_only_across_fallbacks(days, amount, claimed, cur
             assert spy.complete.call_count == int(reply is not None)
             assert result.status == "needs_clarification" and not result.plans
             assert result.goal.clarification_needed and result.goal.budget_limit is None
+
+
+@pytest.mark.parametrize(
+    ("days", "amount", "export_allowed"),
+    [
+        ("30天", "－　￥５０００", True),
+        ("30天", "-\u00a0¥5000", True),
+        ("30天", "-\u200b¥5000", True),
+        ("30天", "负　￥5000", True),
+        ("30天", "－　＋　￥5000", False),
+        ("30天", "负：￥5000", False),
+        ("－　30天", "5000元", True),
+        ("- ：30天", "5000元", True),
+    ],
+)
+def test_partial_numeric_spans_never_reach_preview(client, days, amount, export_allowed):
+    headers = _login(client, "ops_demo")
+    query = f"未来{days}，采购预算{amount}，高利润，按单位贡献利润"
+    for reply in (None, "", RuntimeError(), json.dumps(dict(GOAL, budget_limit=5000))):
+        spy = Mock(spec=StubLLMAdapter)
+        if isinstance(reply, Exception):
+            spy.complete.side_effect = reply
+        else:
+            spy.complete.return_value.content = reply
+        service = build_procurement_v2_service_from_golden(None if reply is None else spy)
+        client.app.state.container.procurement_v2_service = service
+        with (
+            patch.object(PurchasePlans, "remember") as remember,
+            patch.object(service, "_proposal", wraps=service._proposal) as proposal,
+        ):
+            response = _post(client, headers, query=query)
+        remember.assert_not_called()
+        proposal.assert_not_called()
+        assert spy.complete.call_count == int(export_allowed and reply is not None)
+        if spy.complete.called:
+            assert "Extract JSON" in spy.complete.call_args.args[0][0].content
+        assert response.status_code == 200
+        result = response.json()
+        assert result["status"] == "needs_clarification" and not result["plans"]
+        assert result["goal"]["budget_limit"] is None and "preview_id" not in result
+        assert result["executed_orders"] == 0
