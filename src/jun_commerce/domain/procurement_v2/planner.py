@@ -157,8 +157,17 @@ _CLAUSE_BREAK = re.compile(
 )
 
 
+_NUMERIC_WIDTH = str.maketrans("０１２３４５６７８９．－￥＄", "0123456789.-¥$")
+
+
+def _normalize_numeric_width(text: str) -> str:
+    # Keep Chinese commas as clause boundaries and preserve the original request.
+    return text.translate(_NUMERIC_WIDTH)
+
+
 def _clauses(text: str) -> tuple[str, ...]:
-    return tuple(part.strip() for part in _CLAUSE_BREAK.split(text) if part.strip())
+    parts = _CLAUSE_BREAK.split(_normalize_numeric_width(text))
+    return tuple(part.strip() for part in parts if part.strip())
 
 
 def _has_residual_contact(text: str) -> bool:
@@ -214,17 +223,20 @@ _CHINESE = _DIGITS + "两十百千万点"
 _NUMBER = rf"(?:\d{{1,18}}(?:\.\d{{1,6}})?|[{_CHINESE}]{{1,18}})"
 # Capture malformed numeric runs intact so _NUMBER can reject the entire candidate.
 _NUMERIC_TOKEN = rf"(?<![\d.,])(?P<number>[.,]*\d[\d.,]*|[{_CHINESE}]+)(?![\d.,])"
+_NEGATIVE = r"[-−负—]"
 _DAYS = re.compile(
-    rf"(?<![-−负\d{_CHINESE}])(?P<neg>[-−负]\s*)?"
+    rf"(?<!{_NEGATIVE})(?<![\d{_CHINESE}])(?P<neg>{_NEGATIVE}\s*)?"
     rf"{_NUMERIC_TOKEN}\s*(?:天|days?\b)",
     re.I,
 )
 _CURRENCY = r"(?:人民币|美元|美金|元|CNY|RMB|USD|¥|\$)"
 _FOREIGN = r"(?:欧元|英镑|港元|港币|新加坡元|新元|日元|台币|新台币|澳元|加元|韩元|泰铢|瑞郎|卢布)"
 _FOREIGN_CODE = r"(?:EUR|GBP|SGD|HKD|JPY|AUD|CAD|CHF|KRW|(?-i:[A-Z]{3}))"
+_PREFIX = rf"(?:{_CURRENCY}|{_FOREIGN}|{_FOREIGN_CODE})"
+_PREFIX_TAIL = re.compile(rf"(?:{_NEGATIVE}|{_PREFIX})[ \t]*\Z", re.I)
 _AMOUNT = re.compile(
-    rf"(?:(?P<prefix>{_CURRENCY}|{_FOREIGN}|{_FOREIGN_CODE})[ \t]*)?"
-    rf"(?P<neg>[-−负][ \t]*)?{_NUMERIC_TOKEN}"
+    rf"(?P<lead_neg>{_NEGATIVE}[ \t]*)?(?:(?P<prefix>{_PREFIX})[ \t]*)?"
+    rf"(?P<neg>{_NEGATIVE}[ \t]*)?{_NUMERIC_TOKEN}"
     rf"(?:[ \t]*(?P<scale>万|千|k(?={_CURRENCY}|[^a-z]|$)))?(?P<units>(?:[ \t]*{_CURRENCY})*)",
     re.I,
 )
@@ -309,7 +321,14 @@ def _amount_candidates(clauses: Sequence[str]) -> Iterator[tuple[re.Match[str], 
         label = _LABEL.search(clause)
         if not label:
             continue
-        for match in _AMOUNT.finditer(clause, label.end()):
+        previous_end = label.end()
+        for match in _AMOUNT.finditer(clause, previous_end):
+            # Reject a suffix match that skipped part of a sign/currency sequence.
+            partial = _PREFIX_TAIL.search(clause, previous_end, match.start())
+            previous_end = match.end()
+            if partial:
+                yield match, True
+                continue
             start = match.start("number")
             if not match["prefix"] and not match["units"]:
                 # A scaled amount followed by a day unit is not a separate horizon.
@@ -340,7 +359,8 @@ def _budget_evidence(
         token = match["number"]
         scale = (match["scale"] or "").lower()
         if (
-            match["neg"]
+            match["lead_neg"]
+            or match["neg"]
             or not re.fullmatch(_NUMBER, token)
             or (scale and any(unit in token for unit in "万千"))
         ):

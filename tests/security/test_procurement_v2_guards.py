@@ -509,29 +509,53 @@ def test_verified_context_reaches_read_only_planning():
 
 
 @pytest.mark.parametrize(
-    ("days", "amount", "claimed"),
+    ("days", "amount", "claimed", "currency", "valid"),
     [
-        ("30", ".5", 50000),
-        ("30", "5.", 50000),
-        ("30", "1.2.3", 30000),
-        ("30", "1,5", 50000),
-        (".5", "10", 100000),
-        ("30", "0.5", 5000),
+        ("30天", ".5万元", 50000, "CNY", False),
+        ("30天", "．5万元", 50000, "CNY", False),
+        ("30天", "5.万元", 50000, "CNY", False),
+        ("30天", "5．万元", 50000, "CNY", False),
+        ("30天", "1.2.3万元", 30000, "CNY", False),
+        ("30天", "1,5万元", 50000, "CNY", False),
+        ("30天", "-¥5000", 5000, "CNY", False),
+        ("30天", "－￥5000", 5000, "CNY", False),
+        ("30天", "-$5000", 5000, "USD", False),
+        ("30天", "负¥5000", 5000, "CNY", False),
+        ("30天", "¥-5000", 5000, "CNY", False),
+        ("30天", "-CNY 5000", 5000, "CNY", False),
+        (".5天", "10万元", 100000, "CNY", False),
+        ("．5天", "10万元", 100000, "CNY", False),
+        ("－30天", "10万元", 100000, "CNY", False),
+        ("30天.7天", "10万元", 100000, "CNY", False),
+        ("30天.30天", "10万元", 100000, "CNY", True),
+        ("30天", "0.5万元", 5000, "CNY", True),
+        ("30天", "０．５万元", 5000, "CNY", True),
+        ("30天", "¥5000", 5000, "CNY", True),
+        ("30天", "￥5000", 5000, "CNY", True),
+        ("30天", "$5000", 5000, "USD", True),
+        ("30天", "＄５０００", 5000, "USD", True),
     ],
 )
-def test_numeric_grounding_read_only_across_fallbacks(days, amount, claimed):
-    query = f"未来{days}天 预算{amount}万元 高利润 单位贡献利润"
-    fields = dict(GOAL, horizon_days=5 if days == ".5" else 30, budget_limit=claimed)
-    for reply in (None, "[]", json.dumps(fields)):
-        spy = StubLLMAdapter(default_response=reply or "")
+def test_numeric_grounding_read_only_across_fallbacks(days, amount, claimed, currency, valid):
+    query = f"未来{days} 预算{amount} 高利润 单位贡献利润"
+    horizon = 5 if days in (".5天", "．5天") else 30
+    fields = dict(GOAL, horizon_days=horizon, budget_limit=claimed, budget_currency=currency)
+    for reply in (None, "", "[]", RuntimeError(), json.dumps(fields)):
+        spy = Mock(spec=StubLLMAdapter)
+        if isinstance(reply, Exception):
+            spy.complete.side_effect = reply
+        else:
+            spy.complete.return_value.content = reply
         service = build_procurement_v2_service_from_golden(None if reply is None else spy)
         result = service.plan(query)
         assert result.executed_orders == 0
-        if amount == "0.5":
-            assert result.status == "planned"
-            assert result.goal.budget_limit.cents == 500000
-            assert result.goal.budget_limit.currency == "CNY"
+        assert result.goal.raw_request == query
+        if valid:
+            assert not result.goal.clarification_needed
+            assert result.goal.budget_limit.cents == claimed * 100
+            assert result.goal.budget_limit.currency == currency
+            assert result.status == ("planned" if currency == "CNY" else "infeasible")
         else:
-            assert len(spy.calls) == int(reply is not None)
+            assert spy.complete.call_count == int(reply is not None)
             assert result.status == "needs_clarification" and not result.plans
             assert result.goal.clarification_needed and result.goal.budget_limit is None

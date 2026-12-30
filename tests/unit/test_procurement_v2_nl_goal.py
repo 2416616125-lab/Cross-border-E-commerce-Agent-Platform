@@ -345,3 +345,44 @@ def test_complete_numeric_tokens_required_for_goal():
         ):
             goal = parse_procurement_goal(query)
             assert goal.clarification_needed and goal.budget_limit is None, query
+
+
+def test_numeric_width_preserves_request_and_currency():
+    for token, currency in (
+        ("¥5000", "CNY"),
+        ("￥5000", "CNY"),
+        ("０．５万元", "CNY"),
+        ("$5000", "USD"),
+        ("＄５０００", "USD"),
+    ):
+        query = QUERY.replace("三十天", "３０天").replace("十万元", token)
+        fields = dict(FIELDS, budget_limit=5000, budget_currency=currency)
+        spy = StubLLMAdapter(default_response=json.dumps(fields))
+        goal = parse_procurement_goal(query, llm=spy)
+        assert len(spy.calls) == 1 and query in spy.calls[0].messages[0].content
+        assert goal == parse_procurement_goal(query)
+        assert goal.raw_request == query and goal.horizon_days == 30
+        assert goal.budget_limit == Money(500000, currency) and not goal.clarification_needed
+
+
+def test_invalid_numeric_evidence_cannot_be_skipped():
+    for token in (
+        "．5万元",
+        "5．万元",
+        "-¥5000",
+        "－￥5000",
+        "-$5000",
+        "负¥5000",
+        "¥-5000",
+        "-CNY 5000",
+        "—￥5000",
+        "CNY − 5000",
+        "- ¥ CNY 5000",
+        "－ ＄ ＄５０００",
+    ):
+        for amount in (token, f"5000元或{token}"):
+            goal = parse_procurement_goal(QUERY.replace("十万元", amount))
+            assert goal.clarification_needed and goal.budget_limit is None, amount
+    for days in ("．5天", "－30天", "—３０天"):
+        goal = parse_procurement_goal(QUERY.replace("三十天", days))
+        assert goal.horizon_days is None and goal.clarification_needed and goal.budget_limit is None
