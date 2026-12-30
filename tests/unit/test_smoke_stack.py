@@ -241,6 +241,7 @@ REQUIRED_POSTGRES_FILES = (
     "migrations/002_accounts_persistence.sql",
     "migrations/003_unified_persistence.sql",
     "migrations/004_account_session_audiences.sql",
+    "migrations/005_knowledge_hnsw_index.sql",
     "migrations/006_runtime_config.sql",
     "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
 )
@@ -593,3 +594,11 @@ def test_unified_tables_are_probed(smoke):
         "research_history",
         "runtime_config",
     } <= smoke.TABLES
+
+
+def test_all_migrations_registered_in_bootstrap_and_docker_context(context: ModuleType) -> None:
+    from jun_commerce.infrastructure.repositories.accounts_postgres import SCHEMA_MIGRATIONS
+
+    sql_files = tuple(sorted(path.name for path in (ROOT / "migrations").glob("*.sql")))
+    assert sql_files == SCHEMA_MIGRATIONS
+    assert {Path("migrations") / name for name in sql_files} <= context.REQUIRED
