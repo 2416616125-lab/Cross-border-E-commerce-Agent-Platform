@@ -1,6 +1,7 @@
 """Authenticated workbench projections and workflow commands."""
 
 import os
+import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -232,7 +233,15 @@ class SearchPolicy(StoreQuery):
     note: s.Text
 
 
-def _available_rules(c: AppContainer) -> dict[str, Row]:
+def _shop_region(shop: Shop) -> str | None:
+    prefix = re.split(r"[-_]", shop.store_id.strip().upper(), maxsplit=1)[0]
+    if prefix in {"US", "UK", "DE", "JP", "CA", "EU", "CN"}:
+        return prefix
+    regions = {"USD": "US", "GBP": "UK", "JPY": "JP", "CAD": "CA", "EUR": "EU", "CNY": "CN"}
+    return regions.get(shop.currency.strip().upper())
+
+
+def _available_rules(c: AppContainer, shop: Shop) -> dict[str, Row]:
     svc = getattr(c, "service_compliance_service", None)
     settings = getattr(c, "settings", None)
     if svc is None or settings is None:
@@ -247,9 +256,12 @@ def _available_rules(c: AppContainer) -> dict[str, Row]:
                 source=r.source,
                 section=r.section,
             )
-            for r in session.list_rules()
-            if filter_applicable_rules(
-                (r,), as_of=day, actor_role=Role.CS_AGENT, region=r.region, category=r.category
+            for r in filter_applicable_rules(
+                session.list_rules(),
+                as_of=day,
+                actor_role=Role.CS_AGENT,
+                region=_shop_region(shop),
+                category=c.category or None,
             )[0]
         }
 
@@ -278,7 +290,7 @@ def _effective(c: AppContainer, db: OperationsStore, shop: Shop) -> tuple[Shop, 
             incompatible_attributes_by_sku=attributes,
         )
         shop = replace(shop, ads=data)
-    available = _available_rules(c)
+    available = _available_rules(c, shop)
     linked = latest.get("linked_rule_ids", [])
     active = [key for key in linked if key in available]
     return shop, dict(
@@ -976,7 +988,7 @@ def bind_operations(
         ):
             if len(terms) != len(set(terms)):
                 raise ValueError("duplicate policy entry")
-        if not set(body.linked_rule_ids) <= _available_rules(current()).keys():
+        if not set(body.linked_rule_ids) <= _available_rules(current(), shop).keys():
             raise ValueError("ineligible knowledge rule")
         db = database()
         db.append(

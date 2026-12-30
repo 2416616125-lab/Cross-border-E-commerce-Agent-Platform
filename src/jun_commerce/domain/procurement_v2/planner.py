@@ -150,7 +150,11 @@ _NEGATION = (
     r"(?:不要|别|不|非|无需|不用|排除|拒绝|勿|\b(?:not|no|don't|do\s+not|without|exclude|avoid)\b)"
 )
 _NEGATED = re.compile(_NEGATION, re.I)
-_CLAUSE_BREAK = re.compile(r"[\n，。;；!！]|(?<=[?？])|(?<!\d),|,(?!\d)|(?<!approx)\.(?!\d)", re.I)
+_CLAUSE_BREAK = re.compile(
+    r"[\n，。;；!！]|(?<=[?？])|(?:(?<=天)|(?<=(?<![a-z])days))\.(?=\d)"
+    r"|(?<![\d.,])(?<!approx)[.,](?![\d.,])",
+    re.I,
+)
 
 
 def _clauses(text: str) -> tuple[str, ...]:
@@ -208,9 +212,11 @@ _DIGITS = "零一二三四五六七八九"
 _UNITS = {"十": 10, "百": 100, "千": 1000}
 _CHINESE = _DIGITS + "两十百千万点"
 _NUMBER = rf"(?:\d{{1,18}}(?:\.\d{{1,6}})?|[{_CHINESE}]{{1,18}})"
+# Capture malformed numeric runs intact so _NUMBER can reject the entire candidate.
+_NUMERIC_TOKEN = rf"(?<![\d.,])(?P<number>[.,]*\d[\d.,]*|[{_CHINESE}]+)(?![\d.,])"
 _DAYS = re.compile(
-    rf"(?<![-−负\d{_CHINESE}])(?<!\d\.)(?P<neg>[-−负]\s*)?"
-    rf"(?P<number>\d+(?:\.\d+)?|[{_CHINESE}]+)\s*(?:天|days?\b)",
+    rf"(?<![-−负\d{_CHINESE}])(?P<neg>[-−负]\s*)?"
+    rf"{_NUMERIC_TOKEN}\s*(?:天|days?\b)",
     re.I,
 )
 _CURRENCY = r"(?:人民币|美元|美金|元|CNY|RMB|USD|¥|\$)"
@@ -218,7 +224,7 @@ _FOREIGN = r"(?:欧元|英镑|港元|港币|新加坡元|新元|日元|台币|�
 _FOREIGN_CODE = r"(?:EUR|GBP|SGD|HKD|JPY|AUD|CAD|CHF|KRW|(?-i:[A-Z]{3}))"
 _AMOUNT = re.compile(
     rf"(?:(?P<prefix>{_CURRENCY}|{_FOREIGN}|{_FOREIGN_CODE})[ \t]*)?"
-    rf"(?P<neg>[-−负][ \t]*)?(?P<number>\d+(?:[.,]\d+)?|[{_CHINESE}]+)"
+    rf"(?P<neg>[-−负][ \t]*)?{_NUMERIC_TOKEN}"
     rf"(?:[ \t]*(?P<scale>万|千|k(?={_CURRENCY}|[^a-z]|$)))?(?P<units>(?:[ \t]*{_CURRENCY})*)",
     re.I,
 )

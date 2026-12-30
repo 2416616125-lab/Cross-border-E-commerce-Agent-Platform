@@ -314,3 +314,34 @@ def test_clause_negation_scope():
         spy = StubLLMAdapter(responses=[json.dumps(FIELDS)])
         goal = parse_procurement_goal(base + phrase, llm=spy)
         assert len(spy.calls) == 1 and goal.budget_limit == Money(10000000, "CNY")
+
+
+def test_period_after_horizon_preserves_numeric_tokens():
+    suffix = " 采购预算100000元 高利润 单位贡献利润"
+    for first in ("30天", "30 days"):
+        goal = parse_procurement_goal(first + ".30天" + suffix)
+        assert goal.horizon_days == 30 and not goal.clarification_needed
+        conflict = parse_procurement_goal(first + ".7天" + suffix)
+        assert conflict.horizon_days is None and conflict.clarification_needed
+        malformed = parse_procurement_goal(first + ".30天" + suffix.replace("100000元", ".5万元"))
+        assert malformed.clarification_needed and malformed.budget_limit is None
+
+
+def test_complete_numeric_tokens_required_for_goal():
+    for token, amount in (("0.5万元", 5000), ("10.5万元", 105000), ("100000 CNY", 100000)):
+        query = f"未来30天，采购预算{token}，高利润，按单位贡献利润"
+        spy = StubLLMAdapter(default_response=json.dumps(dict(FIELDS, budget_limit=amount)))
+        goal = parse_procurement_goal(query, llm=spy)
+        assert len(spy.calls) == 1 and goal == parse_procurement_goal(query)
+        assert goal.horizon_days == 30 and goal.budget_limit == Money(amount * 100, "CNY")
+        assert not goal.clarification_needed
+
+    for token in (".5", "5.", "1.2.3", "1,5"):
+        for query in (
+            QUERY.replace("十万元", token + "万元"),
+            QUERY.replace("三十天", token + "天"),
+            QUERY + f"，预算{token}万元",
+            QUERY + f"，或{token}天",
+        ):
+            goal = parse_procurement_goal(query)
+            assert goal.clarification_needed and goal.budget_limit is None, query

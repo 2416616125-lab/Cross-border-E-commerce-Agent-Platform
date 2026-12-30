@@ -240,7 +240,9 @@ def test_model_replacement_and_offline_fallback(provider):
     assert isinstance(c.llm, StubLLMAdapter)
     assert c.profit_service.llm is c.supply_chain_service.llm is None
     assert all(case.service.llm is None for case in c.supply_cases.values())
-    assert c.product_research_service.llm is c.procurement_v2_service._llm is c.llm
+    assert c.product_research_service.llm is None
+    assert c.procurement_v2_service._llm is c.llm
+    assert c.service_compliance_service.llm is c.llm
     assert c.service_compliance_service.query_rewriter.llm is c.llm
 
 
@@ -262,7 +264,7 @@ def test_http_provider_rebuilt_for_each_setting(field, value):
     provider = service.market_data
     assert provider is not previous.market_data
     assert getattr(provider, field.removeprefix("scraper_")) == value
-    assert service.llm is c.llm
+    assert service.llm is None
     assert service.target == Decimal("0.32")
     assert service.cache is not previous.cache and service.cache.ttl_seconds == 39600
 

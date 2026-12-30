@@ -506,3 +506,32 @@ def test_verified_context_reaches_read_only_planning():
             assert result.goal.budget_limit.cents == 10000000
             assert result.status == "planned" and result.plans
             assert result.executed_orders == 0
+
+
+@pytest.mark.parametrize(
+    ("days", "amount", "claimed"),
+    [
+        ("30", ".5", 50000),
+        ("30", "5.", 50000),
+        ("30", "1.2.3", 30000),
+        ("30", "1,5", 50000),
+        (".5", "10", 100000),
+        ("30", "0.5", 5000),
+    ],
+)
+def test_numeric_grounding_read_only_across_fallbacks(days, amount, claimed):
+    query = f"未来{days}天 预算{amount}万元 高利润 单位贡献利润"
+    fields = dict(GOAL, horizon_days=5 if days == ".5" else 30, budget_limit=claimed)
+    for reply in (None, "[]", json.dumps(fields)):
+        spy = StubLLMAdapter(default_response=reply or "")
+        service = build_procurement_v2_service_from_golden(None if reply is None else spy)
+        result = service.plan(query)
+        assert result.executed_orders == 0
+        if amount == "0.5":
+            assert result.status == "planned"
+            assert result.goal.budget_limit.cents == 500000
+            assert result.goal.budget_limit.currency == "CNY"
+        else:
+            assert len(spy.calls) == int(reply is not None)
+            assert result.status == "needs_clarification" and not result.plans
+            assert result.goal.clarification_needed and result.goal.budget_limit is None

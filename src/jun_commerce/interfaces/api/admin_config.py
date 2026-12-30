@@ -146,12 +146,12 @@ def _prepare_runtime_bundle(container: AppContainer, values: Mapping[str, Any]) 
     if settings.research_data_mode == "http" and (scraper_changed or llm_changed):
         research = build_research_service(
             _research_settings(settings),
-            llm,
+            service_llm,
             fx_resolver=container.product_research_service.fx_resolver,
         )
     else:
         research = copy(container.product_research_service)
-        research.llm = llm
+        research.llm = service_llm
         research.target = settings.default_target_profit_margin
         research.cache = ResearchTTLCache(ttl_seconds=settings.cache_ttl_hours * 3600)
     vars(research)["target_profit_margin"] = research.target

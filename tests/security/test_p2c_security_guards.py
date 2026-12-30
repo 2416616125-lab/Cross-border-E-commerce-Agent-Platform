@@ -380,7 +380,8 @@ def test_runtime_save_failure_and_switch_to_stub(client):
     assert isinstance(c.llm, StubLLMAdapter)
     assert c.profit_service.llm is c.supply_chain_service.llm is None
     assert all(case.service.llm is None for case in c.supply_cases.values())
-    assert c.product_research_service.llm is c.procurement_v2_service._llm is c.llm
+    assert c.product_research_service.llm is None
+    assert c.procurement_v2_service._llm is c.llm
     assert (
         c.service_compliance_service.llm is c.service_compliance_service.query_rewriter.llm is c.llm
     )
@@ -498,3 +499,72 @@ def test_inventory_publications_cannot_restore_retired_model():
             clock.today.assert_called()
         assert api.post(base + "/erp/reload", headers=login(api, "maintainer")).is_success
         check_plan()
+
+
+def test_policy_checks_shop_and_catalog_scope(client):
+    rules = "/api/v1/service/knowledge/rules/"
+    base = client.post(rules + "get", headers=ADMIN, json={"rule_id": "returns"}).json()
+    assert (base["status"], base["region"], base["category"]) == ("published", "US", "electronics")
+    for key, region, category in (
+        ("jp-only", "JP", "ALL"),
+        ("global-rule", "ALL", "ALL"),
+        ("us-apparel", "US", "apparel"),
+    ):
+        rule = dict(base, rule_id=key, region=region, category=category)
+        assert client.post(rules + "upsert", headers=ADMIN, json=rule).status_code == 200
+
+    ads = login(client, "ads_demo")
+    scope = dict(store_id="US-DEMO")
+    policy = OPS + "search-policy/"
+    current = client.post(policy + "get", headers=ads, json=scope).json()
+    eligible = {r["rule_id"] for r in current["available_knowledge_rules"]}
+    assert {"returns", "global-rule"} <= eligible
+    assert eligible.isdisjoint({"jp-only", "us-apparel"})
+    body = dict(
+        **scope,
+        version=0,
+        brand_terms=["white"],
+        trademarks=["jun"],
+        prohibited_phrases=["shirt"],
+        source="manual",
+        policy_version="v1",
+        note="reviewed",
+    )
+    for key in ("jp-only", "us-apparel"):
+        rejected = client.post(
+            policy + "upsert", headers=ads, json=dict(body, linked_rule_ids=[key])
+        )
+        assert rejected.status_code == 422
+    saved = client.post(
+        policy + "upsert", headers=ads, json=dict(body, linked_rule_ids=["global-rule"])
+    )
+    assert saved.status_code == 200
+    assert [r["rule_id"] for r in saved.json()["active_linked_rules"]] == ["global-rule"]
+
+
+def test_shop_region_precedence_and_unknown():
+    shop = operations.read_stores()[1][0]
+    for store_id, currency, expected in (
+        (" de_demo ", "EUR", "DE"),
+        ("unknown", " cad ", "CA"),
+        ("unknown", "XYZ", None),
+    ):
+        assert (
+            operations._shop_region(replace(shop, store_id=store_id, currency=currency)) == expected
+        )
+
+
+def test_unimplemented_provider_does_not_report_research_calls(client):
+    admin = login(client, "admin")
+    initial = client.get(CONFIG, headers=admin).json()
+    payload = {k: initial[k] for k in ALLOWED_RUNTIME_CONFIG_FIELDS}
+    payload["llm_provider"] = "anthropic"
+    assert client.put(CONFIG, headers=admin, json=payload).status_code == 200
+    response = client.post(
+        "/api/v1/product-research/chat",
+        headers=login(client, "ops_demo"),
+        json=dict(query="什么是 FBA？", use_llm=True),
+    )
+    assert response.status_code == 200
+    assert response.json()["llm_provider"] is None
+    assert response.json()["llm_attempts"] == 0
