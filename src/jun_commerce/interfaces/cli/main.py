@@ -25,7 +25,9 @@ from jun_commerce.interfaces.api.deps import (
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient, golden_service_key
 
 app = typer.Typer(
-    name="jun-commerce", help="跨境电商 Agent 平台统一 CLI", pretty_exceptions_show_locals=False
+    name="jun-commerce",
+    help="粤衡跨境电商智荟工作台统一 CLI",
+    pretty_exceptions_show_locals=False,
 )
 console = Console(markup=False, highlight=False)
 Option = Annotated[str | None, typer.Option()]

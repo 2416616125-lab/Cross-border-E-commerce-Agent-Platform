@@ -25,7 +25,10 @@ def svg_uri(svg: str) -> str:
     return "data:image/svg+xml;base64," + b64encode(svg.encode()).decode("ascii")
 
 
-_BRAND = f'<div class="jc-brand"><img src="{svg_uri(_MARK)}" alt=""><span>Jun Commerce</span></div>'
+_BRAND = (
+    f'<div class="jc-brand"><img src="{svg_uri(_MARK)}" alt="">'
+    "<span>粤衡跨境电商智荟工作台</span></div>"
+)
 # Decorative paths follow the artwork, with no external assets on the sign-in page.
 _NETWORK = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900"
     preserveAspectRatio="none" fill="none">
@@ -251,8 +254,8 @@ def apply_theme() -> None:
 def login_cover() -> None:
     st.html(
         f'<div class="jc-cover"><img class="jc-network" src="{svg_uri(_NETWORK)}" alt="">'
-        f"{_BRAND}<p>跨境电商运营工作台</p></div>"
-        '<div class="jc-footer"><span>Jun Commerce　·　选品调研</span>　'
+        f"{_BRAND}<p>多站点全链路经营决策与智能协同平台</p></div>"
+        '<div class="jc-footer"><span>粤衡跨境电商智荟工作台　·　选品调研</span>　'
         f"<span>{module_label(SUPPLY)}</span>　<span>{PROFIT}</span>　<span>{ADS}</span>　"
         f"<span>{SERVICE}</span></div>"
     )

@@ -1,4 +1,4 @@
-/* Jun Commerce · Ant Design Pro. Component keys scope the native widget overrides. */
+/* 粤衡跨境电商智荟工作台 · Ant Design Pro. Component keys scope the native widget overrides. */
 :root {
   --jc-success: #15803d;
   --jc-success-bg: #ecfdf3;
@@ -151,9 +151,9 @@
 .stApp [data-testid=stChatMessage] { background: #fff; border-radius: 9px; padding: 18px; }
 
 /* Sign-in */
-.jc-brand { display: flex; align-items: center; gap: 9px; font: 800 20px/1.15 var(--jc-ui);
-  color: var(--jc-ink); letter-spacing: -.8px; white-space: nowrap; }
-.jc-brand img { width: 27px; height: 27px; }
+.jc-brand { display: flex; align-items: center; gap: 8px; font: 750 17px/1.2 var(--jc-ui);
+  color: var(--jc-ink); letter-spacing: 0; white-space: nowrap; }
+.jc-brand img { width: 25px; height: 25px; flex: none; }
 .stApp:has(.jc-cover) {
   background: radial-gradient(ellipse at 11% 69%, #eaf3ff 0, transparent 40%),
               radial-gradient(ellipse at 89% 27%, #eef2ff 0, transparent 43%), #f7f9fc;
@@ -165,8 +165,8 @@
 .stApp:has(.jc-cover) .stMainBlockContainer > [data-testid=stVerticalBlock] { gap: 0; }
 .stApp:has(.jc-cover) [data-testid=stAlert] { margin: 0 0 16px; }
 .jc-network { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
-.jc-cover .jc-brand { justify-content: center; font-size: 35px; gap: 11px; letter-spacing: -1.4px; }
-.jc-cover .jc-brand img { width: 44px; height: 44px; }
+.jc-cover .jc-brand { justify-content: center; font-size: 26px; gap: 10px; letter-spacing: .5px; }
+.jc-cover .jc-brand img { width: 34px; height: 34px; }
 .stApp .jc-cover p { text-align: center; color: #697586; font-size: 15px; margin: 16px 0 0; letter-spacing: 2px; }
 .stApp:has(.jc-cover) h1 { margin: 46px auto 23px; padding: 0 2px 10px; font-size: 16px;
   line-height: 24px; border-bottom: 2px solid var(--jc-blue); width: fit-content; color: var(--jc-blue); }
@@ -368,10 +368,10 @@
 @media (max-width: 770px) {
   :root { --jc-nav: 242px; }
   .stApp .st-key-jc_top { padding: 0 12px 0 52px; gap: 3px; }
-  .jc-brand { font-size: 18px; gap: 6px; }
-  .jc-brand img { width: 24px; height: 24px; }
-  .jc-cover .jc-brand { font-size: 29px; }
-  .jc-cover .jc-brand img { width: 38px; height: 38px; }
+  .jc-brand { font-size: 15px; gap: 6px; }
+  .jc-brand img { width: 22px; height: 22px; }
+  .jc-cover .jc-brand { font-size: 21px; }
+  .jc-cover .jc-brand img { width: 30px; height: 30px; }
   .jc-network { opacity: .65; }
   .jc-footer { font-size: 11px; line-height: 2; }
   .stApp .st-key-jc_top :is(.jc-scope,.jc-profile strong), .stApp .st-key-jc_top .stElementContainer:has(.jc-scope) { display: none; }
@@ -839,8 +839,10 @@
   .stApp .st-key-jc_quick { grid-template-columns: repeat(3,minmax(0,1fr)); }
 }
 @media (max-width: 355px) {
-  .stApp .st-key-jc_top .jc-brand { font-size: 16px; }
-  .stApp .st-key-jc_top .jc-brand img { width: 21px; }
+  .stApp .st-key-jc_top .jc-brand { font-size: 13px; }
+  .stApp .st-key-jc_top .jc-brand img { width: 19px; height: 19px; }
+  .jc-cover .jc-brand { font-size: 18px; }
+  .jc-cover .jc-brand img { width: 26px; height: 26px; }
   .stApp .st-key-jc_top { padding-right: 6px; }
   .stApp .st-key-jc_actions button strong ~ strong { font-size: 12px; }
   .stApp .st-key-jc_actions button strong ~ strong::before { display: none; }

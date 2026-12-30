@@ -891,7 +891,10 @@ def create_app(
             )
 
     api = FastAPI(
-        dependencies=[Depends(authorize)], swagger_ui_oauth2_redirect_url=None, lifespan=lifespan
+        title="粤衡跨境电商智荟工作台",
+        dependencies=[Depends(authorize)],
+        swagger_ui_oauth2_redirect_url=None,
+        lifespan=lifespan,
     )
     api.state.container = c
     bind_purchase_plans(api, lambda: purchases)

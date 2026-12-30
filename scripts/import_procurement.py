@@ -1,4 +1,4 @@
-"""Import read-only procurement data into a local Jun Commerce workbench."""
+"""Import read-only procurement data into a local 粤衡跨境电商智荟工作台 workbench."""
 
 import argparse
 import json
