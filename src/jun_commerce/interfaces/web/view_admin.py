@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import streamlit as st
 
+from jun_commerce.config import RESEARCH_MAX_PAID_REQUESTS_CEILING
 from jun_commerce.interfaces.web.api_client import WorkbenchApiClient
 from jun_commerce.interfaces.web.labels import option
 from jun_commerce.interfaces.web.presentation import (
@@ -291,15 +292,22 @@ def _runtime_config(client: WorkbenchApiClient) -> None:
     )
     providers = ["stub", "deepseek", "openai", "anthropic", "local_sft"]
     levels = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+    current_timeout = float(cfg["scraper_timeout_seconds"])
+    min_timeout = min(0.1, current_timeout) if current_timeout > 0 else 0.1
     with st.form("runtime_" + str(cfg["version"]), enter_to_submit=False):
         a, b = st.columns(2)
         margin = a.text_input("目标利润率（0 到 1）", str(cfg["default_target_profit_margin"]))
         fields: dict[str, object] = dict(
-            default_marketplace=a.text_input("默认站点", cfg["default_marketplace"]),
-            default_currency=a.text_input("默认币种", cfg["default_currency"]),
+            default_marketplace=a.text_input("默认站点", cfg["default_marketplace"])
+            .strip()
+            .upper(),
+            default_currency=a.text_input("默认币种", cfg["default_currency"]).strip().upper(),
             cache_ttl_hours=a.number_input("缓存时长（小时）", 1, 720, cfg["cache_ttl_hours"]),
             research_max_paid_requests=a.number_input(
-                "调研付费请求上限", 0, 12, cfg.get("research_max_paid_requests", 4)
+                "调研付费请求上限",
+                0,
+                RESEARCH_MAX_PAID_REQUESTS_CEILING,
+                cfg.get("research_max_paid_requests", 4),
             ),
             log_level=a.selectbox("日志级别", levels, index=levels.index(cfg["log_level"])),
             scraper_delay_seconds=b.number_input(
@@ -307,18 +315,18 @@ def _runtime_config(client: WorkbenchApiClient) -> None:
             ),
             scraper_max_retries=b.number_input("最大重试次数", 0, 10, cfg["scraper_max_retries"]),
             scraper_timeout_seconds=b.number_input(
-                "抓取超时（秒）", 0.0, 120.0, float(cfg["scraper_timeout_seconds"])
+                "抓取超时（秒）", min_timeout, 120.0, max(min_timeout, current_timeout)
             ),
             llm_provider=b.selectbox(
                 "模型提供方", providers, index=providers.index(cfg["llm_provider"])
             ),
-            deepseek_model=b.text_input("DeepSeek 模型", cfg["deepseek_model"]),
+            deepseek_model=b.text_input("DeepSeek 模型", cfg["deepseek_model"]).strip(),
             openai_model=b.text_input("OpenAI 模型", cfg["openai_model"] or "").strip() or None,
         )
         submit = st.form_submit_button("保存运行配置")
     if submit:
         try:
-            value = Decimal(margin)
+            value = Decimal(margin.strip())
             if not value.is_finite() or not 0 <= value <= 1:
                 raise InvalidOperation
             client.admin_update_runtime_config(

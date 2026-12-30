@@ -125,10 +125,10 @@ def search_policy_panel(
             client.operations_search_policy_upsert(
                 store_id=store_id,
                 version=policy["version"],
-                source=source,
-                policy_version=version,
+                source=source.strip(),
+                policy_version=version.strip(),
                 linked_rule_ids=linked,
-                note=note,
+                note=note.strip(),
                 incompatible_attributes_by_sku=attributes,
                 **fields,
             )

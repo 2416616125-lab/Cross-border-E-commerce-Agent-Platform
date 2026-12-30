@@ -232,10 +232,32 @@ def test_admin_panel_submits_on_demand(client):
             accounts.assert_not_called()
         read.assert_called_once_with()
     assert any("不接收、不入库、不回显" in c.value for c in page.caption)
+    timeout_input = next(n for n in page.number_input if n.label == "抓取超时（秒）")
+    assert timeout_input.min == 0.1
     next(n for n in page.number_input if n.label == "调研付费请求上限").set_value(2)
+    next(t for t in page.text_input if t.label == "默认站点").set_value(" uk ")
+    next(t for t in page.text_input if t.label == "默认币种").set_value(" gbp ")
+    next(t for t in page.text_input if t.label == "目标利润率（0 到 1）").set_value(" 0.30 ")
     next(b for b in page.form_submit_button if b.label == "保存运行配置").click().run()
     assert not page.exception and not page.error and page.success
-    assert client.admin_get_runtime_config()["research_max_paid_requests"] == 2
+    saved = client.admin_get_runtime_config()
+    assert saved["research_max_paid_requests"] == 2
+    assert saved["default_marketplace"] == "UK"
+    assert saved["default_currency"] == "GBP"
+    assert saved["default_target_profit_margin"] == "0.30"
+    # Existing valid sub-0.1s timeouts are preserved when saving unrelated fields.
+    payload = {k: saved[k] for k in ALLOWED_RUNTIME_CONFIG_FIELDS}
+    client.admin_update_runtime_config(
+        **(payload | {"scraper_timeout_seconds": 0.05}), expected_version=saved["version"]
+    )
+    page2 = render(client, "账号管理")
+    switch(page2, "admin_view", "系统运行配置")
+    next(t for t in page2.text_input if t.label == "默认站点").set_value("DE")
+    next(b for b in page2.form_submit_button if b.label == "保存运行配置").click().run()
+    assert not page2.exception and not page2.error and page2.success
+    preserved = client.admin_get_runtime_config()
+    assert preserved["default_marketplace"] == "DE"
+    assert preserved["scraper_timeout_seconds"] == 0.05
     switch(page, "admin_view", "账号与权限")
     assert not page.form_submit_button
 
