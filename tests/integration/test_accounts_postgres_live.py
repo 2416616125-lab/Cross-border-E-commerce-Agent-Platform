@@ -71,7 +71,7 @@ def test_parallel_bootstrap_restart_replay_and_reset():
         left.authenticate_token(token)
     assert service().login("buyer_demo", "new-password2")[1].is_active
     with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-        assert db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (5,)
+        assert db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (6,)
         assert db.execute(
             "SELECT 1 FROM schema_migrations WHERE filename='003_unified_persistence.sql'"
         ).fetchone() == (1,)
@@ -79,7 +79,14 @@ def test_parallel_bootstrap_restart_replay_and_reset():
             "SELECT 1 FROM schema_migrations WHERE filename='004_account_session_audiences.sql'"
         ).fetchone() == (1,)
         assert db.execute(
+            "SELECT 1 FROM schema_migrations WHERE filename='005_knowledge_hnsw_index.sql'"
+        ).fetchone() == (1,)
+        assert db.execute(
             "SELECT 1 FROM schema_migrations WHERE filename='006_runtime_config.sql'"
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT 1 FROM pg_indexes WHERE schemaname=current_schema() "
+            "AND indexname='rules_embedding_hnsw'"
         ).fetchone() == (1,)
         assert {
             "procurement_stock",

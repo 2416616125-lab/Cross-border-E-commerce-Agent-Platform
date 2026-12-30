@@ -315,15 +315,39 @@ def _number(token: str) -> Decimal | None:
 _SEPARATOR = r"[.,，。、'’_;；]"
 # Clause punctuation belongs to a number only when it links digits or a multiplier.
 _EDGE = r"[.,、'’_]"
+_LINK = rf"(?:(?:\s*{_SEPARATOR}\s*)+|\s*[\r\n]\s*)"
+_CN_BOUNDARY = r"(?=[元币块天]|[^\u4e00-\u9fff]|$)"
 _NUMERIC_RUN = re.compile(
     rf"(?P<skip>(?<![a-z0-9])(?!{_CURRENCY}-)[a-z][a-z0-9]*-\d+|{_DAY_STOP})"
-    rf"|[{_CHINESE}]+|(?:{_EDGE} *)*\d+(?:(?:{_SEPARATOR} *)+\d+)*"
-    rf"(?:(?:{_SEPARATOR} *)+(?=[万千百亿兆]|k(?={_CURRENCY}|[^a-z]|$))|{_EDGE}*)",
+    rf"|(?:{_EDGE}\s*)*\d+(?:{_LINK}\d+)*"
+    rf"(?:{_LINK}(?=[万千百亿兆]|k(?={_CURRENCY}|[^a-z]|$))|{_EDGE}*)"
+    rf"|(?:{_EDGE}\s*)*[{_CHINESE}]+(?:{_LINK}[{_CHINESE}]+{_CN_BOUNDARY})*"
+    rf"(?:{_LINK}(?=[万千百亿兆])|{_EDGE}*)",
     re.I,
 )
 _BUDGET_PREFIX = re.compile(rf"(?:{_LABEL.pattern}) *[:：=]? *{_CURRENCY} *$", re.I)
-_FIELD_PAIR = re.compile(r"(?P<amount>\d+)[，。;；] *(?P<days>[1-9]\d*)")
+_FIELD_PAIR = re.compile(
+    r"(?P<amount>\d+(?:\.\d+)?)(?:\s*[，。;；]\s*|\s*[\r\n]\s*)(?P<days>[1-9]\d*)"
+)
 _DAY_UNIT = re.compile(r" *(?:天|days?\b)", re.I)
+_ORPHAN_BUDGET_TAIL = re.compile(
+    rf"^(?:{_EDGE}\s*)*(?:"
+    rf"[万千百亿兆]|k(?={_CURRENCY}|[^a-z]|$)"
+    rf"|{_CURRENCY}|{_FOREIGN}|(?<![a-z]){_FOREIGN_CODE}(?![a-z])"
+    rf"|(?:{_EDGE}\s*)+\d"
+    rf"|(?:\d+(?:\.\d+)?|[{_CHINESE}]+)\s*"
+    rf"(?:[万千百亿兆]|k(?={_CURRENCY}|[^a-z]|$)|{_CURRENCY}|{_FOREIGN}|(?<![a-z]){_FOREIGN_CODE}(?![a-z])|$)"
+    rf")",
+    re.I,
+)
+_KNOWN_FOREIGN_CODE = r"(?:EUR|GBP|SGD|HKD|JPY|AUD|CAD|CHF|KRW)"
+_UNCONSUMED_MONEY_UNIT = re.compile(
+    rf"(?:[万千百亿兆]\s*{_CURRENCY}"
+    rf"|(?<![a-z0-9\u4e00-\u9fff])(?:[万千百亿兆]|k)(?=\s*(?:{_CURRENCY}|[)）\]】.,，。;；:：\s]|$))"
+    rf"|{_FOREIGN}|(?<![a-z]){_KNOWN_FOREIGN_CODE}(?![a-z])"
+    rf"|{_CURRENCY})",
+    re.I,
+)
 
 
 def _numeric_spans(normalized: str) -> frozenset[tuple[int, int]]:
@@ -356,7 +380,7 @@ class _ClauseSlice:
 def _clauses(text: str) -> Iterator[_ClauseSlice]:
     normalized = _normalize_numeric_width(text)
     spans = _numeric_spans(normalized)
-    interior = {i for left, right in spans for i in range(left + 1, right)}
+    interior = {i for left, right in spans for i in range(left, right)}
     start = 0
     for boundary in _CLAUSE_BREAK.finditer(normalized):
         if boundary.start() in interior:
@@ -436,6 +460,12 @@ def _budget_from_slices(
     amounts: set[Decimal] = set()
     currencies: set[str] = set()
     missing = invalid = unsupported = False
+    consumed_by_clause: dict[int, list[tuple[int, int]]] = {}
+    for index, part in enumerate(clauses):
+        if _LABEL.search(part.text) and index + 1 < len(clauses):
+            following = clauses[index + 1].text.strip()
+            if not _LABEL.search(following) and _ORPHAN_BUDGET_TAIL.match(following):
+                unsupported = True
     for part, match, previous_end in _amount_candidates(clauses):
         if not _span_authorized(part, match, previous_end):
             unsupported = True
@@ -448,6 +478,7 @@ def _budget_from_slices(
                 continue
             if _SALES.search(clause, match.pos, start):
                 continue
+        consumed_by_clause.setdefault(part.start, []).append(match.span())
         if _UNSUPPORTED.match(clause, match.end()) or (
             prefix and not re.fullmatch(_CURRENCY, prefix, re.I)
         ):
@@ -474,6 +505,18 @@ def _budget_from_slices(
             invalid = True
         else:
             amounts.add(number * {"万": 10000, "千": 1000, "k": 1000, "": 1}[scale])
+    if consumed_by_clause:
+        for part in clauses:
+            spans = consumed_by_clause.get(part.start, ())
+            cursor = 0
+            residual_parts: list[str] = []
+            for left, right in spans:
+                residual_parts.append(part.text[cursor:left])
+                cursor = right
+            residual_parts.append(part.text[cursor:])
+            if any(_UNCONSUMED_MONEY_UNIT.search(segment) for segment in residual_parts):
+                unsupported = True
+                break
     if unsupported:
         return None, set(), True
     if invalid or len(amounts) != 1:

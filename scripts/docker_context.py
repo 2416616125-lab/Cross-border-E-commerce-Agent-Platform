@@ -27,6 +27,7 @@ REQUIRED = {
         "migrations/002_accounts_persistence.sql",
         "migrations/003_unified_persistence.sql",
         "migrations/004_account_session_audiences.sql",
+        "migrations/005_knowledge_hnsw_index.sql",
         "migrations/006_runtime_config.sql",
         "scripts/docker_context.py",
         "src/jun_commerce/infrastructure/repositories/accounts_postgres.py",
