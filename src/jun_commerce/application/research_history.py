@@ -74,6 +74,7 @@ class Snapshot(BaseModel):
     error: str = ""
 
 
+ARCHIVABLE_KINDS = ("完整调研", "单项查询", "单品利润测算")
 TERMINAL_STAGE_STATUSES = frozenset({"completed", "stopped", "skipped", "failed"})
 _STAGES = {stage.value for stage in PipelineStage}
 _PARAMS = RESEARCH_PARAM_KEYS | {"target", "tool"}
@@ -126,6 +127,7 @@ _MESSAGES = _STOPS | {
 }
 _ENUMS = {
     "marketplace": {m.value for m in Marketplace},
+    "target_currency": {"USD", "CNY"},
     "currency": {"USD", "GBP", "JPY", "CAD", "EUR", "CNY"},
     "stage": _STAGES,
     "tool_name": _STAGES,
@@ -217,6 +219,8 @@ _METRICS = {
     "max_depth",
     "is_estimated",
     "used_fallback",
+    "metrics_estimated",
+    "referral_rate_estimated",
     "total_score",
     "grade",
     "recommended_action",
@@ -236,8 +240,16 @@ _COMPETITOR = {
     "is_prime",
     "fulfillment",
 }
-_OFFER = {"platform", "moq", "rating", "store_rating", "estimated_revenue", "lead_time_days"}
-_KEYWORD = {"keyword", "search_volume", "cpc", "competition_score", "opportunity_score"}
+_FX = {"fx_rate", "fx_date"}
+_OFFER = {*_FX, "platform", "moq", "rating", "store_rating", "estimated_revenue", "lead_time_days"}
+_KEYWORD = {
+    "metrics_estimated",
+    "keyword",
+    "search_volume",
+    "cpc",
+    "competition_score",
+    "opportunity_score",
+}
 _STATS = {"mean", "median", "minimum", "maximum", "std_dev"}
 _POINT = {"label", "value", "month", "year", "rank"}
 _FLAGS = {
@@ -248,6 +260,8 @@ _FLAGS = {
     "is_prime",
     "is_estimated",
     "used_fallback",
+    "metrics_estimated",
+    "referral_rate_estimated",
 }
 _RATINGS = {"rating", "store_rating", "avg_rating", "average_rating"}
 _RATIOS = {
@@ -261,6 +275,7 @@ _SCORES = {"total_score", "competition_score", "opportunity_score", "listing_qua
 _VALUES = {"value", "earlier_avg", "recent_avg", "cpc", "estimated_revenue"}
 _GROWTH = {"growth_rate", "yoy_growth"}
 _DECIMALS = {
+    "fx_rate",
     *_STATS,
     *SCORE_DIMENSIONS,
     *_RATINGS,
@@ -286,6 +301,7 @@ _COUNTS = {
 }
 _ATTEMPTS = {"direct_attempts", "cache_hits", "paid_attempts", "paid_limit", "llm_attempts"}
 _BOUNDS: dict[str, tuple[int, int]] = {
+    "fx_rate": (0, 100_000_000),
     **dict.fromkeys(_RATINGS, (0, 5)),
     **dict.fromkeys(_RATIOS, (0, 1)),
     **dict.fromkeys(_SCORES, (0, 100)),
@@ -499,6 +515,9 @@ def _fields(
                     out[key] = canonical
                 elif key != "seed_keyword" and is_safe_asin(value):
                     out[key] = value.upper()
+        elif key == "fx_date":
+            if isinstance(value, str) and len(value) == 10 and _valid_date(value):
+                out[key] = value
         elif key in {"updated_at", "created_at", "label"}:
             if isinstance(value, str) and _valid_date(value):
                 out[key] = value
@@ -629,11 +648,16 @@ def _metrics(raw: dict[str, Any], stage: str, source: object) -> dict[str, Any]:
             for row in _rows(raw["competitors"])
             if "asin" in (item := _fields(row, _COMPETITOR))
         ]
-    for key in ("offers", "suppliers"):
+    if stage == "supplier":
+        result.update(_fields(raw, _FX | {"target_currency"}))
+    for key in ("offers", "suppliers", "unconverted_offers"):
         if key in raw:
             result[key] = [
                 _fields(row, _OFFER)
-                | _amounts(row, ("unit_price", "estimated_revenue", "revenue_estimate"))
+                | _amounts(
+                    row,
+                    ("unit_price", "converted_unit_price", "estimated_revenue", "revenue_estimate"),
+                )
                 for row in _rows(raw[key])
             ]
     if "keywords" in raw:
@@ -926,15 +950,19 @@ def _valid_record_id(value: str) -> str:
     return value
 
 
+_TIMESTAMP_PATHS = {
+    ("created",),
+    ("estimate", "updated_at"),
+    ("events", "[]", "data", "updated_at"),
+    ("chat", "tool_result", "updated_at"),
+}
+
+
 def _authorized_scalar(path: tuple[str, ...], text: str) -> bool:
-    if path == ("created",) and re.fullmatch(
-        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?", text
-    ):
-        try:
-            datetime.fromisoformat(text)
-            return True
-        except ValueError:
-            return False
+    # Seconds and fractional seconds can resemble a phone number. Only authorize
+    # complete wire timestamps at the snapshot and projected stage timestamp paths.
+    if path in _TIMESTAMP_PATHS and "T" in text:
+        return _valid_date(text)
     privacy = analyze_privacy(text)
     if privacy.original_export_allowed:
         return True

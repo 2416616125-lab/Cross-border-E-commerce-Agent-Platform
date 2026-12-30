@@ -24,6 +24,10 @@ from pydantic import (
     model_validator,
 )
 
+from jun_commerce.application.research_handoff import (
+    ResearchHandoffRequest,
+    ResearchHandoffResponse,
+)
 from jun_commerce.application.supply_chain_service import SupplyChainService
 from jun_commerce.domain.procurement_v2.models import ProcurementPlanOption, ProcurementV2Result
 from jun_commerce.domain.procurement_v2.planner import _scale, _scaled_cost
@@ -301,6 +305,14 @@ class SavedPlan(Model):
 
 
 class PlanStore(Protocol):
+    def apply_research_handoff(
+        self,
+        owner: str,
+        body: ResearchHandoffRequest,
+        *,
+        protected_skus: set[tuple[str, str]],
+        protected_supplier_codes: set[str],
+    ) -> ResearchHandoffResponse: ...
     def apply_rma_restock(
         self,
         rma_id: str,
@@ -366,6 +378,25 @@ class PurchasePlans:
                 self.refresh_suppliers()
             yield
 
+    def apply_research_handoff(
+        self,
+        owner: str,
+        body: ResearchHandoffRequest,
+        *,
+        protected_skus: set[tuple[str, str]],
+        protected_supplier_codes: set[str],
+    ) -> ResearchHandoffResponse:
+        with self._local_lock:
+            result = self.store.apply_research_handoff(
+                owner,
+                body,
+                protected_skus=protected_skus,
+                protected_supplier_codes=protected_supplier_codes,
+            )
+            if not result.idempotent_replay and self.refresh_suppliers:
+                self.refresh_suppliers()
+            return result
+
     def reload(self, refresh_erp_config: bool) -> dict[str, object]:
         with self._local_lock:
             if not self.reload_stock:
@@ -396,7 +427,7 @@ class PurchasePlans:
     def maintain_supplier(
         self, account: Account, supplier_id: str, change: SupplierChange
     ) -> SupplierRecord:
-        with self._local_lock, self.store.transaction():
+        with self.inventory(), self.store.transaction():
             current = self.supplier_directory().get(supplier_id)
             if not current:
                 raise PlanNotFoundError

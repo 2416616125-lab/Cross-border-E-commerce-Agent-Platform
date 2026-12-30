@@ -4,9 +4,10 @@ import csv
 import hashlib
 import json
 import logging
+import os
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -24,7 +25,11 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener, urlopen
 
-from jun_commerce.config import MAX_PAID_RESEARCH_REQUESTS, validate_trends_proxy
+from jun_commerce.config import (
+    MAX_PAID_RESEARCH_REQUESTS,
+    RESEARCH_MAX_PAID_REQUESTS_CEILING,
+    validate_trends_proxy,
+)
 from jun_commerce.domain.product_research.calculators import compute_supplier_sourcing
 from jun_commerce.domain.product_research.models import (
     CategoryNode,
@@ -36,6 +41,7 @@ from jun_commerce.domain.product_research.models import (
     SupplierOffer,
     TrendPoint,
 )
+from jun_commerce.domain.shared.fx import ExchangeRate
 from jun_commerce.domain.shared.money import Money
 from jun_commerce.infrastructure.erp import JunCommerceERPAdapter
 
@@ -65,14 +71,32 @@ _SITES = {
 Transport = Callable[[str, dict[str, str], float], tuple[int, str]]
 
 
+def _body_limit(status: int) -> int:
+    return 8 * 1024 * 1024 if status == 200 else 65536
+
+
+def _read_response(response: Any, status: int) -> tuple[int, str]:
+    limit = _body_limit(status)
+    try:
+        raw = response.read(limit)
+    except Exception:
+        if not isinstance(response, HTTPError):
+            raise
+        return status, ""
+    charset = getattr(response.headers, "get_content_charset", lambda: None)()
+    encoding = charset if isinstance(charset, str) and charset.strip() else "utf-8"
+    try:
+        return status, raw.decode(encoding, errors="replace")
+    except LookupError:
+        return status, raw.decode("utf-8", errors="replace")
+
+
 def _transport(url: str, headers: dict[str, str], timeout: float) -> tuple[int, str]:
     request = Request(url)
     for name, value in headers.items():
         request.add_unredirected_header(name, value)
     with urlopen(request, timeout=timeout) as response:
-        return int(response.status), response.read().decode(
-            response.headers.get_content_charset() or "utf-8", errors="replace"
-        )
+        return _read_response(response, int(response.status))
 
 
 T = TypeVar("T")
@@ -100,6 +124,7 @@ class ResearchBudget:
     # One entry per outbound attempt. Neither HTTP 200 nor a charged request
     # implies that the requested evidence (e.g. reviews) was available.
     outcomes: list[str] = data_field(default_factory=list)
+    blocked_sources: set[str] = data_field(default_factory=set)
     direct_attempts: int = 0
     cache_hits: int = 0
     # One hit per historical data set. Detail and comments can have different ages.
@@ -130,18 +155,38 @@ class _PaidResponse:
 _BUDGET: ContextVar[ResearchBudget | None] = ContextVar("research_budget", default=None)
 
 
+ELASTIC_MAX_PAID_RESEARCH_REQUESTS = RESEARCH_MAX_PAID_REQUESTS_CEILING
+
+
+def resolve_research_paid_limit(settings: Settings, *, env: Mapping[str, str] | None = None) -> int:
+    key = "RESEARCH_ELASTIC_MAX_PAID_REQUESTS"
+    raw = (os.environ if env is None else env).get(key, "")
+    if isinstance(raw, str):
+        if not raw.strip():
+            return max(
+                0, min(settings.research_max_paid_requests, ELASTIC_MAX_PAID_RESEARCH_REQUESTS)
+            )
+        if raw.isascii() and raw.isdecimal():
+            digits = raw.lstrip("0") or "0"
+            if len(digits) <= 2 and int(digits) <= ELASTIC_MAX_PAID_RESEARCH_REQUESTS:
+                return int(digits)
+    raise ValueError(f"Invalid {key}")
+
+
 @contextmanager
-def research_request(limit: int = MAX_PAID_RESEARCH_REQUESTS) -> Iterator[ResearchBudget]:
+def research_request(limit: int | None = None) -> Iterator[ResearchBudget]:
+    if limit is not None:
+        limit = max(0, min(limit, ELASTIC_MAX_PAID_RESEARCH_REQUESTS))
     current = _BUDGET.get()
     if current is not None:
         previous = current.limit
-        current.limit = min(previous, limit)
+        current.limit = previous if limit is None else min(previous, limit)
         try:
             yield current
         finally:
             current.limit = previous
         return
-    budget = ResearchBudget(min(limit, MAX_PAID_RESEARCH_REQUESTS))
+    budget = ResearchBudget(MAX_PAID_RESEARCH_REQUESTS if limit is None else limit)
     token = _BUDGET.set(budget)
     try:
         yield budget
@@ -839,7 +884,7 @@ def _trends_session(proxy: str | None) -> Transport:
 
     def send(url: str, headers: dict[str, str], timeout: float) -> tuple[int, str]:
         with opener.open(Request(url, headers=headers), timeout=timeout) as response:
-            return int(response.status), response.read().decode("utf-8", errors="replace")
+            return _read_response(response, int(response.status))
 
     return send
 
@@ -858,6 +903,7 @@ class HttpResearchDataProvider:
         erp_supplier_fetcher: Callable[[str], Sequence[SupplierOffer]] | None = None,
         trends_proxy: str | None = None,
         product_cache_ttl_seconds: float = 6 * 3600,
+        fx_resolver: Callable[[date | None], ExchangeRate | None] | None = None,
     ) -> None:
         validate_trends_proxy(trends_proxy)
         if not 0 <= product_cache_ttl_seconds < float("inf"):
@@ -872,6 +918,7 @@ class HttpResearchDataProvider:
         # Share cached products only between collectors using the same account.
         self._product_scope = hashlib.sha256((searchapi_api_key or "").encode()).digest()
         self._serpapi_api_key = serpapi_api_key
+        self.fx_resolver = fx_resolver
         self._supplier_catalog_path = supplier_catalog_path
         self._erp_supplier_fetcher = erp_supplier_fetcher
         self._transport = transport or _transport
@@ -895,8 +942,12 @@ class HttpResearchDataProvider:
         amazon_currency: str | None = None,
         once: bool = False,
         transport: Transport | None = None,
-        check_anti_bot: bool = True,
+        source: str | None = None,
     ) -> str:
+        scope = source or urlsplit(url).netloc
+        budget = _BUDGET.get()
+        if not paid and budget and scope in budget.blocked_sources:
+            raise _CollectionError("反爬验证拦截，已停止直连采集并降级")
         headers = {"User-Agent": "JunCommerce/1.0"}
         if bearer:
             headers["Authorization"] = "Bearer " + bearer
@@ -905,29 +956,28 @@ class HttpResearchDataProvider:
             headers["Cookie"] = f"i18n-prefs={amazon_currency}"
         retries = 0 if once or paid else self.max_retries
         for attempt in range(retries + 1):
+            retry_after = None
+            body = ""
             try:
                 with self._lock:
                     if self.delay_seconds:
                         self._sleep(self.delay_seconds)
-                    if not paid and (budget := _BUDGET.get()):
+                    if not paid and budget:
                         budget.direct_attempts += 1
                     status, body = (transport or self._transport)(
                         url, headers, self.timeout_seconds
                     )
-                if status == 200:
-                    # A valid JSON product title or review can mention "captcha".
-                    if (
-                        check_anti_bot
-                        and not body.lstrip().startswith(("{", "["))
-                        and is_anti_bot_html(body)
-                    ):
-                        raise _CollectionError("反爬页面")
-                    return body
             except _CollectionError:
                 raise
             except HTTPError as exc:
                 status = exc.code
-                exc.close()
+                try:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    if exc.fp is not None:
+                        status, body = _read_response(exc, status)
+                finally:
+                    if exc.fp is not None:
+                        exc.close()
             except (TimeoutError, URLError) as exc:
                 if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
                     _LOG.warning("采集连接失败")
@@ -936,10 +986,21 @@ class HttpResearchDataProvider:
             except Exception:
                 _LOG.warning("采集请求失败")
                 raise _CollectionError("请求失败") from None
+            body = body[: _body_limit(status)]
+            if status == 403 or is_anti_bot_html(body):
+                if not paid and budget:
+                    budget.blocked_sources.add(scope)
+                raise _CollectionError(f"HTTP {status} 反爬验证拦截，已停止直连采集并降级")
+            if status == 200:
+                return body
             _LOG.warning("采集失败 HTTP %s", status or "timeout")
             if attempt == retries or (status not in (0, 429) and not 500 <= status < 600):
                 break
-            self._sleep(2.0**attempt)
+            delay = 2.0**attempt
+            if isinstance(retry_after, str) and re.fullmatch("[0-9]+", retry_after.strip()):
+                digits = retry_after.strip().lstrip("0")
+                delay = 10.0 if len(digits) > 1 else int(digits or "0")
+            self._sleep(delay)
         raise _CollectionError(f"HTTP {status}" if status else "请求超时")
 
     def _rows(
@@ -951,9 +1012,10 @@ class HttpResearchDataProvider:
         *,
         reviews: bool = False,
         currency: str | None = None,
+        scope: str | None = None,
     ) -> list[dict[str, Any]]:
         try:
-            body = self._get(url, once=reviews, amazon_currency=currency)
+            body = self._get(url, once=reviews, amazon_currency=currency, source=scope)
             records = _records(body, asin, reviews, currency or "USD")
             if not all(isinstance(row, dict) for row in records):
                 failures[name] = "响应解析失败"
@@ -1250,8 +1312,7 @@ class HttpResearchDataProvider:
         try:
             if session is _transport:
                 session = _trends_session(self._trends_proxy)
-                # 首页脚本含 captcha 字样，预热只需建立 Cookie 会话。
-                self._get(root, transport=session, once=True, check_anti_bot=False)
+                self._get(root, transport=session, once=True)
             payload = request(
                 "explore",
                 {
@@ -1339,7 +1400,7 @@ class HttpResearchDataProvider:
         for platform, url in urls.items():
             if platform not in platforms:
                 continue
-            for row in self._rows(url, platform, failures):
+            for row in self._rows(url, platform, failures, scope=f"supplier:{platform}"):
                 if row.get("platform", platform) != platform:
                     continue
                 try:
@@ -1402,6 +1463,31 @@ class HttpResearchDataProvider:
                 failures = paid_failures
             else:
                 failures.update(paid_failures)
+        bound = min_price or max_price
+        if (
+            bound
+            and self.fx_resolver
+            and any(o.unit_price.currency != bound.currency for o in offers)
+        ):
+            stamp = datetime.now(UTC)
+            try:
+                fx = self.fx_resolver(stamp.date())
+            except Exception:
+                fx = None
+            if fx is not None:
+                result = compute_supplier_sourcing(
+                    product_name,
+                    offers,
+                    platforms=platforms,
+                    min_price=min_price,
+                    max_price=max_price,
+                    max_moq=max_moq,
+                    source=source,
+                    updated_at=stamp,
+                    fx=fx,
+                    allow_partial_fx=True,
+                )
+                return _sample(result.data.offers, source, failures)
         # 无汇率时按币种分别筛选，禁止跨币种比较。
         filtered: list[SupplierOffer] = []
         for currency in dict.fromkeys(o.unit_price.currency for o in offers):

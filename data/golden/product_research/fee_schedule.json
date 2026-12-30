@@ -7,7 +7,22 @@
     "category_referral_rates": {
       "electronics": "0.10",
       "home_kitchen": "0.15",
-      "office_supplies": "0.12"
+      "office_supplies": "0.12",
+      "toys_games": "0.15",
+      "sports_outdoors": "0.15",
+      "beauty_personal_care": "0.15",
+      "pet_supplies": "0.15",
+      "baby_products": "0.15",
+      "tools_home_improvement": "0.15",
+      "automotive": "0.15",
+      "health_household": "0.15",
+      "garden_outdoor": "0.15",
+      "patio_lawn_garden": "0.15",
+      "apparel": "0.15",
+      "kitchen_dining": "0.15",
+      "computers_accessories": "0.10",
+      "smart_home": "0.10",
+      "office_products": "0.12"
     },
     "min_referral_fee": "0.30",
     "tier_fees": {
@@ -39,7 +54,22 @@
     "category_referral_rates": {
       "electronics": "0.10",
       "home_kitchen": "0.15",
-      "office_supplies": "0.12"
+      "office_supplies": "0.12",
+      "toys_games": "0.15",
+      "sports_outdoors": "0.15",
+      "beauty_personal_care": "0.15",
+      "pet_supplies": "0.15",
+      "baby_products": "0.15",
+      "tools_home_improvement": "0.15",
+      "automotive": "0.15",
+      "health_household": "0.15",
+      "garden_outdoor": "0.15",
+      "patio_lawn_garden": "0.15",
+      "apparel": "0.15",
+      "kitchen_dining": "0.15",
+      "computers_accessories": "0.10",
+      "smart_home": "0.10",
+      "office_products": "0.12"
     },
     "min_referral_fee": "0.25",
     "tier_fees": {
@@ -71,7 +101,22 @@
     "category_referral_rates": {
       "electronics": "0.10",
       "home_kitchen": "0.15",
-      "office_supplies": "0.12"
+      "office_supplies": "0.12",
+      "toys_games": "0.15",
+      "sports_outdoors": "0.15",
+      "beauty_personal_care": "0.15",
+      "pet_supplies": "0.15",
+      "baby_products": "0.15",
+      "tools_home_improvement": "0.15",
+      "automotive": "0.15",
+      "health_household": "0.15",
+      "garden_outdoor": "0.15",
+      "patio_lawn_garden": "0.15",
+      "apparel": "0.15",
+      "kitchen_dining": "0.15",
+      "computers_accessories": "0.10",
+      "smart_home": "0.10",
+      "office_products": "0.12"
     },
     "min_referral_fee": "0.30",
     "tier_fees": {
@@ -103,7 +148,22 @@
     "category_referral_rates": {
       "electronics": "0.10",
       "home_kitchen": "0.15",
-      "office_supplies": "0.12"
+      "office_supplies": "0.12",
+      "toys_games": "0.15",
+      "sports_outdoors": "0.15",
+      "beauty_personal_care": "0.15",
+      "pet_supplies": "0.15",
+      "baby_products": "0.15",
+      "tools_home_improvement": "0.15",
+      "automotive": "0.15",
+      "health_household": "0.15",
+      "garden_outdoor": "0.15",
+      "patio_lawn_garden": "0.15",
+      "apparel": "0.15",
+      "kitchen_dining": "0.15",
+      "computers_accessories": "0.10",
+      "smart_home": "0.10",
+      "office_products": "0.12"
     },
     "min_referral_fee": "30",
     "tier_fees": {
@@ -135,7 +195,22 @@
     "category_referral_rates": {
       "electronics": "0.10",
       "home_kitchen": "0.15",
-      "office_supplies": "0.12"
+      "office_supplies": "0.12",
+      "toys_games": "0.15",
+      "sports_outdoors": "0.15",
+      "beauty_personal_care": "0.15",
+      "pet_supplies": "0.15",
+      "baby_products": "0.15",
+      "tools_home_improvement": "0.15",
+      "automotive": "0.15",
+      "health_household": "0.15",
+      "garden_outdoor": "0.15",
+      "patio_lawn_garden": "0.15",
+      "apparel": "0.15",
+      "kitchen_dining": "0.15",
+      "computers_accessories": "0.10",
+      "smart_home": "0.10",
+      "office_products": "0.12"
     },
     "min_referral_fee": "0.40",
     "tier_fees": {

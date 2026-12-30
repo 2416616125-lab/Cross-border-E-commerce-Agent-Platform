@@ -276,6 +276,7 @@ def initialize_accounts(settings: AccountSettings, *, seed: bool = True) -> Secr
                 "002_accounts_persistence.sql",
                 "003_unified_persistence.sql",
                 "004_account_session_audiences.sql",
+                "006_runtime_config.sql",
             ):
                 if db.execute(
                     "SELECT 1 FROM schema_migrations WHERE filename=%s", (name,)
@@ -292,7 +293,7 @@ def initialize_accounts(settings: AccountSettings, *, seed: bool = True) -> Secr
             db.execute("""SELECT a.password_hash, s.token_hash, s.audience, e.actor_account_id,
                           l.username_digest, l.failures, l.locked_until
                           FROM accounts a, account_sessions s, account_audit_entries e,
-                          account_login_attempts l LIMIT 0""")
+                          account_login_attempts l, runtime_config LIMIT 0""")
         return url
     except (RuntimeError, OSError, ValueError, psycopg.Error, AccountStorageError):
         raise AccountStorageError("Check DATABASE_URL and account initialization") from None

@@ -7,6 +7,7 @@ from collections.abc import Callable
 from copy import copy
 from dataclasses import replace
 from datetime import UTC, date, datetime
+from threading import RLock
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -40,6 +41,7 @@ from jun_commerce.domain.supply_chain.models import (
 from jun_commerce.domain.supply_chain.supplier_scoring import SupplierExclusion
 from jun_commerce.infrastructure.erp import ERPStubAdapter, JunCommerceERPAdapter
 from jun_commerce.infrastructure.erp.procurement_snapshot import Snapshot
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
 from jun_commerce.infrastructure.repositories.procurement_v2_snapshot import (
     ERPExchangeRates,
@@ -249,8 +251,17 @@ def _catalog(container: AppContainer, snapshot: Snapshot | None = None) -> Scree
 
 def _effective_stock(stock: Snapshot, overrides: dict[str, SupplierRecord]) -> Snapshot:
     candidate = stock.model_copy(deep=True)
+    names = {code: record.supplier_name for code, record in overrides.items()}
+
+    def check_identity(code: str, name: str) -> None:
+        if names.setdefault(code, name) != name:
+            raise _CatalogValidationError("supplier_code_conflict")
+
     for product in candidate.products:
+        for exclusion in product.excluded_suppliers:
+            check_identity(exclusion.supplier_id, exclusion.name)
         for offer in product.offers + product.raw_offers:
+            check_identity(offer.supplier_code, offer.supplier_name)
             if record := overrides.get(offer.supplier_code):
                 offer.compliance = record.effective_status
                 offer.quality_note = record.quality_note
@@ -271,11 +282,13 @@ def _bind_inventory(
     store: SQLitePlanStore | PostgresPlanStore,
     initial: Snapshot,
     adapter: ERPStubAdapter | JunCommerceERPAdapter,
+    runtime_lock: RLock,
 ) -> None:
     baseline = copy(container)
     original_factory = container.procurement_v2_service.imported_port_factory
     baseline.supply_cases = dict(container.supply_cases)
     stock = initial
+    applied_handoff_keys = set(store.handoff_event_keys())
     erp = adapter
     applied: dict[str, SupplierRecord] = {}
     day: date | None = None
@@ -328,15 +341,33 @@ def _bind_inventory(
         *,
         strict: bool = False,
     ) -> None:
+        with runtime_lock:
+            publish_locked(raw, client, changes, strict=strict)
+
+    def publish_locked(
+        raw: Snapshot,
+        client: ERPStubAdapter | JunCommerceERPAdapter,
+        changes: dict[str, SupplierRecord],
+        *,
+        strict: bool = False,
+    ) -> None:
         nonlocal stock, erp, applied, day
+        active_llm = container.llm
+        offline = container.settings.llm_provider == "stub" or isinstance(
+            active_llm, StubLLMAdapter
+        )
+        supply_llm = None if offline else active_llm
+        baseline.procurement_v2_service._llm = active_llm
         effective = _effective_stock(raw, changes)
-        staged = copy(baseline)
+        staged = copy(container)
+        staged.supply_chain_service = baseline.supply_chain_service
         staged.supply_cases = dict(baseline.supply_cases)
         blocked = frozenset(key for key, r in changes.items() if r.effective_status != "ok")
         planner = copy(baseline.procurement_v2_service)
         if blocked:
-            planner = build_procurement_v2_service_from_golden(container.llm, blocked=blocked)
+            planner = build_procurement_v2_service_from_golden(active_llm, blocked=blocked)
             planner.fx_port = baseline.procurement_v2_service.fx_port
+        planner._llm = active_llm
         if client is not baseline.supply_chain_service.erp_port:
             staged.supply_chain_service = replace(baseline.supply_chain_service, erp_port=client)
         if changes and raw.source == "模拟 ERP" and isinstance(client, ERPStubAdapter):
@@ -368,6 +399,9 @@ def _bind_inventory(
             raise _CatalogValidationError from None
         if strict and unpriced:
             raise _CatalogValidationError
+        staged.supply_chain_service = replace(staged.supply_chain_service, llm=supply_llm)
+        for key, case in list(staged.supply_cases.items()):
+            staged.supply_cases[key] = replace(case, service=replace(case.service, llm=supply_llm))
         stores = frozenset[str]()
         if effective.source != "模拟 ERP":
             stores = frozenset(p.store_name for p in effective.products)
@@ -427,15 +461,33 @@ def _bind_inventory(
         stock, erp, applied, day = raw, client, changes, date.today()
 
     def refresh() -> None:
-        changes = store.supplier_overrides()
-        if applied != changes or day != date.today():
+        with store.transaction():
+            changes = store.supplier_overrides()
+            new_keys = store.handoff_event_keys() - applied_handoff_keys
+            products = store.handoff_products_for(new_keys) if new_keys else []
+        if new_keys:
+            seen = {(p.store_name, p.sku) for p in stock.products}
+            missing = []
+            for product in products:
+                identity = (product.store_name, product.sku)
+                if identity not in seen:
+                    missing.append(product)
+                    seen.add(identity)
+            merged = Snapshot(source=stock.source, products=[*stock.products, *missing])
+            publish(merged, erp, changes)
+            applied_handoff_keys.update(new_keys)
+        elif applied != changes or day != date.today():
             publish(stock, erp, changes)
 
     def reload_stock(rotate: bool) -> dict[str, object]:
-        nonlocal version, reloaded_at
-        candidate = store.stock(require_existing=True)
+        nonlocal version, reloaded_at, applied_handoff_keys
+        with store.transaction():
+            candidate = store.stock(require_existing=True)
+            changes = store.supplier_overrides()
+            baseline_keys = set(store.handoff_event_keys())
         client = refreshed_purchase_erp(container) if rotate else erp
-        publish(candidate, client, store.supplier_overrides(), strict=True)
+        publish(candidate, client, changes, strict=True)
+        applied_handoff_keys = baseline_keys
         version += 1
         reloaded_at = datetime.now(UTC)
         return {
@@ -452,7 +504,11 @@ def _bind_inventory(
 
 
 def plan_service(
-    container: AppContainer, *, workbench: bool = False, use_environment: bool = True
+    container: AppContainer,
+    *,
+    workbench: bool = False,
+    use_environment: bool = True,
+    runtime_lock: RLock | None = None,
 ) -> PurchasePlans:
     erp = container.supply_chain_service.erp_port
     path = None
@@ -482,7 +538,10 @@ def plan_service(
             isinstance(erp, (ERPStubAdapter, JunCommerceERPAdapter))
             and not container.settings.service_api_key
         ):
-            _bind_inventory(plans, container, store, store.stock(), erp)
+            with store.transaction():
+                _bind_inventory(
+                    plans, container, store, store.stock(), erp, runtime_lock or RLock()
+                )
         plans.sync()
         return plans
     except BaseException:

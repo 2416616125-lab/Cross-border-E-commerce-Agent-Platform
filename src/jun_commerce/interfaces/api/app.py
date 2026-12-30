@@ -21,6 +21,7 @@ from pydantic import Field
 
 from jun_commerce.application import ServiceComplianceGraphRunner, ServiceComplianceService
 from jun_commerce.application.ads_operations_service import ExperimentSubmission
+from jun_commerce.application.operations.statements import SoDViolationError
 from jun_commerce.application.procurement_v2_service import UnknownProcurementScenarioError
 from jun_commerce.application.product_research_service import ProductResearchService
 from jun_commerce.application.profit_reconciliation_service import ReconciliationReport
@@ -128,16 +129,30 @@ from jun_commerce.infrastructure.repositories.research_history import (
     ResearchHistoryStore,
     build_research_history_store,
 )
+from jun_commerce.infrastructure.repositories.runtime_config import (
+    InMemoryRuntimeConfigStore,
+    PostgresRuntimeConfigStore,
+    RuntimeConfigStore,
+)
 from jun_commerce.infrastructure.repositories.service_cases import service_journal
 from jun_commerce.infrastructure.repositories.service_compliance_golden import (
     load_service_p1_cases,
     load_service_p2_cases,
 )
-from jun_commerce.infrastructure.scrapers.http_scrapers import ResearchBudget, research_request
+from jun_commerce.infrastructure.scrapers.http_scrapers import (
+    ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
+    ResearchBudget,
+    research_request,
+    resolve_research_paid_limit,
+)
 from jun_commerce.logging import redact_pii
 
 from . import LLM_PATHS
 from . import schemas as s
+from .admin_config import POLICIES as ADMIN_CONFIG_POLICIES
+from .admin_config import apply_runtime_config, bind_admin_config
+from .data_lab import POLICIES as DATA_LAB_POLICIES
+from .data_lab import bind_data_lab, provisioned_role
 from .deps import (
     DEFAULT_ADS_CASE,
     AdsScenario,
@@ -155,6 +170,8 @@ from .operations import _scope as operations_scope
 from .operations import bind_operations, journal, record_rma_refund_linkage, resolve_rma_order_store
 from .purchase_plans import POLICIES as PLAN_POLICIES
 from .purchase_plans import bind_purchase_plans, plan_service
+from .research_handoff import POLICIES as RESEARCH_HANDOFF_POLICIES
+from .research_handoff import bind_research_handoff
 from .service_runtime import knowledge_rules, with_order_reader
 
 
@@ -205,6 +222,9 @@ def _actor(request: Request) -> Account:
 
 _ROUTE_POLICIES = {
     **PLAN_POLICIES,
+    **ADMIN_CONFIG_POLICIES,
+    **DATA_LAB_POLICIES,
+    **RESEARCH_HANDOFF_POLICIES,
     **OPERATIONS_POLICIES,
     ("POST", "/api/v1/auth/login"): "public",
     ("POST", "/api/v1/auth/logout"): "auth",
@@ -309,7 +329,14 @@ def _authorize_business(
     c: AppContainer,
     sync_purchases: Callable[[], None],
 ) -> str | None:
-    if policy in {"product-research", "research_history"}:
+    if policy == "research_handoff":
+        require_account_type(account, AccountType.BUSINESS)
+        require_feature(account, FeatureCode.RESEARCH_USE)
+        if account.granted_features.isdisjoint(
+            {FeatureCode.SUPPLY_CHAIN_PLAN, FeatureCode.SUPPLY_CHAIN_BUY}
+        ):
+            raise PermissionDenied("research_handoff")
+    elif policy in {"product-research", "research_history"}:
         require_feature(account, FeatureCode.RESEARCH_USE)
     elif policy == "operations":
         require_account_type(account, AccountType.BUSINESS)
@@ -437,11 +464,22 @@ class _ResearchCall:
     """Keep customer choices and counters local to one chat or SSE request."""
 
     def __init__(
-        self, service: ProductResearchService, settings: Settings, options: s.ResearchOptions
+        self,
+        service: ProductResearchService,
+        settings: Settings,
+        options: s.ResearchOptions,
+        server_limit: int | None = None,
     ) -> None:
         self.mode = settings.research_data_mode
         self.limit = (
-            min(options.paid_request_limit, settings.research_max_paid_requests)
+            max(
+                0,
+                min(
+                    options.paid_request_limit,
+                    resolve_research_paid_limit(settings) if server_limit is None else server_limit,
+                    ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
+                ),
+            )
             if self.mode == "http"
             else 0
         )
@@ -609,6 +647,9 @@ def create_app(
         knowledge_max_concurrent=knowledge_max_concurrent,
         knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
     )
+    c.settings = c.settings.model_copy(
+        update={"research_max_paid_requests": resolve_research_paid_limit(c.settings)}
+    )
     c.control_plane._bind_shared_lock(RLock())
     configured_service = bool(c.settings.service_api_key) or (
         container is not None
@@ -638,15 +679,28 @@ def create_app(
     history_store: ResearchHistoryStore = (
         InMemoryResearchHistoryStore() if research_from_env else build_research_history_store()
     )
-    purchases = plan_service(c, use_environment=not research_from_env)
+    runtime_lock = RLock()
+    purchases = plan_service(c, runtime_lock=runtime_lock, use_environment=not research_from_env)
     try:
         operations_db = journal(configured=not research_from_env)
     except BaseException:
         purchases.store.close()
         raise
 
+    runtime_config_store: RuntimeConfigStore = InMemoryRuntimeConfigStore()
+
+    lab_settings: Settings | None = None
+
+    def lab_container() -> AppContainer:
+        if lab_settings is None:
+            return c
+        scoped = copy(c)
+        scoped.settings = lab_settings
+        return scoped
+
     @asynccontextmanager
     async def lifespan(server: FastAPI) -> AsyncIterator[None]:
+        nonlocal runtime_config_store, lab_settings
         nonlocal c, demo_store, inquiry_cache, purchases, operations_db, history_store
         if not research_from_env:
             yield
@@ -657,6 +711,7 @@ def create_app(
         offline_history = history_store
         offline_purchases = purchases
         offline_operations_db = operations_db
+        offline_config = runtime_config_store
         try:
             with ExitStack() as resources:
                 configured = get_settings()
@@ -673,8 +728,34 @@ def create_app(
                     knowledge_queue_timeout_seconds=knowledge_queue_timeout_seconds,
                 )
                 c.bind_accounts(accounts)
+                # Service keys must not change the workbench purchase or account backends.
+                lab_settings = c.settings.model_copy(
+                    update=configured.model_dump(
+                        include={"service_api_key", "service_admin_api_key", "database_url"}
+                    )
+                )
+                c.settings = c.settings.model_copy(
+                    update=configured.model_dump(
+                        include={
+                            "openai_api_key",
+                            "deepseek_api_key",
+                            "openai_base_url",
+                            "deepseek_base_url",
+                        }
+                    )
+                )
+                if configured.database_url:
+                    runtime_config_store = PostgresRuntimeConfigStore(
+                        configured.database_url.get_secret_value()
+                    )
+                    try:
+                        record = runtime_config_store.load()
+                        if record.version:
+                            apply_runtime_config(c, record.values)
+                    except Exception:
+                        raise RuntimeError("Runtime configuration unavailable") from None
                 server.state.container = c
-                purchases = plan_service(c, workbench=True)
+                purchases = plan_service(c, workbench=True, runtime_lock=runtime_lock)
                 resources.callback(purchases.store.close)
                 operations_db = journal(workbench=True)
                 resources.callback(operations_db.close)
@@ -685,6 +766,8 @@ def create_app(
             history_store = offline_history
             purchases = offline_purchases
             operations_db = offline_operations_db
+            lab_settings = None
+            runtime_config_store = offline_config
             c, demo_store = previous, previous_store
             server.state.container = c
 
@@ -738,11 +821,28 @@ def create_app(
                 raise AuthenticationError
             if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
                 raise PermissionDenied("Local workbench only")
-        if policy == "research_history":
+        if policy in {"research_history", "research_handoff"}:
             if "x-api-key" in request.headers or "authorization" not in request.headers:
                 raise AuthenticationError
             if request.query_params:
                 raise HTTPException(422, "Invalid request")
+        if policy == "data_lab":
+            keys = request.headers.getlist("x-api-key")
+            if len(keys) != 1:
+                raise AuthenticationError
+            lab = lab_container()
+            if lab.settings.service_api_key or lab.settings.service_admin_api_key:
+                provisioned = provisioned_role(lab, keys[0])
+                if provisioned is None:
+                    raise PermissionDenied("data_lab")
+                role = provisioned
+            else:
+                role = active_customer_service().api_key_resolver.resolve_role(keys[0])
+            if role not in {Role.CS_AGENT, Role.SAFETY_OFFICER, Role.ADMIN}:
+                raise PermissionDenied("data_lab")
+            request.state.credential = keys[0]
+            request.state.data_lab_role = role
+            return
         if policy in {"service_cases", "operations"} and "authorization" not in request.headers:
             raise AuthenticationError
         protected = policy in {"admin", "maintainer", "auth"}
@@ -795,7 +895,10 @@ def create_app(
     )
     api.state.container = c
     bind_purchase_plans(api, lambda: purchases)
+    bind_research_handoff(api, lambda: purchases, lambda: c)
     bind_operations(api, lambda: c, lambda: operations_db)
+    bind_admin_config(api, lambda: c, lambda: runtime_config_store, runtime_lock=runtime_lock)
+    bind_data_lab(api, lab_container, active_customer_service, lambda: operations_db)
 
     @api.exception_handler(AccountStorageError)
     async def unavailable(request: Request, exc: AccountStorageError) -> JSONResponse:
@@ -912,6 +1015,8 @@ def create_app(
 
     @api.exception_handler(PermissionDenied)
     async def forbidden(request: Request, exc: PermissionDenied) -> JSONResponse:
+        if isinstance(exc, SoDViolationError):
+            return JSONResponse({"detail": str(exc)}, 403)
         return JSONResponse({"detail": "Forbidden"}, 403)
 
     @api.exception_handler(ConcurrencyLimitExceeded)
@@ -936,6 +1041,8 @@ def create_app(
                 "database_configured": True,
                 "llm_enabled": c.settings.llm_provider != "stub",
                 "research_controls": True,
+                "research_max_paid_requests": c.research_paid_limit,
+                "research_paid_request_ceiling": ELASTIC_MAX_PAID_RESEARCH_REQUESTS,
                 "paid_search_available": bool(
                     c.settings.searchapi_api_key or c.settings.serpapi_api_key
                 ),
@@ -989,7 +1096,7 @@ def create_app(
     @api.post("/api/v1/product-research/chat")
     def chat(body: s.ProductResearchChatRequest) -> s.ProductResearchChatResponse:
         check_research_input(body.query, *(body.tool.params.values() if body.tool else ()))
-        call = _ResearchCall(c.product_research_service, c.settings, body)
+        call = _ResearchCall(c.product_research_service, c.settings, body, c.research_paid_limit)
         with research_request(call.limit) as budget:
             if body.tool:
                 response = call.service.run_single_tool(
@@ -1023,7 +1130,10 @@ def create_app(
     async def stream(body: s.ProductResearchPipelineRequest) -> StreamingResponse:
         check_research_input(body.keyword, body.timeframe or "", *body.additional_params.values())
         return StreamingResponse(
-            _stream(_ResearchCall(c.product_research_service, c.settings, body), body),
+            _stream(
+                _ResearchCall(c.product_research_service, c.settings, body, c.research_paid_limit),
+                body,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

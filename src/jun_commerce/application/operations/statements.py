@@ -1,9 +1,13 @@
 """Match statements by batch and keep difference handling separate from cash receipts."""
 
+import csv
+import re
 from calendar import monthrange
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import date
 from hashlib import sha256
+from io import StringIO
 from json import dumps
 
 from jun_commerce.domain.profit_reconciliation import (
@@ -17,6 +21,8 @@ from jun_commerce.domain.profit_reconciliation import (
     refresh_month_end_profit,
 )
 from jun_commerce.domain.shared import Money
+from jun_commerce.domain.shared.control_plane import PermissionDenied
+from jun_commerce.infrastructure.repositories.operations import ChangedError
 
 from .reporting import Period, Row, Settlement, Shop, calculate, cents
 
@@ -71,6 +77,15 @@ def _batch(shop: Shop, batch: Settlement, history: History) -> Row:
         fingerprint = identity(row)
         changed = last.get("source", fingerprint) != fingerprint
         status = "pending" if changed else last.get("status", "pending")
+        recorded_by = verified_by = None
+        if not changed and status in {"review", "verified"}:
+            receipt = next((e for e in reversed(events) if e.get("action") == "receipt"), {})
+            recorded_by = receipt.get("recorded_by") or receipt.get("actor") or None
+            if status == "verified":
+                verification = next(
+                    (e for e in reversed(events) if e.get("action") == "verify"), {}
+                )
+                verified_by = verification.get("verified_by") or verification.get("actor")
         issues.append(
             row
             | dict(
@@ -82,6 +97,9 @@ def _batch(shop: Shop, batch: Settlement, history: History) -> Row:
                 version=len(events),
                 history=events,
                 status=status,
+                recorded_by=recorded_by,
+                verified_by=verified_by,
+                legacy_unattributed_receipt=status == "review" and recorded_by is None,
                 owner=last.get("owner"),
                 due=last.get("due") or (due.isoformat() if due else None),
                 recovered=last.get("recovered", 0) if status == "verified" else 0,
@@ -146,8 +164,35 @@ def statement_report(
     )
 
 
-def update_issue(item: Row, body: Row, owners: list[str]) -> Row:
+class SoDViolationError(PermissionDenied):
+    """Receipt recording and verification require separate accounts."""
+
+
+def update_issue(item: Row, body: Row, owners: list[str], *, actor: str | None = None) -> Row:
     action, status = body["action"], item["status"]
+    actor_name = (actor or "").strip()
+    attribution: Row = {}
+    if status == "review" and action != "verify":
+        raise ValueError("pending review requires independent verification")
+    if action == "receipt":
+        if not actor_name:
+            raise SoDViolationError("receipt requires authenticated actor")
+        attribution["recorded_by"] = actor_name
+    if action == "verify":
+        if status != "review":
+            raise ValueError("unsupported action")
+        if not actor_name:
+            raise SoDViolationError("verification requires authenticated reviewer")
+        recorder = item.get("recorded_by")
+        if recorder == actor_name:
+            raise SoDViolationError(
+                "Segregation of duties violation: reviewer must differ from receipt recorder"
+            )
+        if not recorder and (not item.get("owner") or actor_name == item["owner"]):
+            raise SoDViolationError(
+                "Legacy unattributed receipt requires an independent finance reviewer"
+            )
+        attribution.update(recorded_by=recorder, verified_by=actor_name)
     owner = body.get("owner") or item["owner"]
     due = body.get("due") or item["due"]
     reference = body.get("reference")
@@ -183,6 +228,7 @@ def update_issue(item: Row, body: Row, owners: list[str]) -> Row:
         action=action,
         note=body["note"],
         status=new,
+        **attribution,
         owner=owner,
         due=due,
         recovered=recovered,
@@ -309,4 +355,86 @@ def month_snapshot(shop: Shop, statement: Row, body: Row, today: date) -> Row:
         effective=effective,
         delta=adjustment.amount_delta.cents,
         after=cents(result.refreshed_snapshot.contribution_profit),
+    )
+
+
+def parse_evidence_import(
+    shop: Shop, bill: Row, body: Row, *, existing_references: set[str], imports: Sequence[Row] = ()
+) -> Row:
+    kind = body["evidence_type"]
+    if kind not in ("bank_receipt", "platform_dispute"):
+        raise ValueError("invalid evidence type")
+    required = {"reference", "evidence_date", "amount"}
+    optional = {"currency", "order_no", "issue_key", "batch_id", "summary"}
+    rows: list[Row] = []
+    if body["format"] == "csv" and body.get("items") is None:
+        content = body.get("csv_content")
+        if not isinstance(content, str) or len(content) > 200000:
+            raise ValueError("invalid CSV")
+        try:
+            reader = csv.DictReader(StringIO(content, newline=""), strict=True)
+            names = reader.fieldnames or []
+            if not required <= set(names) <= required | optional or len(set(names)) != len(names):
+                raise ValueError("invalid CSV columns")
+            for row in reader:
+                if len(rows) >= 200:
+                    raise ValueError("too many rows")
+                rows.append(row)
+        except csv.Error as exc:
+            raise ValueError("invalid CSV") from exc
+    elif body["format"] == "json" and body.get("csv_content") is None:
+        rows = body.get("items") or []
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 200:
+        raise ValueError("expected 1..200 rows")
+    issues = {i["key"] for i in bill["issues"]}
+    batches = {b["id"] for b in bill["batches"]}
+    seen: set[str] = set()
+    items: list[Row] = []
+    for raw in rows:
+        if (
+            not isinstance(raw, dict)
+            or not required <= raw.keys() <= required | optional
+            or any(
+                not isinstance(v, str) and (k in required or v is not None) for k, v in raw.items()
+            )
+        ):
+            raise ValueError("invalid evidence fields")
+        item: Row = {k: (v or "").strip() for k, v in raw.items() if v and v.strip()}
+        if not required <= item.keys():
+            raise ValueError("missing evidence fields")
+        ref = item["reference"]
+        if ref in seen:
+            raise ChangedError
+        seen.add(ref)
+        day = date.fromisoformat(item["evidence_date"])
+        if day.isoformat() != item["evidence_date"]:
+            raise ValueError("invalid date")
+        currency = item.setdefault("currency", shop.currency)
+        amount = item.pop("amount")
+        if currency != shop.currency or not re.fullmatch(r"-?[0-9]{1,15}(?:\.[0-9]{1,2})?", amount):
+            raise ValueError("invalid evidence amount")
+        item["amount_cents"] = Money.from_str(amount, currency).cents
+        if ("issue_key" in item and item["issue_key"] not in issues) or (
+            "batch_id" in item and item["batch_id"] not in batches
+        ):
+            raise ValueError("unknown evidence link")
+        items.append(item)
+    key = body.get("idempotency_key")
+    for prior in imports:
+        if key and prior["idempotency_key"] == key:
+            if prior["items"] != items or prior["evidence_type"] != kind:
+                raise ChangedError
+            return dict(prior, replayed=True)
+    if seen & existing_references:
+        raise ChangedError
+    return dict(
+        store_id=shop.store_id,
+        month=bill["month"],
+        evidence_type=kind,
+        imported_count=len(items),
+        items=items,
+        idempotency_key=key,
+        replayed=False,
+        external_bank_call=False,
+        auto_cost_reversal=False,
     )

@@ -1,6 +1,7 @@
 """Authenticated workbench projections and workflow commands."""
 
 import os
+import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -12,7 +13,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import AliasChoices, Field
 
 from jun_commerce.application.operations.advertising import AdScope, ad_report, inventory_horizon
 from jun_commerce.application.operations.followup import (
@@ -33,6 +34,7 @@ from jun_commerce.application.operations.reporting import (
 from jun_commerce.application.operations.statements import (
     month_snapshot,
     monthly_basis,
+    parse_evidence_import,
     statement_report,
     update_issue,
 )
@@ -40,6 +42,7 @@ from jun_commerce.application.profit_reconciliation_service import select_hypoth
 from jun_commerce.application.service_cases import canonical_rma_effect_key
 from jun_commerce.config import AccountSettings
 from jun_commerce.domain.ads_operations import BusinessModel
+from jun_commerce.domain.ads_operations.p2_operations import SearchTermReviewPolicy
 from jun_commerce.domain.profit_reconciliation import (
     DiscrepancyItem,
     EvidenceBackedHypothesisPack,
@@ -65,10 +68,11 @@ from jun_commerce.domain.profit_reconciliation.p1_analysis import (
     SensitivityFactor,
     run_single_factor_sensitivity,
 )
+from jun_commerce.domain.service_compliance import filter_applicable_rules
 from jun_commerce.domain.service_compliance.models import RMARecord, RMAStage
 from jun_commerce.domain.shared import LLMMessage, LLMPort, Money
 from jun_commerce.domain.shared.accounts import Account, FeatureCode, has_feature, require_feature
-from jun_commerce.domain.shared.control_plane import PermissionDenied
+from jun_commerce.domain.shared.control_plane import PermissionDenied, Role
 from jun_commerce.domain.supply_chain import PurchaseOrderStatus
 from jun_commerce.domain.supply_chain.replenishment import select_daily_avg
 from jun_commerce.infrastructure.repositories.operations import (
@@ -81,6 +85,7 @@ from jun_commerce.infrastructure.repositories.operations import (
 from . import schemas as s
 from .deps import AppContainer, SupplyScenario
 from .operations_source import dataset_namespace, read_stores
+from .service_runtime import knowledge_rules
 
 BASE = "/api/v1/operations/"
 POLICIES = {
@@ -94,6 +99,10 @@ POLICIES = {
         "refund",
         "statements",
         "resolve",
+        "evidence/import",
+        "evidence/list",
+        "search-policy/get",
+        "search-policy/upsert",
         "month",
         "fee",
         "ads",
@@ -200,6 +209,109 @@ class ExplainQuery(ProfitQuery):
 
 class HypothesesQuery(BillQuery):
     finance_owner: s.Text = "财务负责人"
+
+
+class EvidenceImport(BillQuery):
+    evidence_type: Literal["bank_receipt", "platform_dispute"]
+    format: Literal["csv", "json"]
+    items: list[Row] | None = Field(None, min_length=1, max_length=200)
+    csv_content: str | None = Field(None, max_length=200000)
+    idempotency_key: s.Text | None = None
+
+
+class SearchPolicy(StoreQuery):
+    version: int = Field(ge=0, strict=True)
+    brand_terms: list[s.Text]
+    trademarks: list[s.Text] = Field(
+        validation_alias=AliasChoices("trademarks", "competitor_trademarks")
+    )
+    prohibited_phrases: list[s.Text]
+    incompatible_attributes_by_sku: dict[s.Text, list[s.Text]] = {}
+    source: s.Text
+    policy_version: s.Text
+    linked_rule_ids: list[s.Text] = []
+    note: s.Text
+
+
+def _shop_region(shop: Shop) -> str | None:
+    prefix = re.split(r"[-_]", shop.store_id.strip().upper(), maxsplit=1)[0]
+    if prefix in {"US", "UK", "DE", "JP", "CA", "EU", "CN"}:
+        return prefix
+    regions = {"USD": "US", "GBP": "UK", "JPY": "JP", "CAD": "CA", "EUR": "EU", "CNY": "CN"}
+    return regions.get(shop.currency.strip().upper())
+
+
+def _available_rules(c: AppContainer, shop: Shop) -> dict[str, Row]:
+    svc = getattr(c, "service_compliance_service", None)
+    settings = getattr(c, "settings", None)
+    if svc is None or settings is None:
+        return {}
+    day = date.today() if settings.service_api_key else c.knowledge_date
+    with knowledge_rules(svc.knowledge_store, role=Role.CS_AGENT) as session:
+        return {
+            r.rule_id: dict(
+                rule_id=r.rule_id,
+                title=r.title,
+                version=r.version,
+                source=r.source,
+                section=r.section,
+            )
+            for r in filter_applicable_rules(
+                session.list_rules(),
+                as_of=day,
+                actor_role=Role.CS_AGENT,
+                region=_shop_region(shop),
+                category=c.category or None,
+            )[0]
+        }
+
+
+def _effective(c: AppContainer, db: OperationsStore, shop: Shop) -> tuple[Shop, Row]:
+    events = db.history(shop.store_id, "search_policy").get("default", [])
+    latest: Row = events[-1] if events else {}
+    data = shop.ads
+    policy = (data.policy if data else None) or SearchTermReviewPolicy()
+    attributes = dict(data.incompatible_attributes_by_sku) if data else {}
+    if latest and data:
+        attributes.update(
+            {k: tuple(v) for k, v in latest["incompatible_attributes_by_sku"].items()}
+        )
+        policy = replace(
+            policy,
+            competitor_trademarks=tuple(latest["trademarks"]),
+            prohibited_phrases=tuple(latest["prohibited_phrases"]),
+            source=latest["source"],
+            policy_version=latest["policy_version"],
+        )
+        data = replace(
+            data,
+            brand_terms=tuple(latest["brand_terms"]),
+            policy=policy,
+            incompatible_attributes_by_sku=attributes,
+        )
+        shop = replace(shop, ads=data)
+    available = _available_rules(c, shop)
+    linked = latest.get("linked_rule_ids", [])
+    active = [key for key in linked if key in available]
+    return shop, dict(
+        store_id=shop.store_id,
+        has_override=bool(events),
+        version=len(events),
+        brand_terms=data.brand_terms if data else (),
+        trademarks=policy.competitor_trademarks,
+        prohibited_phrases=policy.prohibited_phrases,
+        incompatible_attributes_by_sku=attributes,
+        source=policy.source,
+        policy_version=policy.policy_version,
+        linked_rule_ids=active,
+        active_linked_rules=[available[key] for key in active],
+        filtered_linked_rule_ids=[key for key in linked if key not in available],
+        available_knowledge_rules=list(available.values()),
+        updated_by=latest.get("actor"),
+        updated_at=latest.get("at"),
+        external_write=False,
+        auto_negative_keywords=False,
+    )
 
 
 class Resolution(BillQuery):
@@ -799,6 +911,96 @@ def bind_operations(
         bill["owners"] = _owners(current(), actor, shop, FeatureCode.PROFIT_RECONCILE)
         return bill
 
+    evidence_lock = threading.RLock()
+
+    @api.post(BASE + "evidence/import")
+    def import_evidence(request: Request, body: EvidenceImport) -> Row:
+        actor = request.state.account
+        shop = _shop(actor, body.store_id, FeatureCode.PROFIT_RECONCILE)
+        db = database()
+        with evidence_lock:
+            bill = _bill(db, shop, body.month)
+            imports = db.history(shop.store_id, "evidence_import").get(body.month, [])
+            refs = {item["reference"] for batch in imports for item in batch["items"]}
+            refs.update(r["id"] for b in bill["batches"] for r in b["receipts"])
+            event = parse_evidence_import(
+                shop, bill, body.model_dump(), existing_references=refs, imports=imports
+            )
+            if event["replayed"]:
+                return event
+            event["recorded_by"] = actor.username
+            try:
+                return db.append(
+                    shop.store_id,
+                    "evidence_import",
+                    body.month,
+                    len(imports),
+                    actor.username,
+                    event,
+                )
+            except ChangedError:
+                # A different worker may already have committed this same request.
+                if body.idempotency_key:
+                    latest = db.history(shop.store_id, "evidence_import").get(body.month, [])
+                    for prior in latest:
+                        if prior["idempotency_key"] == body.idempotency_key:
+                            return parse_evidence_import(
+                                shop,
+                                bill,
+                                body.model_dump(),
+                                existing_references=refs,
+                                imports=[prior],
+                            )
+                raise
+
+    @api.post(BASE + "evidence/list")
+    def list_evidence(request: Request, body: BillQuery) -> Row:
+        shop = _shop(request.state.account, body.store_id, FeatureCode.PROFIT_RECONCILE)
+        db = database()
+        _bill(db, shop, body.month)
+        batches = db.history(shop.store_id, "evidence_import").get(body.month, [])
+        return dict(
+            store_id=shop.store_id,
+            month=body.month,
+            batches=batches,
+            items=[i for b in batches for i in b["items"]],
+            external_bank_call=False,
+            auto_cost_reversal=False,
+        )
+
+    @api.post(BASE + "search-policy/get")
+    def get_policy(request: Request, body: StoreQuery) -> Row:
+        shop = _shop(request.state.account, body.store_id, FeatureCode.ADS_OPERATE)
+        return _effective(current(), database(), shop)[1]
+
+    @api.post(BASE + "search-policy/upsert")
+    def save_policy(request: Request, body: SearchPolicy) -> Row:
+        actor = request.state.account
+        shop = _shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        if not shop.ads or not body.incompatible_attributes_by_sku.keys() <= set(shop.products):
+            raise ValueError("invalid advertising scope")
+        for terms in (
+            body.brand_terms,
+            body.trademarks,
+            body.prohibited_phrases,
+            body.linked_rule_ids,
+            *body.incompatible_attributes_by_sku.values(),
+        ):
+            if len(terms) != len(set(terms)):
+                raise ValueError("duplicate policy entry")
+        if not set(body.linked_rule_ids) <= _available_rules(current(), shop).keys():
+            raise ValueError("ineligible knowledge rule")
+        db = database()
+        db.append(
+            shop.store_id,
+            "search_policy",
+            "default",
+            body.version,
+            actor.username,
+            body.model_dump(exclude={"version", "store_id"}),
+        )
+        return _effective(current(), db, shop)[1]
+
     @api.post(BASE + "resolve")
     def resolve(request: Request, body: Resolution) -> Row:
         actor = request.state.account
@@ -816,6 +1018,7 @@ def bind_operations(
             issue,
             body.model_dump(mode="json"),
             _owners(current(), actor, shop, FeatureCode.PROFIT_RECONCILE),
+            actor=actor.username,
         )
         return database().append(
             shop.store_id, "issue", body.key, body.version, actor.username, event
@@ -880,11 +1083,13 @@ def bind_operations(
     def advertising(request: Request, body: AdQuery) -> Row:
         actor = request.state.account
         shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        shop, meta = _effective(current(), database(), shop)
         report = ad_report(
             shop,
             body.scope(shop),
             finance=has_feature(actor, FeatureCode.PROFIT_RECONCILE),
             group=body.group,
+            search_policy_meta=meta,
             live_inventory=_live_inventory(current(), shop, shops),
         )
         report["owners"] = _owners(current(), actor, shop, FeatureCode.ADS_OPERATE)
@@ -894,6 +1099,7 @@ def bind_operations(
     def create_task(request: Request, body: NewTask) -> Row:
         actor = request.state.account
         shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        shop, _ = _effective(current(), database(), shop)
         live = _live_inventory(current(), shop, shops)
         owners = _owners(current(), actor, shop, FeatureCode.ADS_OPERATE)
         task = make_task(
@@ -923,6 +1129,7 @@ def bind_operations(
     def tasks(request: Request, body: StoreQuery) -> Row:
         actor = request.state.account
         shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        shop, _ = _effective(current(), database(), shop)
         live = _live_inventory(current(), shop, shops)
         history = database().history(shop.store_id, "task")
         items = [
@@ -946,6 +1153,7 @@ def bind_operations(
     def task_action(request: Request, body: TaskAction) -> Row:
         actor = request.state.account
         shop, shops = _scoped_shop(actor, body.store_id, FeatureCode.ADS_OPERATE)
+        shop, _ = _effective(current(), database(), shop)
         live = _live_inventory(current(), shop, shops)
         db = database()
         plane = current().control_plane
@@ -979,6 +1187,7 @@ def bind_operations(
         account: Account = request.state.account
         require_feature(account, FeatureCode.MANAGEMENT_VIEW)
         _, stores, shops = _scope(account)
+        stores = [_effective(current(), database(), store)[0] for store in stores]
         shop = next((store for store in stores if store.store_id == body.store_id), None)
         if shop is None:
             raise PermissionDenied("store")
@@ -1028,6 +1237,7 @@ def bind_operations(
         for shop in stores:
             if sample and shop.store_id != "US-DEMO":
                 continue
+            shop, _ = _effective(current(), db, shop)
             live = _live_inventory(current(), shop, shops)
             tasks = (
                 [

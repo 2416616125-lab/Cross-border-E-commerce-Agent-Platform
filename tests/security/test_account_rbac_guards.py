@@ -338,7 +338,7 @@ def test_route_policies_are_exhaustive_and_default_deny() -> None:
     routes = {
         (method, route.path)
         for route in app.routes
-        if route.path.startswith(("/api/v1/", "/data-lab/knowledge/", "/health"))
+        if route.path.startswith(("/api/v1/", "/data-lab/", "/health"))
         for method in route.methods
     }
     assert routes == set(_ROUTE_POLICIES)
@@ -455,3 +455,95 @@ def test_supply_chain_read_matrix(branch: str) -> None:
         check(_login(client, "ops_demo"), 403 if branch == "ledger" else 200)
         if branch == "ledger":
             check(maintainer, 200)
+
+
+def test_runtime_settings_are_versioned_and_allowlisted() -> None:
+    from jun_commerce.interfaces.api.admin_config import ALLOWED_RUNTIME_CONFIG_FIELDS
+
+    path = "/api/v1/admin/runtime-config"
+    with TestClient(create_app()) as client:
+        headers = _login(client, "admin")
+        initial = client.get(path, headers=headers).json()
+        assert set(initial) == ALLOWED_RUNTIME_CONFIG_FIELDS | {
+            "updated_at",
+            "updated_by",
+            "persisted",
+            "version",
+            "secrets_managed_via_env",
+        }
+        values = {k: initial[k] for k in ALLOWED_RUNTIME_CONFIG_FIELDS}
+        values.update(expected_version=initial["version"], research_max_paid_requests=12)
+        for invalid in (
+            {"default_target_profit_margin": 0.25},
+            {"cache_ttl_hours": True},
+            {"database_url": "invalid"},
+        ):
+            assert client.put(path, headers=headers, json=values | invalid).status_code == 422
+        saved = client.put(path, headers=headers, json=values)
+        assert saved.status_code == 200 and saved.json()["research_max_paid_requests"] == 12
+        assert client.put(path, headers=headers, json=values).status_code == 409
+        assert client.get(path, headers=headers).json() == saved.json()
+
+
+def test_data_lab_requires_one_key_and_ignores_role_overrides() -> None:
+    from jun_commerce.domain.shared.control_plane import Role
+    from jun_commerce.infrastructure.knowledge import load_golden_service_cases
+
+    key = next(k for k, v in load_golden_service_cases().api_keys.items() if v is Role.CS_AGENT)
+    path = "/data-lab/documents"
+    with TestClient(create_app()) as client:
+        assert client.get(path, headers=_login(client, "admin")).status_code == 401
+        assert client.get(path, headers=[("x-api-key", key)] * 2).status_code == 401
+        assert client.get(path, headers={"x-api-key": "invalid"}).status_code == 403
+        headers = {"x-api-key": key, "x-role": "admin"}
+        listing = client.get(path + "?role=admin", headers=headers).json()
+        assert listing["role"] == Role.CS_AGENT.value
+        assert all(not d["name"].endswith("-restricted.md") for d in listing["documents"])
+        for name in ("after-sales-manual-restricted.md", "unknown.md", "AGENTS.md"):
+            missing = client.get(path + "/" + name, headers=headers)
+            assert missing.status_code == 404 and missing.json() == {"detail": "Document not found"}
+        report = client.get("/data-lab/warehouse/tables", headers=headers).json()
+        assert {t["table_name"] for t in report["tables"]} == {
+            "knowledge_rules",
+            "rma_records",
+            "service_conversation_turns",
+        }
+
+
+def test_operations_import_replay_and_policy_version() -> None:
+    base = "/api/v1/operations/"
+    with TestClient(create_app()) as client:
+        headers = _login(client, "ops_demo")
+        store = {"store_id": "US-DEMO"}
+        month = store | {"month": "2026-12"}
+        fields = month | {"evidence_type": "bank_receipt", "idempotency_key": "receipt-replay"}
+        item = {"reference": "import-101", "evidence_date": "2026-12-13", "amount": "10.05"}
+        path = base + "evidence/import"
+        saved = client.post(
+            path, headers=headers, json=fields | {"format": "json", "items": [item]}
+        )
+        assert saved.status_code == 200 and saved.json()["items"][0]["amount_cents"] == 1005
+        csv = "reference,evidence_date,amount\nimport-101,2026-12-13,10.05"
+        replay = client.post(
+            path, headers=headers, json=fields | {"format": "csv", "csv_content": csv}
+        )
+        assert replay.json()["replayed"]
+        conflict = fields | {"format": "json", "items": [item | {"amount": "10.06"}]}
+        assert client.post(path, headers=headers, json=conflict).status_code == 409
+        listing = client.post(base + "evidence/list", headers=headers, json=month).json()
+        assert listing["items"] == saved.json()["items"]
+        policy = client.post(base + "search-policy/get", headers=headers, json=store).json()
+        update = store | dict(
+            version=policy["version"],
+            brand_terms=["Example"],
+            trademarks=["Other"],
+            prohibited_phrases=["unverified"],
+            source="manual",
+            policy_version="v2",
+            note="review",
+        )
+        path = base + "search-policy/upsert"
+        invalid = update | {"linked_rule_ids": ["missing-rule"]}
+        assert client.post(path, headers=headers, json=invalid).status_code == 422
+        assert client.post(path, headers=headers, json=update).json()["brand_terms"] == ["Example"]
+        assert client.post(path, headers=headers, json=update).status_code == 409

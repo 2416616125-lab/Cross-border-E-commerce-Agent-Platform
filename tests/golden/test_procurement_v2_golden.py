@@ -1,7 +1,9 @@
+import json
 from dataclasses import replace
 
 from jun_commerce.domain.procurement_v2.models import ProfitMetric
-from jun_commerce.domain.procurement_v2.planner import plan_procurement_v2
+from jun_commerce.domain.procurement_v2.planner import parse_procurement_goal, plan_procurement_v2
+from jun_commerce.infrastructure.llm.stub import StubLLMAdapter
 from jun_commerce.infrastructure.repositories.procurement_v2_golden import load_procurement_v2_cases
 
 
@@ -94,3 +96,29 @@ def test_margin_priority_and_arrival_window():
             if lead:
                 assert "late arrival" in line.deferred_risk
                 assert line.deferred_risk in option.uncovered_risk_summary
+
+
+def test_conversational_goal_matches_budget_insufficient():
+    case = load_procurement_v2_cases()["budget_insufficient"]
+    expected = _run("budget_insufficient")
+    query = (
+        "下个月旺季来了，帮我看看未来30天哪些高利润爆款要补货，"
+        "采购预算控制在10万人民币以内，按单位贡献利润给我一个方案"
+    )
+    fields = dict(
+        horizon_days=30,
+        budget_limit=100000,
+        budget_currency="CNY",
+        priority="high_profit",
+        profit_metric="unit_contribution_margin",
+    )
+    spy = StubLLMAdapter(responses=[json.dumps(fields)])
+    for model in (spy, None):
+        goal = parse_procurement_goal(query, llm=model)
+        result = plan_procurement_v2(
+            goal, case.port.list_sku_facts(case.as_of), data_port=case.port
+        )
+        assert result.status == "planned" and result.executed_orders == 0
+        assert result.recommended_plan_id == expected.recommended_plan_id
+        assert result.plans == expected.plans
+    assert len(spy.calls) == 1

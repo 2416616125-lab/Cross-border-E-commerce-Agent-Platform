@@ -12,6 +12,22 @@ US = Marketplace.US
 LISTING = '{"organic_results":[{"asin":"B001","title":"Lamp","price":"$12"}]}'
 
 
+@pytest.mark.parametrize(
+    "requested,expected", [(None, 4), (-1, 0), (0, 0), (1, 1), (4, 4), (8, 8), (12, 12), (99, 12)]
+)
+def test_elastic_request_limit(requested, expected):
+    with research_request(requested) as budget:
+        with research_request() as nested:
+            assert budget is nested and nested.limit == expected
+            with research_request(1), research_request(99):
+                assert nested.limit == min(expected, 1)
+            assert budget.limit == expected
+        for _ in range(expected):
+            budget.reserve("supplier")
+        with pytest.raises(http_scrapers._LimitReachedError):
+            budget.reserve("supplier")
+
+
 def provider(transport, key="test-account", retries=0):
     return HttpResearchDataProvider(
         transport=transport,
@@ -148,3 +164,32 @@ def test_supplier_platforms_match_their_own_attempts(limit):
     assert budget.attempts == ["search_1688", "alibaba_search"][:limit]
     assert budget.outcomes == ["success", "empty"][:limit]
     assert budget.limited == (limit == 1)
+
+
+@pytest.mark.parametrize(
+    "raw", [True, False, None, "-1", "13", "1.0", "1e1", "１２", " 8", "true", "abc"]
+)
+def test_invalid_server_limit(raw):
+    from jun_commerce.config import Settings
+
+    settings = Settings(_env_file=None, research_data_mode="http")
+    with pytest.raises(ValueError, match="Invalid RESEARCH_ELASTIC_MAX_PAID_REQUESTS"):
+        http_scrapers.resolve_research_paid_limit(
+            settings, env={"RESEARCH_ELASTIC_MAX_PAID_REQUESTS": raw}
+        )
+
+
+@pytest.mark.parametrize("limit", [0, 4, 8, 12])
+def test_validated_budget_is_inherited(limit, monkeypatch):
+    from jun_commerce.config import Settings
+
+    settings = Settings(_env_file=None, research_data_mode="http", research_max_paid_requests=3)
+    key = "RESEARCH_ELASTIC_MAX_PAID_REQUESTS"
+    for env in ({}, {key: "  "}):
+        assert http_scrapers.resolve_research_paid_limit(settings, env=env) == 3
+    monkeypatch.setenv(key, str(limit))
+    with (
+        research_request(http_scrapers.resolve_research_paid_limit(settings)),
+        research_request() as budget,
+    ):
+        assert budget.limit == limit

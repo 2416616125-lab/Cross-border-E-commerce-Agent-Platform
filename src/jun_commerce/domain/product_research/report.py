@@ -202,6 +202,80 @@ def _plain(value: object, seen: frozenset[int] = frozenset(), *, strict: bool = 
     return "[unsupported]"
 
 
+_EN_SOURCES = {
+    "市场、趋势、竞品、利润与供应商样本": "Market, trends, competitors, profit and suppliers",
+    "用户评分参数": "User scoring inputs",
+    "采集失败": "collection failed",
+    "Autocomplete 采集失败": "Autocomplete collection failed",
+    "Amazon 详情": "Amazon product details",
+    "Amazon 搜索": "Amazon search",
+    "Amazon 评论": "Amazon reviews",
+    "本地报价表": "local catalog",
+    "ERP 供应商库（缺失平台按 CNY→1688、USD→Alibaba 分组，缺失评分以 0 占位）": (
+        "ERP catalog (missing platform inferred from currency: CNY to 1688, USD to Alibaba, "
+        "missing rating shown as 0)"
+    ),
+}
+
+
+def _english_source(source: str) -> str:
+    parts = []
+    for part in source.split(" / "):
+        suffix = ""
+        for label, translation in (
+            ("（采集失败或无样本）", " (collection failed or no samples)"),
+            ("（采集失败）", " (collection failed)"),
+            ("（缺失营收以 0 占位）", " (missing revenue shown as 0)"),
+        ):
+            if part.endswith(label):
+                part = part.removesuffix(label)
+                suffix = translation + suffix
+        parts.append(_EN_SOURCES.get(part, part) + suffix)
+    return " / ".join(parts)
+
+
+_EN_IMPROVEMENTS = {
+    "增加连接稳定性与断线重连测试": "Test connection stability and reconnection",
+    "调整握持曲线并开展长时试用": "Adjust grip contours and run extended trials",
+    "更换静音开关并复测噪声": "Fit quiet switches and retest noise",
+    "加强出厂检查与跌落测试": "Improve outgoing inspections and drop tests",
+    "优化待机功耗并验证续航": "Reduce standby power and verify battery life",
+    "优化响应延迟并测试高负载表现": "Reduce latency and test under heavy load",
+    "改进外壳用料与表面处理": "Improve housing materials and finish",
+    "增加连接稳定性测试": "Test connection stability",
+    "降低运行噪声并复测": "Reduce operating noise and retest",
+    "增加耐久测试": "Add durability tests",
+}
+
+
+def english_improvement(text: str) -> str:
+    prefix = "核查并改进样本反馈："
+    if text.startswith(prefix):
+        return "Investigate review feedback: " + text[len(prefix) :]
+    return _EN_IMPROVEMENTS.get(text, text)
+
+
+def _english_stage(stage: dict[str, object]) -> None:
+    source = stage.get("source")
+    if isinstance(source, str):
+        stage["source"] = _english_source(source)
+    for key in ("evidence", "error"):
+        value = stage.get(key)
+        if isinstance(value, str):
+            stage[key] = _english_evidence(value)
+    data = stage.get("data")
+    if isinstance(data, dict):
+        suggestions = data.get("improvement_suggestions")
+        if isinstance(suggestions, list):
+            data["improvement_suggestions"] = [
+                english_improvement(item) if isinstance(item, str) else item for item in suggestions
+            ]
+        for key in ("note", "fx_note", "estimation_note", "referral_rate_basis", "advice"):
+            value = data.get(key)
+            if isinstance(value, str):
+                data[key] = _english_evidence(value)
+
+
 def build_report_fallback_payload(
     keyword: str,
     marketplace: Marketplace,
@@ -217,18 +291,11 @@ def build_report_fallback_payload(
         if early_stop and isinstance(stop, dict):
             stop["message"], stop["recommendation"] = _english_stop(early_stop, stage_results)
         if isinstance(stages, dict):
-            for stage, result in stages.items():
-                if not isinstance(result, dict):
-                    continue
-                for key in ("evidence", "error"):
-                    value = result.get(key)
-                    if isinstance(value, str):
-                        result[key] = _english_evidence(value)
-                data = result.get("data")
-                if stage in {"market_overview", "trend", "profit"} and isinstance(data, dict):
-                    note = data.get("note")
-                    if isinstance(note, str):
-                        data["note"] = _english_evidence(note)
+            for stage in stages.values():
+                if isinstance(stage, dict):
+                    _english_stage(stage)
+        if error:
+            error = _english_evidence(error)
     return {
         "keyword": keyword,
         "marketplace": marketplace.value,
@@ -298,43 +365,69 @@ def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple
             f"{v:.1%}" if v is not None else "—"
             for v in (data.positive_ratio, data.neutral_ratio, data.negative_ratio)
         )
+
+        def join_points(points: tuple[str, ...]) -> str:
+            return ", ".join(p for p in points if not en or not re.search("[一-鿿]", p))
+
         review_values = (
             str(data.total_reviews),
             f"{data.average_rating:.2f}" if data.average_rating is not None else missing,
             ", ".join(f"{star}★ {count}" for star, count in data.rating_distribution.items()),
             ratios,
-            ", ".join(data.praise_points),
-            ", ".join(data.pain_points),
-            ", ".join(data.improvement_suggestions),
+            join_points(data.praise_points),
+            join_points(data.pain_points),
+            ", ".join(
+                english_improvement(item) if en else item for item in data.improvement_suggestions
+            ),
         )
         items = tuple(f"{k} {v or '—'}" for k, v in zip(review_labels, review_values, strict=True))
-        return (" · ".join(items[:2]), *items[2:])
+        label = ""
+        if data.insight_source == "llm_assisted":
+            label = "Model-assisted themes" if en else "模型辅助归纳"
+        return (" · ".join(items[:2]), *items[2:], label)
     if isinstance(data, KeywordResearchAnalysis):
         volume = "volume" if en else "搜索量"
         tail = "long tail" if en else "长尾"
         core = "core" if en else "核心"
-        return (
-            tuple(
-                f"{m.keyword} · {tail if m.is_long_tail else core} · "
-                f"{volume} {m.search_volume:,} · "
-                f"{m.competition.value if en else '竞争' + _LEVELS[m.competition.value]} · "
-                f"CPC {show(m.suggested_cpc)}"
-                for m in data.keywords
-            )
-            or "—"
+        note = _english_evidence(data.estimation_note) if en else data.estimation_note
+        rows = tuple(
+            f"{m.keyword} · {tail if m.is_long_tail else core} · "
+            f"{volume} {m.search_volume:,} · "
+            f"{m.competition.value if en else '竞争' + _LEVELS[m.competition.value]} · "
+            f"CPC {show(m.suggested_cpc)}"
+            for m in data.keywords
         )
+        return (note, *rows) if note else rows or "—"
     if isinstance(data, SupplierSourcingAnalysis):
         revenue = "est. revenue" if en else "预估营收"
         moq = "MOQ" if en else "起订量 MOQ"
-        return (
-            tuple(
-                f"{o.supplier_name} ({o.platform}) · {show(o.unit_price)} · {moq} {o.moq:,} · "
+
+        def supplier_label(name: str, index: int) -> str:
+            return f"Supplier {index}" if en and re.search("[㐀-鿿]", name) else name
+
+        lines = []
+        if data.fx_note:
+            note = _english_evidence(data.fx_note) if en else data.fx_note
+            if en and data.fx_source and re.search("[㐀-鿿]", data.fx_source):
+                note = note.replace(data.fx_source, "FX provider")
+            lines.append(("Exchange rate · " if en else "汇率依据 · ") + note)
+        elif data.fx_rate is not None:
+            lines.append(f"FX {data.fx_rate} · {data.fx_source} · {data.fx_date}")
+        for index, o in enumerate((*data.offers, *data.unconverted_offers), 1):
+            price = show(o.unit_price)
+            if index > len(data.offers):
+                price += " (unconverted)" if en else "（未折算）"
+            elif o.converted_unit_price:
+                label = "converted" if en else "折算参考价"
+                price += f" · {label} {show(o.converted_unit_price)}"
+            line = (
+                f"{supplier_label(o.supplier_name, index)} ({o.platform}) · "
+                f"{price} · {moq} {o.moq:,} · "
                 f"★{o.store_rating} · {revenue} {show(o.revenue_estimate)} · "
                 f"{o.contact_info} {o.url}"
-                for o in data.offers
             )
-            or "—"
-        )
+            lines.append(re.sub("[㐀-鿿]+", "—", line) if en else line)
+        return tuple(lines) or "—"
     if isinstance(data, CompositeScoreAnalysis):
         factors = " · ".join(
             f"{k if en else _DIMENSIONS[k]} {v:.2f} × {data.weights[k]:.0%}"
@@ -442,13 +535,26 @@ def _describe(data: object, en: bool, *, uncertain: bool = False) -> str | tuple
         if data.profit_margin is not None and data.profit_margin_pct is not None:
             ratio = f"{data.profit_margin:.6f}".rstrip("0").rstrip(".")
             fees[-1] = f"{fee_labels[-1]} {ratio} ({data.profit_margin_pct:.2f}%)"
-        return (" · ".join(fees[8:]), " · ".join(fees[:3]), " · ".join(fees[3:8]))
+        return (
+            " · ".join(fees[8:]),
+            " · ".join(fees[:3]),
+            " · ".join(fees[3:8]),
+            data.referral_estimate_note(en),
+        )
     if isinstance(data, Mapping) and not data:
         return "No results" if en else "暂无结果"
     return show(data)
 
 
 _EN_EVIDENCE = {
+    "搜索词、搜索量与建议 CPC 均为站点预设估算占位值，非实采流量信号": (
+        "Terms, volume and suggested CPC are site estimates, not observed traffic."
+    ),
+    "搜索词为实采建议，搜索量、竞争度与建议 CPC 为站点基准估算占位值，非实采量价": (
+        "Observed suggestions. Volume, competition and suggested CPC are site estimates."
+    ),
+    "基于买家摘要摘录匹配卖点与痛点（缺逐条星级）": "Themes from unrated review excerpts",
+    "按星级统计情感并结合无星级摘录匹配评论关键词": "Ratings and unrated review excerpts",
     "类目树，BSR 与规模为估计值": "Category tree with estimated BSR and size",
     "未找到类目": "No matching category",
     "按星级统计情感并匹配评论关键词": "Sentiment by rating and review keyword matches",
@@ -479,6 +585,23 @@ _EN_EVIDENCE = {
 
 
 def _english_evidence(text: str) -> str:
+    if text.startswith("上游部分采集失败或降级"):
+        return "Incomplete scoring evidence due to degraded upstream inputs"
+    if "缺失汇率，已降级" in text and not text.startswith("部分采集失败"):
+        return (
+            text.replace("缺失汇率，已降级：", "Missing exchange rate: ")
+            .replace(" 条 ", " ")
+            .replace(" 报价未折算至 ", " offers not converted to ")
+        )
+    if text.endswith("；模型辅助归纳"):
+        return _english_evidence(text.removesuffix("；模型辅助归纳")) + ". Model-assisted themes"
+    if text.startswith("采集失败，无可用样本："):
+        return "Collection failed, no usable samples"
+    if text.startswith("部分采集失败"):
+        return "Partial collection failure"
+    detail, separator, estimate = text.rpartition("; ")
+    if separator and estimate.startswith(("未精确命中类目", "按父类 ")):
+        return _english_evidence(detail)
     for prefix, translation in (
         ("P1 未注册评论工具，ASIN:", "P1 review tool unavailable, ASIN:"),
         ("缺少费率表版本 ", "Missing fee schedule version "),
@@ -516,7 +639,9 @@ def _english_stop(stop: EarlyStopDecision, results: Results) -> tuple[str, str]:
     if stop.reason_code == "trend_down":
         metrics = _describe(data, True) if isinstance(data, TrendAnalysis) else "Downward trend"
         if isinstance(metrics, tuple):
-            metrics = " · ".join(metrics[:2])
+            metrics = " / ".join(metrics[:2]).translate(
+                str.maketrans({"·": "/", "→": "to", "—": "N/A"})
+            )
         return f"{metrics}.", "Do not proceed with this product."
     target = stop.target_profit_margin
     threshold = f"Target margin {target}." if target is not None else ""
@@ -643,8 +768,9 @@ def render_research_report(
             if r.error and r.error != r.evidence:
                 evidence += " · " + evidence_text(r.error)
             level = r.confidence.value if en else _LEVELS[r.confidence.value]
+            source = _english_source(r.source) if en else r.source
             lines.append(
-                f"| {_cell(r.source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
+                f"| {_cell(source)} | {_cell(evidence)} | {level} | {_timestamp(r.updated_at)} |"
             )
         if not results:
             lines.append("| — | — | low | — |")

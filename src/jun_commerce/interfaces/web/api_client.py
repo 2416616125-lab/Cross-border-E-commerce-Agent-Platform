@@ -1,9 +1,9 @@
 """Typed JSON contracts shared by the local and HTTP workbenches."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date
 from types import TracebackType
-from typing import Any, NotRequired, Self, TypeVar
+from typing import Any, Literal, NotRequired, Self, TypeVar
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -254,8 +254,13 @@ class WorkbenchApiClient:
         case_id: str | None = None,
         query: dict[str, str] | None = None,
         key: str | None = None,
+        method: Literal["POST", "PUT"] = "POST",
     ) -> T:
-        headers = self._headers(key)
+        headers = (
+            {"X-API-Key": key}
+            if path.startswith("/data-lab/") and key is not None
+            else self._headers(key)
+        )
         if body is None:
             params = dict(query or {})
             if module is not None:
@@ -269,7 +274,9 @@ class WorkbenchApiClient:
                 if isinstance(body, dict)
                 else body.model_dump(mode="json", exclude_unset=True, by_alias=True)
             )
-            if path in LLM_PATHS and isinstance(self._client, httpx.Client):
+            if method == "PUT":
+                response = self._client.put(path, headers=headers, json=payload)
+            elif path in LLM_PATHS and isinstance(self._client, httpx.Client):
                 timeout = (
                     _RESEARCH_TIMEOUT
                     if isinstance(body, s.ProductResearchChatRequest)
@@ -281,7 +288,7 @@ class WorkbenchApiClient:
         self._check(
             response.status_code,
             path,
-            "GET" if body is None else "POST",
+            "GET" if body is None else method,
             response.headers.get("Retry-After"),
         )
         adapter: TypeAdapter[T] = TypeAdapter(schema)
@@ -292,6 +299,9 @@ class WorkbenchApiClient:
 
     def list_tools(self, module: str | None = None) -> Catalog:
         return self._request("/api/v1/tools", Catalog, module=module)
+
+    def research_handoff(self, payload: Mapping[str, object]) -> dict[str, Any]:
+        return self._request("/api/v1/product-research/handoff", Row, dict(payload))
 
     def save_research_history(self, item: Snapshot, kind: str, status: str) -> None:
         self._request(
@@ -358,6 +368,45 @@ class WorkbenchApiClient:
 
     def operations(self, endpoint: str, **fields: object) -> dict[str, Any]:
         return self._request("/api/v1/operations/" + _segment(endpoint), dict[str, Any], fields)
+
+    def operations_evidence_import(self, **fields: object) -> dict[str, Any]:
+        return self._request("/api/v1/operations/evidence/import", dict[str, Any], fields)
+
+    def operations_evidence_list(self, store_id: str, month: str) -> dict[str, Any]:
+        return self._request(
+            "/api/v1/operations/evidence/list", dict[str, Any], dict(store_id=store_id, month=month)
+        )
+
+    def operations_search_policy_get(self, store_id: str) -> dict[str, Any]:
+        return self._request(
+            "/api/v1/operations/search-policy/get", dict[str, Any], dict(store_id=store_id)
+        )
+
+    def operations_search_policy_upsert(self, **fields: object) -> dict[str, Any]:
+        return self._request("/api/v1/operations/search-policy/upsert", dict[str, Any], fields)
+
+    def admin_get_runtime_config(self) -> Row:
+        return self._request("/api/v1/admin/runtime-config", Row)
+
+    def admin_update_runtime_config(self, **fields: object) -> Row:
+        return self._request("/api/v1/admin/runtime-config", Row, fields, method="PUT")
+
+    def data_lab_knowledge_status(self, *, api_key: str | None = None) -> Row:
+        return self._request("/data-lab/knowledge/status", Row, key=api_key)
+
+    def data_lab_documents(self, *, api_key: str | None = None) -> Row:
+        return self._request("/data-lab/documents", Row, key=api_key)
+
+    def data_lab_document(self, name: str, *, api_key: str | None = None) -> bytes:
+        path = "/data-lab/documents/" + _segment(name)
+        response = self._client.get(
+            path, headers={"X-API-Key": api_key} if api_key is not None else {}
+        )
+        self._check(response.status_code, path, "GET", response.headers.get("Retry-After"))
+        return response.content
+
+    def data_lab_warehouse_tables(self, *, api_key: str | None = None) -> Row:
+        return self._request("/data-lab/warehouse/tables", Row, key=api_key)
 
     def procurement_plans(self) -> list[Row]:
         return self._request("/api/v1/procurement/plans", list[Row])

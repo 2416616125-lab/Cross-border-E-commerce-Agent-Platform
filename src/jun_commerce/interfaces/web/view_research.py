@@ -1,11 +1,13 @@
+import hashlib
 import json
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -21,6 +23,7 @@ from jun_commerce.domain.product_research.intent import normalize_timeframe, par
 from jun_commerce.domain.product_research.models import PIPELINE_STAGE_ORDER, Marketplace, SizeTier
 from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.money import Money
+from jun_commerce.infrastructure.scrapers.http_scrapers import ELASTIC_MAX_PAID_RESEARCH_REQUESTS
 from jun_commerce.interfaces.api.schemas import (
     ProductResearchChatRequest,
     ProductResearchChatResponse,
@@ -51,6 +54,7 @@ from jun_commerce.interfaces.web.presentation import (
     svg_uri,
 )
 from jun_commerce.interfaces.web.research_history import (
+    ARCHIVABLE_KINDS,
     ArchivedChat,
     CustomTargetError,
     Record,
@@ -134,28 +138,48 @@ def _result_table(ui: ModuleType, label: str, rows: list[dict[str, Any]]) -> Non
 def _show_research_data(ui: ModuleType, data: object) -> None:
     if not isinstance(data, Mapping):
         return
-    if data.get("offers"):
-        ui.text(f"可用供应商报价 {len(data['offers'])} 条")
-        _result_table(
-            ui,
-            "供应商",
-            [
+    if data.get("offers") or data.get("unconverted_offers") or data.get("fx_note"):
+        offers = data.get("offers") or ()
+        pending = data.get("unconverted_offers") or ()
+        if data.get("fx_note"):
+            ui.caption(_report_text(data["fx_note"]))
+        elif data.get("fx_rate"):
+            ui.caption(f"汇率 {data['fx_rate']} · {data.get('fx_source')} · {data.get('fx_date')}")
+        if pending:
+            ui.info(f"缺少匹配汇率，另有 {len(pending)} 条报价未折算，未参与比价。")
+        converted = any(o.get("converted_unit_price") for o in offers)
+        if not offers and not pending:
+            return
+        ui.text(f"可用供应商报价 {len(offers)} 条")
+        rows = []
+        for index, offer in enumerate((*offers, *pending)):
+            row = {
+                "平台": offer.get("platform", "—"),
+                "供应商": offer.get("supplier_name") or "—",
+                "报价": _price(offer.get("unit_price")),
+            }
+            if converted or pending:
+                row["折算参考价"] = (
+                    "未折算"
+                    if index >= len(offers)
+                    else _price(offer.get("converted_unit_price") or offer.get("unit_price"))
+                )
+            row.update(
                 {
-                    "平台": offer.get("platform", "—"),
-                    "供应商": offer.get("supplier_name") or "—",
-                    "报价": _price(offer.get("unit_price")),
                     "最小起订量": offer.get("moq", "—"),
                     "店铺评分": offer.get("store_rating"),
                     "预估营收": _price(offer.get("revenue_estimate")),
                     "联系信息": offer.get("contact_info"),
                     "商品链接": offer.get("url"),
                 }
-                for offer in data["offers"]
-            ],
-        )
+            )
+            rows.append(row)
+        _result_table(ui, "供应商", rows)
         return
     if data.get("keywords"):
         label = "预设扩展词" if data.get("used_fallback") else "建议关键词"
+        if data.get("metrics_estimated"):
+            ui.caption(data.get("estimation_note") or "搜索量、竞争度与建议 CPC 为估算值")
         ui.text(label + " · " + "、".join(item["keyword"] for item in data["keywords"]))
         return
     if "competitors" in data:
@@ -336,6 +360,8 @@ def _tool_details(ui: ModuleType, data: Mapping[str, object]) -> None:
             "net_profit": "净利润",
         }
         ui.subheader("扣费范围表", anchor=False)
+        if data.get("referral_rate_estimated"):
+            ui.caption("销售佣金按父类或站点默认费率估算，请核对具体商品费率。")
         ui.dataframe(
             [{"项目": label, "金额": _price(data.get(key))} for key, label in scope.items()],
             hide_index=True,
@@ -912,7 +938,13 @@ def _access(
     limit = settings.get("research_max_paid_requests")
     quota = 0
     if settings.get("paid_search_available") is True and type(limit) is int and limit > 0:
-        quota = min(limit, MAX_PAID_RESEARCH_REQUESTS)
+        raw_ceiling = settings.get("research_paid_request_ceiling")
+        ceiling = (
+            min(raw_ceiling, ELASTIC_MAX_PAID_RESEARCH_REQUESTS)
+            if type(raw_ceiling) is int and raw_ceiling >= 0
+            else MAX_PAID_RESEARCH_REQUESTS
+        )
+        quota = min(limit, ceiling)
     # The API owns the model configuration. Explicit tools bypass intent classification.
     provider = ""
     model = settings.get("llm_provider")
@@ -1060,7 +1092,9 @@ def _show_step(row: dict[str, Any]) -> None:
         st.warning(_detail_text(row["error"]))
     if isinstance(data, dict):
         if data.get("keywords"):
-            headers = ["搜索词", "分组", "搜索量", "竞争度", "建议点击成本"]
+            if data.get("estimation_note"):
+                st.caption(data["estimation_note"])
+            headers = ["搜索词", "分组", "搜索量", "竞争度", "建议点击成本", "量价来源"]
             rows = [
                 (
                     v.get("keyword"),
@@ -1068,6 +1102,7 @@ def _show_step(row: dict[str, Any]) -> None:
                     v.get("search_volume"),
                     option(str(v.get("competition") or "—")),
                     _price(v.get("suggested_cpc")),
+                    "站点估算" if v.get("metrics_estimated") else "样本",
                 )
                 for v in data["keywords"]
             ]
@@ -1088,6 +1123,8 @@ def _stage_metric(row: dict[str, Any]) -> str:
         return "降级"
     if row.get("status") == "failed":
         return ""
+    if data.get("metrics_estimated"):
+        return "量价估算"
     if (median := (data.get("price_stats") or {}).get("median")) is not None:
         return "中位价 " + _price(median)
     if data.get("trend_data") and data.get("direction"):
@@ -1309,7 +1346,10 @@ def _overview(data: dict[str, dict[str, Any]], target: str | None = None) -> Non
         with panel("feedback", "评论与关键词"):
             review = data.get("review", {})
             review = review.get("analysis", review)
-            words = [v["keyword"] for v in data.get("keyword", {}).get("keywords", [])]
+            keyword_data = data.get("keyword", {})
+            if keyword_data.get("estimation_note"):
+                st.caption(keyword_data["estimation_note"])
+            words = [v["keyword"] for v in keyword_data.get("keywords", [])]
             tags = words[:5] + list(review.get("pain_points", []))[:4]
             if tags:
                 st.html(
@@ -1662,6 +1702,177 @@ def _use_estimate(market: str, params: dict[str, str]) -> None:
     go(RESEARCH, "完整调研")
 
 
+def _handoff_id(value: object) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()
+    # Letter-only IDs cannot be mistaken for telephone or payment numbers.
+    return (
+        hashlib.sha256(encoded)
+        .hexdigest()[:32]
+        .translate(str.maketrans("0123456789", "ghijklmnop"))
+    )
+
+
+def _to_cents(amount: str) -> int:
+    value = Decimal(amount)
+    if not value.is_finite() or not 0 < value <= 10_000_000:
+        raise ValueError
+    return int((value * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _build_handoff_draft(
+    keyword: str,
+    market: str,
+    inputs: Mapping[str, str],
+    profit: Mapping[str, Any],
+    sourcing: Mapping[str, Any],
+    kind: str = "full_pipeline",
+) -> dict[str, Any]:
+    name = sourcing.get("product_name") or keyword
+    suppliers: list[dict[str, Any]] = []
+    offers = [*(sourcing.get("offers") or []), *(sourcing.get("unconverted_offers") or [])]
+    for offer in offers:
+        price = offer.get("unit_price") or {}
+        if (
+            price.get("currency") not in ("USD", "CNY")
+            or not offer.get("supplier_name")
+            or not price.get("cents")
+            or not offer.get("moq")
+        ):
+            continue
+        platform = offer.get("platform")
+        supplier = dict(
+            supplier_name=offer["supplier_name"],
+            platform=platform if platform in ("1688", "Alibaba") else "other",
+            currency=price["currency"],
+            unit_price_cents=price["cents"],
+            moq=offer["moq"],
+        )
+        supplier["supplier_code"] = "RS-" + _handoff_id([platform, supplier["supplier_name"]])
+        if all(q["supplier_code"] != supplier["supplier_code"] for q in suppliers):
+            suppliers.append(supplier)
+    cost = profit.get("cost_price") or {}
+    currency = cost.get("currency") or (profit.get("selling_price") or {}).get("currency")
+    currency = currency or ("USD" if market == "US" else None)
+    cents = cost.get("cents") if currency in ("CNY", "USD") else None
+    if not cents and inputs.get("cost_price") and currency in ("CNY", "USD"):
+        with suppress(InvalidOperation, ValueError):
+            cents = _to_cents(inputs["cost_price"])
+    if not cents and suppliers:
+        currency, cents = suppliers[0]["currency"], suppliers[0]["unit_price_cents"]
+    margin = profit.get("profit_margin_pct")
+    draft: dict[str, Any] = dict(
+        product_name=name,
+        sku="RS-" + _handoff_id([market, name, inputs, suppliers])[:12].upper(),
+        marketplace=market,
+        source_kind=kind,
+        suppliers=suppliers,
+        cost_currency=currency if currency in ("CNY", "USD") else "CNY",
+        cost_cents=cents or 0,
+    )
+    if margin is not None and 0 <= Decimal(str(margin)) <= 100:
+        draft["gross_margin_rate"] = str(Decimal(str(margin)) / 100)
+    draft["idempotency_key"] = _handoff_id(draft)
+    draft["_omitted"] = len(offers) - len(suppliers)
+    return draft
+
+
+def _estimate_handoff(
+    client: WorkbenchApiClient, market: str, params: dict[str, str], row: dict[str, Any]
+) -> None:
+    _render_handoff_panel(
+        client,
+        _build_handoff_draft(
+            params.get("product_name", ""),
+            market,
+            params,
+            row.get("data") or {},
+            {},
+            "profit_estimate",
+        ),
+    )
+
+
+def _render_handoff_panel(
+    client: WorkbenchApiClient, draft: dict[str, Any], ui: ModuleType = st
+) -> None:
+    with ui.expander("一键立项 / 导入供应链"):
+        with ui.form("rs_handoff_" + draft["idempotency_key"], enter_to_submit=False):
+            name = ui.text_input("商品名称", value=draft["product_name"])
+            sku = ui.text_input("立项 SKU", value=draft["sku"])
+            currencies = ["CNY", "USD"]
+            currency = ui.selectbox(
+                "成本与预算币种", currencies, index=currencies.index(draft["cost_currency"])
+            )
+            cents = draft["cost_cents"]
+            cost = ui.text_input(
+                "参考成本（元）", value=f"{Decimal(cents) / 100:.2f}" if cents else ""
+            )
+            budget = ui.text_input(
+                "采购预算（元）",
+                value=str(cents) if cents else "",
+                help="默认按参考成本的 100 倍估算，可修改。",
+            )
+            rate = draft.get("gross_margin_rate")
+            margin = ui.text_input(
+                "毛利率（%）",
+                value=str(Decimal(rate) * 100) if rate else "",
+                help="由测算利润率预填，请核对。",
+            )
+            suppliers = draft["suppliers"]
+            if draft.get("_omitted"):
+                ui.caption(f"已略过 {draft['_omitted']} 条重复、币种不支持或归档信息不全的报价。")
+            if suppliers:
+                ui.dataframe(suppliers, hide_index=True)
+                by_code = {q["supplier_code"]: q for q in suppliers}
+                selected = ui.multiselect(
+                    "导入供应商（最多 20 家）",
+                    list(by_code),
+                    default=list(by_code)[:20],
+                    format_func=lambda code: by_code[code]["supplier_name"],
+                    max_selections=20,
+                )
+                suppliers = [by_code[code] for code in selected]
+            ui.caption("导入供应商默认为 pending，需在供应链合规维护中审核通过后方可下单。")
+            if not ui.form_submit_button("确认立项"):
+                return
+        try:
+            payload = dict(
+                draft,
+                product_name=name.strip(),
+                suppliers=suppliers,
+                sku=sku.strip(),
+                cost_currency=currency,
+                cost_cents=_to_cents(cost),
+                budget_currency=currency,
+                budget_cents=_to_cents(budget),
+                gross_margin_rate=str(Decimal(margin) / 100) if margin.strip() else None,
+            )
+            payload.pop("_omitted", None)
+            payload["idempotency_key"] = _handoff_id([draft["idempotency_key"], payload["sku"]])
+            receipt = client.research_handoff(payload)
+        except (ValueError, ArithmeticError):
+            ui.error("请核对成本、预算和毛利率。")
+            return
+        except httpx.HTTPStatusError as exc:
+            ui.error(
+                {
+                    403: "需要调研及采购计划或采购执行权限。",
+                    409: "SKU、供应商编码或立项请求冲突，请核对已有记录。",
+                    422: "请核对商品、金额及供应商信息，移除敏感内容。",
+                }.get(exc.response.status_code, "立项失败，请检查登录状态后重试。")
+            )
+            return
+        except httpx.HTTPError:
+            ui.error("未收到立项结果，可用相同参数重试。")
+            return
+        if receipt["idempotent_replay"]:
+            ui.info("幂等重放，已返回原立项记录，未重复导入。")
+        ui.success(
+            f"已立项 SKU {receipt['sku']}，"
+            f"待合规审核供应商 {receipt['pending_compliance_count']} 家。"
+        )
+
+
 def _calculator(client: WorkbenchApiClient, session: _ResearchSession) -> None:
     with (
         panel("conditions", "按站点费率测算", "按单件计算，不发起在线采集"),
@@ -1681,6 +1892,7 @@ def _calculator(client: WorkbenchApiClient, session: _ResearchSession) -> None:
     if preview := st.session_state.get("rs_estimate"):
         _show_estimate(*preview)
         if not preview[2].get("error"):
+            _estimate_handoff(client, *preview)
             st.button("将测算参数带入完整调研", on_click=_use_estimate, args=preview[:2])
 
 
@@ -1698,6 +1910,12 @@ def _filter_records(reset: bool = False) -> None:
 def _record_filters() -> tuple[str, str, str]:
     # Keep the last submitted filters independent of the widgets removed on detail pages.
     keyword, kind, market = st.session_state.get("rs_filters", _ALL_RECORDS)
+    kinds = ["全部", *ARCHIVABLE_KINDS]
+    if kind not in kinds or st.session_state.get("rs_find_kind", kind) not in kinds:
+        kind = "全部"
+        st.session_state["rs_filters"] = (keyword, kind, market)
+        st.session_state["rs_find_kind"] = kind
+        st.session_state["rs_page"] = 1
     for key, value in zip(_HISTORY_FILTERS, (keyword, kind, market), strict=True):
         st.session_state.setdefault(key, value)
     with (
@@ -1712,7 +1930,7 @@ def _record_filters() -> tuple[str, str, str]:
         )
         st.selectbox(
             "调研类型",
-            ["全部", "完整调研", "单项查询", "选品问答", "单品利润测算"],
+            kinds,
             key="rs_find_kind",
             width=160,
         )
@@ -1839,7 +2057,7 @@ def _record_list(session: _ResearchSession) -> None:
                 )
 
 
-def _records(session: _ResearchSession) -> None:
+def _records(session: _ResearchSession, client: WorkbenchApiClient) -> None:
     selected = st.session_state.get("rs_detail")
     if not selected:
         _record_list(session)
@@ -1852,6 +2070,7 @@ def _records(session: _ResearchSession) -> None:
         args=("rs_detail", None),
     )
     task = next((item for item in session.history if item.record_id == selected), None)
+    live_task = task
     if session.archive and (
         task is None or (task.done.is_set() and not task.session_note and not task.storage_error)
     ):
@@ -1873,6 +2092,40 @@ def _records(session: _ResearchSession) -> None:
         _pending(task)
         return
     _record_detail(task)
+    _task_handoff(client, live_task or task)
+
+
+def _task_handoff(client: WorkbenchApiClient, task: _Task) -> None:
+    if task.error:
+        return
+    if task.estimate is not None:
+        if not task.estimate.get("error"):
+            _estimate_handoff(client, task.market, task.inputs, task.estimate)
+    elif task.has_report or task.stream:
+        data = {r["stage"]: r["data"] for r in task.stages if isinstance(r.get("data"), dict)}
+        if data:
+            _render_handoff_panel(
+                client,
+                _build_handoff_draft(
+                    task.query,
+                    task.market,
+                    task.inputs,
+                    data.get("profit", {}),
+                    data.get("supplier", {}),
+                ),
+            )
+    elif (
+        task.chat
+        and task.chat.intent == "supplier"
+        and task.chat.tool_result
+        and isinstance(sourcing := task.chat.tool_result.get("data"), dict)
+    ):
+        _render_handoff_panel(
+            client,
+            _build_handoff_draft(
+                task.query, task.market, task.inputs, {}, sourcing, "supplier_sourcing"
+            ),
+        )
 
 
 def _record_detail(task: _Task, *, from_question: bool = False) -> None:
@@ -2014,6 +2267,7 @@ def _quick_research(
     task = session.task if session.task and _is_question(session.task) else None
     if task and task.has_report and st.session_state.get("rs_chat_report") == task.record_id:
         _record_detail(task, from_question=True)
+        _task_handoff(client, task)
         return
     with panel("quick_search", "咨询选品问题"):
         # Mount a fresh scroll area so a long previous result cannot hide the new answer.
@@ -2258,7 +2512,7 @@ def research(
     if section != "选品问答":
         clear_question(ui)
     if section == "调研记录与报告":
-        _records(session)
+        _records(session, client)
         return
     ui.session_state.pop("rs_detail", None)
     if section == "单项调研":

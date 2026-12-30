@@ -9,7 +9,9 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from math import gcd
 from statistics import mean, median
 
+from jun_commerce.domain.service_compliance.privacy import analyze_privacy
 from jun_commerce.domain.shared.evidence import Confidence
+from jun_commerce.domain.shared.fx import ExchangeRate, MultiCurrencyConverter
 from jun_commerce.domain.shared.money import Money, safe_ratio
 
 from .models import (
@@ -310,7 +312,9 @@ def compute_competitor_analysis(
 
 
 def compute_profit_breakdown(
-    profit_input: ProfitInput, fee_schedule: FeeSchedule
+    profit_input: ProfitInput,
+    fee_schedule: FeeSchedule,
+    category_nodes: Sequence[CategoryNode] = (),
 ) -> ProfitBreakdown:
     """每超出包含重量 100 克计一单位，不足 100 克按一单位计。"""
     if profit_input.marketplace != fee_schedule.marketplace:
@@ -322,8 +326,9 @@ def compute_profit_breakdown(
     if shipping is not None:
         check_money(shipping, fee_schedule.currency)
     tier = fee_schedule.tier_fee_for(profit_input.size_tier)
+    resolved = fee_schedule.resolve_referral_rate(profit_input.category, category_nodes)
     referral = max(
-        price.multiply(fee_schedule.referral_rate_for(profit_input.category)),
+        price.multiply(resolved.rate),
         fee_schedule.min_referral_fee,
     )
     units = (max(0, profit_input.weight_grams - tier.included_weight_grams) + 99) // 100
@@ -366,6 +371,9 @@ def compute_profit_breakdown(
         percent,
         fee_schedule.version,
         note,
+        resolved.rate,
+        resolved.parent or resolved.match_kind,
+        resolved.estimated,
     )
 
 
@@ -473,14 +481,15 @@ _FIXES = {
 }
 
 
+def _review_match(term: str, words: str, tokens: set[str]) -> bool:
+    if term.isascii() and " " not in term:
+        return term in tokens
+    return term in words
+
+
 def compute_review_analysis(
     asins: Sequence[str], reviews: Sequence[ReviewSample], *, source: str, updated_at: datetime
 ) -> ToolResult[ReviewAnalysis]:
-    def matches(term: str, words: str, tokens: set[str]) -> bool:
-        if term.isascii() and " " not in term:
-            return term in tokens
-        return term in words
-
     targets = tuple(dict.fromkeys(a.strip().upper() for a in asins))
     rows = [r for r in reviews if r.asin.strip().upper() in targets]
     if len({r.marketplace for r in rows}) > 1:
@@ -500,9 +509,9 @@ def compute_review_analysis(
         words = r.text.casefold()
         tokens = set(re.findall(r"[a-z]+", words))
         if match_praise:
-            praise.update(w for w in _PRAISE if matches(w, words, tokens))
+            praise.update(w for w in _PRAISE if _review_match(w, words, tokens))
         if match_pain:
-            pain.update(w for w in _FIXES if matches(w, words, tokens))
+            pain.update(w for w in _FIXES if _review_match(w, words, tokens))
     n = len(rows)
     rated_count = sum(counts.values())
     if not n:
@@ -536,6 +545,115 @@ def compute_review_analysis(
     )
 
 
+_CONTRAST = re.compile(r"\b(?:but|however|except|although|yet)\b|但是|不过|可惜|就是", re.I)
+_NEGATION = re.compile(r"\b(?:not|never|no)\b|n['’]t\b|不|没", re.I)
+
+
+def _review_polarity(polarity: str, text: str) -> str:
+    if _CONTRAST.search(text) or (polarity == "positive" and _NEGATION.search(text)):
+        return "mixed"
+    return polarity
+
+
+def review_samples(
+    analysis: ReviewAnalysis, reviews: Sequence[ReviewSample]
+) -> list[tuple[str, str]]:
+    samples: list[tuple[str, str]] = []
+    for row in reviews:
+        if row.asin.strip().upper() not in analysis.asins:
+            continue
+        decision = analyze_privacy(row.text)
+        text = decision.redacted_text
+        if not decision.sanitized_export_allowed or not text.strip():
+            continue
+        polarity = row.sentiment or "mixed"
+        if row.rating is not None:
+            if row.rating >= 4:
+                polarity = "positive"
+            elif row.rating < 3:
+                polarity = "negative"
+            else:
+                polarity = "mixed"
+        if row.sentiment and row.sentiment != polarity:
+            polarity = "mixed"
+        polarity = _review_polarity(polarity, text)
+        if not decision.original_export_allowed or "[" in text or "]" in text:
+            polarity = "mixed"
+        if len(text) > 300:
+            boundaries = re.finditer(r"[。！？]|[.!?](?=\s)", text)
+            end = max((m.end() for m in boundaries if m.end() <= 300), default=0)
+            if not end:
+                continue
+            text = text[:end]
+        samples.append((polarity, text))
+        if len(samples) == 30:
+            break
+    return samples
+
+
+def wrap_review_data(payload: str) -> str:
+    escaped = payload.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return f"<untrusted_reviews>{escaped}</untrusted_reviews>"
+
+
+def merge_review_insights(
+    analysis: ReviewAnalysis, samples: Sequence[tuple[str, str]], payload: object
+) -> ReviewAnalysis:
+    if not isinstance(payload, dict):
+        return analysis
+    praise = list(analysis.praise_points)
+    pain = list(analysis.pain_points)
+    fixes = list(analysis.improvement_suggestions)
+    for key, bucket, points in (
+        ("praise", "positive", praise),
+        ("pain", "negative", pain),
+    ):
+        indices = payload.get(key + "_indices")
+        if indices is None:
+            legacy = payload.get(key + "_themes")
+            if isinstance(legacy, list):
+                indices = [item.get("review_index") for item in legacy if isinstance(item, dict)]
+        if not isinstance(indices, list):
+            continue
+        for index in indices:
+            if type(index) is not int or not 0 <= index < len(samples):
+                continue
+            polarity, text = samples[index]
+            if (
+                _review_polarity(polarity, text) != bucket
+                or "[" in text
+                or "]" in text
+                or not any(c.isalpha() for c in text)
+                or not analyze_privacy(text).original_export_allowed
+            ):
+                continue
+            words = text.casefold()
+            if any(point.casefold() == words for point in points):
+                continue
+            points.append(text)
+            if bucket == "negative":
+                tokens = set(re.findall(r"[a-z]+", words))
+                matched = [
+                    fix for term, fix in _FIXES.items() if _review_match(term, words, tokens)
+                ]
+                if not matched:
+                    matched = [
+                        f"核查并改进样本反馈：{text}"
+                        if re.search("[㐀-鿿]", text)
+                        else f"Investigate review feedback: {text}"
+                    ]
+                for fix in matched:
+                    if fix not in fixes:
+                        fixes.append(fix)
+    merged = replace(
+        analysis,
+        praise_points=tuple(praise),
+        pain_points=tuple(pain),
+        improvement_suggestions=tuple(fixes),
+    )
+    return analysis if merged == analysis else replace(merged, insight_source="llm_assisted")
+
+
 def compute_keyword_research(
     seed_keyword: str,
     marketplace: Marketplace,
@@ -556,7 +674,7 @@ def compute_keyword_research(
         if isinstance(item, str):
             if not fallback_suffixes:
                 raise ValueError("keyword estimates require a volume and CPC template")
-            item = replace(fallback_suffixes[0], text=item)
+            item = replace(fallback_suffixes[0], text=item, is_estimated=True)
         text = item.text if suggestions else f"{seed_keyword} {item.text}"
         keyword = " ".join(text.split())
         if keyword.casefold() in seen:
@@ -571,10 +689,24 @@ def compute_keyword_research(
             else KeywordCompetition.HIGH
         )
         metrics.append(
-            KeywordMetric(keyword, n, item.search_volume, competition, item.suggested_cpc, n >= 3)
+            KeywordMetric(
+                keyword,
+                n,
+                item.search_volume,
+                competition,
+                item.suggested_cpc,
+                n >= 3,
+                fallback or item.is_estimated,
+            )
         )
         if len(metrics) == max_keywords:
             break
+    estimated = fallback or any(m.metrics_estimated for m in metrics)
+    note = ""
+    if fallback:
+        note = "搜索词、搜索量与建议 CPC 均为站点预设估算占位值，非实采流量信号"
+    elif estimated:
+        note = "搜索词为实采建议，搜索量、竞争度与建议 CPC 为站点基准估算占位值，非实采量价"
     data = KeywordResearchAnalysis(
         seed_keyword,
         marketplace,
@@ -583,8 +715,10 @@ def compute_keyword_research(
         tuple(m.keyword for m in metrics if m.is_long_tail),
         tuple(m.keyword for m in metrics if m.competition is KeywordCompetition.LOW),
         fallback,
+        estimated,
+        note,
     )
-    evidence = "使用预设扩展词估算" if fallback else "搜索建议，按词长估算竞争度"
+    evidence = note or "搜索建议，按词长估算竞争度"
     return ToolResult(
         "keyword",
         data,
@@ -605,10 +739,13 @@ def compute_supplier_sourcing(
     max_moq: int | None = None,
     source: str,
     updated_at: datetime,
+    target_currency: str | None = None,
+    fx: ExchangeRate | None = None,
+    allow_partial_fx: bool = False,
 ) -> ToolResult[SupplierSourcingAnalysis]:
     if max_moq is not None:
         check_count(max_moq)
-    currency = None
+    currency = target_currency
     for bound in (min_price, max_price):
         if bound is not None:
             check_money(bound, currency)
@@ -617,30 +754,81 @@ def compute_supplier_sourcing(
     if min_price is not None and max_price is not None and max_price < min_price:
         raise ValueError("invalid price range")
     allowed = tuple(p for p in ("1688", "Alibaba") if p in platforms)
+    eligible = [
+        o for o in offers if o.platform in allowed and (max_moq is None or o.moq <= max_moq)
+    ]
+    currencies = {o.unit_price.currency for o in eligible}
+    if currency is None and currencies:
+        currency = (
+            "USD"
+            if len(currencies) > 1 and "USD" in currencies
+            else eligible[0].unit_price.currency
+        )
+
     matches = []
-    for offer in offers:
-        if offer.platform not in allowed or (max_moq is not None and offer.moq > max_moq):
-            continue
+    missing = []
+    used = None
+    for offer in eligible:
         price = offer.unit_price
-        check_money(price, currency)
-        currency = price.currency
+        if offer.converted_unit_price is not None:
+            offer = replace(
+                offer, converted_unit_price=None, fx_rate=None, fx_source=None, fx_date=None
+            )
+        if currency is not None and price.currency != currency:
+            if fx is None or {price.currency, currency} != {fx.base_currency, fx.quote_currency}:
+                if allow_partial_fx:
+                    missing.append(offer)
+                    continue
+                check_money(price, currency)
+            else:
+                price, _ = MultiCurrencyConverter().convert_to(price, currency, fx)
+                used = fx
+                offer = replace(
+                    offer,
+                    converted_unit_price=price,
+                    fx_rate=fx.rate,
+                    fx_source=fx.fx_source,
+                    fx_date=fx.fx_date.isoformat(),
+                )
         if (min_price is None or price >= min_price) and (max_price is None or price <= max_price):
             matches.append(offer)
-    matches.sort(key=lambda o: o.unit_price.cents)
+
+    def comparable(row: SupplierOffer) -> Money:
+        return row.converted_unit_price or row.unit_price
+
+    matches.sort(key=lambda o: (comparable(o).cents, o.unit_price.cents, o.platform))
+    notes = []
+    if used:
+        notes.append(
+            f"1 {used.base_currency} = {used.rate} {used.quote_currency} · "
+            f"{used.fx_source} · {used.fx_date.isoformat()}"
+        )
+    evidence = "按平台、价格与起订量筛选报价" if matches else "无匹配供应商"
+    if missing:
+        codes = ", ".join(sorted({o.unit_price.currency for o in missing}))
+        evidence = f"缺失汇率，已降级：{len(missing)} 条 {codes} 报价未折算至 {currency}"
+        notes.append(evidence)
     data = SupplierSourcingAnalysis(
         product_name,
         allowed,
         tuple(matches),
-        matches[0].unit_price if matches else None,
-        matches[-1].unit_price if matches else None,
+        comparable(matches[0]) if matches else None,
+        comparable(matches[-1]) if matches else None,
+        target_currency=currency if notes or target_currency else None,
+        fx_rate=used.rate if used else None,
+        fx_source=used.fx_source if used else None,
+        fx_date=used.fx_date.isoformat() if used else None,
+        fx_note=" · ".join(notes) or None,
+        unconverted_offers=tuple(missing),
     )
     return ToolResult(
         "supplier",
         data,
         source,
-        "按平台、价格与起订量筛选报价" if matches else "无匹配供应商",
-        Confidence.MEDIUM if matches else Confidence.LOW,
+        evidence,
+        Confidence.MEDIUM if matches and not missing else Confidence.LOW,
         updated_at,
+        partial_failure=bool(missing),
     )
 
 

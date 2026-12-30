@@ -71,12 +71,15 @@ def test_parallel_bootstrap_restart_replay_and_reset():
         left.authenticate_token(token)
     assert service().login("buyer_demo", "new-password2")[1].is_active
     with psycopg.connect(os.environ["DATABASE_URL"]) as db:
-        assert db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (4,)
+        assert db.execute("SELECT count(*) FROM schema_migrations").fetchone() == (5,)
         assert db.execute(
             "SELECT 1 FROM schema_migrations WHERE filename='003_unified_persistence.sql'"
         ).fetchone() == (1,)
         assert db.execute(
             "SELECT 1 FROM schema_migrations WHERE filename='004_account_session_audiences.sql'"
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT 1 FROM schema_migrations WHERE filename='006_runtime_config.sql'"
         ).fetchone() == (1,)
         assert {
             "procurement_stock",
@@ -89,6 +92,7 @@ def test_parallel_bootstrap_restart_replay_and_reset():
             "support_events",
             "support_orders",
             "research_history",
+            "runtime_config",
         } <= {
             row[0]
             for row in db.execute(

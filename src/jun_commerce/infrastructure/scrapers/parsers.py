@@ -230,4 +230,24 @@ def parse_google_trends_payload(
 
 
 def is_anti_bot_html(html: str) -> bool:
-    return bool(re.search(r"captcha|robot\s+check", html, re.I))
+    if html.lstrip().startswith(("{", "[")):
+        return False
+    if re.search(
+        r"validateCaptcha|opfcaptcha|cf-browser-verification|cdn-cgi/challenge-platform"
+        r"|rgv587_flag|baxia-dialog|punish\?x5secdata|<form\b[^>]*captcha",
+        html,
+        re.I,
+    ):
+        return True
+    visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>", " ", html, flags=re.I | re.S)
+    return bool(
+        re.search(
+            r"captcha|(?:robot|amazon bot)\s+check"
+            r"|sorry,\s*we\s+just\s+need\s+to\s+make\s+sure"
+            r"|automated\s+access\s+to\s+amazon\s+data|just\s+a\s+moment"
+            r"|attention\s+required"
+            r"|\bpunish\b|baxia|rgv587_flag|滑动验证|安全验证|访问验证",
+            visible,
+            re.I,
+        )
+    )
