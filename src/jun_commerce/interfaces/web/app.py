@@ -313,7 +313,7 @@ def _workbench(client: WorkbenchApiClient) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Jun Commerce 工作台", layout="wide")
+    st.set_page_config(page_title="粤衡跨境电商智荟工作台", layout="wide")
     apply_theme()
     try:
         endpoint = _deployment_endpoint()
